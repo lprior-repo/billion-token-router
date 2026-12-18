@@ -1,0 +1,9 @@
+[Unit]
+Description=Renew the OMP Surplus sale route or return to local inference
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/ai-deals --heartbeat
+TimeoutStartSec=25s
+NoNewPrivileges=yes
+UMask=0077

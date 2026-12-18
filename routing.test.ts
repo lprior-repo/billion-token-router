@@ -1,0 +1,203 @@
+import { expect, test } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Assignment, isBulk, lease, replyBudget, route, type Pin } from './omp/routing';
+import type { AssistantMessage, AssistantMessageEvent } from '@oh-my-pi/pi-ai';
+
+function message(model: string): AssistantMessage {
+  return {
+    role:'assistant', model, provider:'test', api:'openai-completions', content:[],
+    stopReason:'stop', timestamp:now, usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,
+      cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},
+  };
+}
+
+const now = 2_000_000;
+const sale = {model:'deepseek-v4.1-flash-1214',provider_id:'vendor',score:40.64,output_micro:50000,book_ms:now,since_ms:now};
+const fixture = {at_ms:now,sale};
+function withState(run: (file: string) => Promise<void>) {
+  const dir = mkdtempSync(join(tmpdir(),'ai-deals-'));
+  return run(join(dir,'heartbeat.json')).finally(() => rmSync(dir,{recursive:true}));
+}
+
+test('new assignments track sale, expiry, outage, off-sale and renewal without restarting', () => withState(async file => {
+  const next = async (time = now) => {
+    const result: string[] = [];
+    await route(lease(file,time), async target => (async function* () {
+      yield {type:'done',reason:'stop',message:message(target.provider)} as const;
+    })(), event => { if (event.type === 'done') result.push(event.message.model); }, () => {});
+    return result;
+  };
+  expect(await next()).toEqual(['basalt']);
+  writeFileSync(file,JSON.stringify(fixture));
+  expect(await next()).toEqual(['surplus']);
+  expect(await next(now+90000)).toEqual(['basalt']);
+  for (const bad of [{output_micro:50001},{score:34.999},{book_ms:now+1},{model:'not-approved'},
+    {since_ms:undefined},{since_ms:0},{since_ms:now+1}]) {
+    writeFileSync(file,JSON.stringify({at_ms:now,sale:{...sale,...bad}}));
+    expect(await next()).toEqual(['basalt']);
+  }
+  for (const state of ['{',JSON.stringify({at_ms:now,sale:null})]) {
+    writeFileSync(file,state);
+    expect(await next()).toEqual(['basalt']);
+  }
+  for (const model of ['gpt-6-sol','gpt-6.1-sol','gpt-6.2-sol']) {
+    for (const output_micro of [0, 1, 99, 100, 9_999, 10_000, 50_000]) {
+      writeFileSync(file,JSON.stringify({...fixture,sale:{...sale,model,output_micro}}));
+      expect(await next()).toEqual(['surplus-cheap']);
+      expect(lease(file,now)).toMatchObject({id:model,price:output_micro,url:'https://api.surplusintelligence.ai/min99/v1'});
+    }
+  }
+}));
+
+test('new winners do not move active quality, bulk or local assignments', () => withState(async file => {
+  const history: (Pin | null)[] = [];
+  const start = (time: number, bulk = false) => new Assignment(bulk ? 'bulk' : 'auto',
+    lease(file,time,bulk) ?? null, pin => history.push(pin));
+  const offline = start(now);
+  const october = {...sale,model:'deepseek-v4.1-flash-1017',score:32.4,output_micro:10000};
+  writeFileSync(file,JSON.stringify({...fixture,bulk:october}));
+  const quality = start(now), bulk = start(now,true);
+  const time = now + 60_000;
+  const retained = [sale,october].map(s => ({...s,book_ms:time}));
+  const winner = {...sale,model:'gpt-6.2-sol',provider_id:'new',score:48,book_ms:time,since_ms:time,output_micro:1000};
+  writeFileSync(file,JSON.stringify({at_ms:time,sale:winner,retained}));
+  expect(offline.current(file,time)).toBeUndefined();
+  expect(quality.current(file,time+40_000)).toMatchObject({id:sale.model,seller:'vendor',issued:time});
+  expect(bulk.current(file,time+40_000)?.id).toBe(october.model);
+  expect(start(time).current(file,time)?.id).toBe(winner.model);
+  expect(start(time,true).current(file,time)?.seller).toBe('new');
+  const cheaper = {...retained[0],provider_id:'cheaper',output_micro:2000};
+  writeFileSync(file,JSON.stringify({at_ms:time,sale:cheaper,retained}));
+  expect(quality.current(file,time)?.seller).toBe('vendor');
+  expect(start(time).current(file,time)?.seller).toBe('cheaper');
+  writeFileSync(file,JSON.stringify({at_ms:time,sale:cheaper}));
+  expect(quality.current(file,time)).toBeUndefined();
+  expect(history.at(-1)).toBeNull();
+  writeFileSync(file,JSON.stringify({at_ms:time,sale:retained[0]}));
+  expect(quality.current(file,time)).toBeUndefined();
+  expect(start(time).current(file,time)?.seller).toBe('vendor');
+}));
+
+test('expired, interrupted and over-budget renewals permanently retire the assignment', () => withState(async file => {
+  for (const update of [{book_ms:now},{since_ms:now+100_000},{output_micro:50001},{score:34}]) {
+    writeFileSync(file,JSON.stringify(fixture));
+    const history: (Pin | null)[] = [];
+    const worker = new Assignment('auto',lease(file,now)!, pin => history.push(pin));
+    const time = now+100_000;
+    const next = {...sale,book_ms:time};
+    writeFileSync(file,JSON.stringify({at_ms:time,sale:{...next,...update}}));
+    expect(worker.current(file,time)).toBeUndefined();
+    writeFileSync(file,JSON.stringify({at_ms:time,sale:next}));
+    expect(worker.current(file,time)).toBeUndefined();
+    expect(history).toEqual([{id:sale.model,seller:'vendor',since:now},null]);
+  }
+}));
+
+test('a rejection retires only its own assignment; no midstream replay or retirement on abort', () => withState(async file => {
+  writeFileSync(file,JSON.stringify(fixture));
+  for (const mode of ['early','partial','abort']) {
+    const attempts: string[] = [];
+    const history: (Pin | null)[] = [];
+    const worker = new Assignment('auto',lease(file,now)!, pin => history.push(pin));
+    const sibling = new Assignment('auto',lease(file,now)!, pin => history.push(pin));
+    const seen: string[] = [];
+    await route(worker.current(file,now), async target => (async function* (): AsyncGenerator<AssistantMessageEvent> {
+      attempts.push(target.provider);
+      if (target.provider === 'basalt') {
+        yield {type:'done',reason:'stop',message:message('local')};
+        return;
+      }
+      if (mode === 'partial') yield {type:'toolcall_start',partial:message('cloud'),contentIndex:0};
+      yield {type:'error',reason:mode === 'abort' ? 'aborted' : 'error',error:message('cloud')};
+    })(), event => seen.push(event.type), () => worker.retire());
+    expect(attempts).toEqual(mode === 'early' ? ['surplus','basalt'] : ['surplus']);
+    expect(seen).toEqual(mode === 'early' ? ['done'] : mode === 'partial' ? ['toolcall_start','error'] : ['error']);
+    expect(worker.current(file,now)?.seller).toBe(mode === 'abort' ? 'vendor' : undefined);
+    expect(sibling.current(file,now)?.seller).toBe('vendor');
+    const resumed = new Assignment('auto',history.at(-1)!, pin => history.push(pin),true);
+    expect(resumed.current(file,now)?.seller).toBe(mode === 'abort' ? 'vendor' : undefined);
+  }
+}));
+
+test('100K context fits local; long prompts reserve template space and never silently truncate', () => {
+  expect(replyBudget(100_000,131072)).toBe(16384);
+  expect(replyBudget(100_000,131072,2048)).toBe(2048);
+  expect(replyBudget(120_000,131072)).toBe(6976);
+  expect(replyBudget(120_000,1_000_000)).toBe(6976);
+  expect(replyBudget(100_000,110_000)).toBe(5904);
+  expect(replyBudget(125_952,131072)).toBe(1024);
+  expect(() => replyBudget(125_953,131072)).toThrow('compact');
+  expect(() => replyBudget(100_000,98_304)).toThrow('compact');
+});
+
+test('fourth worker goes bulk without counting later siblings or shell jobs', () => {
+  const jobs = ['a','b','c','d'].map(id => ({type:'task',id}));
+  jobs.unshift({type:'bash',id:'shell'});
+  expect(jobs.slice(1).map(job => isBulk(0,job.id,jobs))).toEqual([false,false,false,true]);
+  expect(isBulk(2,'c',[])).toBe(false);
+  expect(isBulk(3,'d',[])).toBe(true);
+  expect(isBulk(undefined,'e',jobs)).toBe(true);
+});
+
+test('quality floor is 35; October and Luna are bulk-only', () => withState(async file => {
+  const quality = {...sale,score:35};
+  const bulk = {...sale,model:'deepseek-v4.1-flash-1017',score:32.4,output_micro:12000};
+  const store = (primary: typeof sale | null, override: typeof sale | null) =>
+    writeFileSync(file,JSON.stringify({at_ms:now,sale:primary,bulk:override}));
+  store(quality,bulk);
+  expect(lease(file,now)?.id).toBe(quality.model);
+  expect(lease(file,now,true)?.id).toBe(bulk.model);
+  expect(lease(file,now+90_000,true)).toBeUndefined();
+  store(null,bulk);
+  expect(lease(file,now)).toBeUndefined();
+  expect(lease(file,now,true)?.price).toBe(12000);
+  store(bulk,null);
+  expect(lease(file,now)).toBeUndefined();
+  expect(lease(file,now,true)).toBeUndefined();
+  store(quality,null);
+  expect(lease(file,now,true)?.id).toBe(quality.model);
+  store(null,{...bulk,model:'glm-5.4'});
+  expect(lease(file,now,true)).toBeUndefined();
+  const luna = {...sale,model:'gpt-6-luna',score:27.86,output_micro:545};
+  store(quality,luna);
+  expect(lease(file,now)?.id).toBe(quality.model);
+  const deal = lease(file,now,true);
+  expect(deal).toMatchObject({id:luna.model,provider:'surplus-cheap',price:545,
+    url:'https://api.surplusintelligence.ai/min99/v1',effort:'max'});
+  writeFileSync(file,JSON.stringify({at_ms:now,sale:quality,bulk:{...bulk,output_micro:100},retained:[luna]}));
+  expect(lease(file,now,true)?.id).toBe(bulk.model);
+  expect(lease(file,now,true,deal)?.id).toBe(luna.model);
+  expect(lease(file,now,false,deal)).toBeUndefined();
+  store({...luna,score:40},null);
+  expect(lease(file,now)).toBeUndefined();
+  expect(lease(file,now,true)).toBeUndefined();
+  store(null,{...luna,output_micro:50001});
+  expect(lease(file,now,true)).toBeUndefined();
+}));
+
+test('rejected sale and failed first GPU produce one clean second-GPU response', () => withState(async file => {
+  writeFileSync(file,JSON.stringify(fixture));
+  const events: string[] = [], failures: number[] = [];
+  await route(lease(file,now), async target => (async function* (): AsyncGenerator<AssistantMessageEvent> {
+    yield {type:'start',partial:message(target.provider)};
+    if (target.provider === 'surplus') yield {type:'error',reason:'error',error:message(target.provider)};
+    else if (target.provider === 'basalt') throw new Error('offline');
+    else yield {type:'done',reason:'stop',message:message(target.effort)};
+  })(), event => events.push(event.type === 'done' ? event.message.model : event.type === 'start' ? event.partial.model : event.type), s => failures.push(s.issued));
+  expect(events).toEqual(['local-3090-llama','high']);
+  expect(failures).toEqual([now]);
+}));
+
+test('no replay after tool output or cancellation', async () => {
+  for (const abort of [false,true]) {
+    const events: string[] = [];
+    await route(undefined, async target => (async function* (): AsyncGenerator<AssistantMessageEvent> {
+      if (target.provider !== 'basalt') throw new Error('unexpected replay');
+      if (!abort) yield {type:'toolcall_start',partial:message('basalt'),contentIndex:0};
+      yield {type:'error',reason:abort?'aborted':'error',error:message('basalt')};
+    })(), event => events.push(event.type), () => {});
+    expect(events).toEqual(abort?['error']:['toolcall_start','error']);
+  }
+});
