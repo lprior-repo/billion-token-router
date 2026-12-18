@@ -9,10 +9,9 @@ use std::{
     path::Path,
 };
 
+use ai_deals::{FLOOR, FREE_GLM, LOCAL_MODEL, LUNA, OCTOBER};
+
 const AA: &str = "https://artificialanalysis.ai";
-pub const FLOOR: f64 = 35.0;
-pub(crate) const OCTOBER: &str = "deepseek-v4.1-flash-1017";
-pub(crate) const LUNA: &str = "gpt-6-luna";
 
 #[derive(Serialize, Deserialize)]
 pub struct Score {
@@ -66,11 +65,22 @@ impl Benchmarks {
         self.measured(model).filter(|entry| entry.score >= FLOOR)
     }
 
+    pub(crate) fn local_score(&self) -> Result<f64> {
+        let baseline = self
+            .measured(LOCAL_MODEL)
+            .filter(|s| {
+                s.creator == "Alibaba" && s.name.starts_with("Qwen4 35B A3B ") && s.score > 0.0
+            })
+            .context("missing verified Qwen4 35B A3B benchmark; staying local")?;
+        Ok(baseline.score)
+    }
+
     pub(crate) fn worker_score(&self, model: &str) -> Option<&Score> {
         match model {
             LUNA => self.measured(model).filter(|s| {
                 s.creator.eq_ignore_ascii_case("OpenAI") && s.name == "GPT-6 Luna (Max)"
             }),
+            FREE_GLM => self.measured(model).filter(|s| s.name == "GLM-5.3 (Max)"),
             OCTOBER => self.measured(model).filter(|s| {
                 s.creator.eq_ignore_ascii_case("DeepSeek")
                     && s.name.split_whitespace().any(|word| word == "1017")

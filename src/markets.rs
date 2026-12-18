@@ -2,6 +2,7 @@ use crate::{
     Http,
     benchmark::{chunks, table},
 };
+use ai_deals::{FREE_GLM, MART, MART_INPUT_MICRO, MART_OUTPUT_MICRO, valid};
 use anyhow::{Context, Result, ensure};
 use bigdecimal::BigDecimal;
 use chrono::{DateTime, Utc};
@@ -47,6 +48,12 @@ impl Price {
             (number * BigDecimal::new(1.into(), scale)).normalized(),
         ))
     }
+    pub fn micros(&self) -> Option<u64> {
+        use bigdecimal::ToPrimitive;
+        (&self.0 * 1_000_000u64)
+            .with_scale_round(0, bigdecimal::RoundingMode::Ceiling)
+            .to_u64()
+    }
     pub fn affordable(&self) -> bool {
         self.0 <= BigDecimal::new(5.into(), 2)
     }
@@ -71,12 +78,6 @@ pub struct Quote {
 pub struct Listings {
     pub books: BTreeSet<String>,
     pub offers: Vec<(String, Quote)>,
-}
-fn valid(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 160
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
 }
 fn valid_id(id: &str) -> bool {
     let bare = id
@@ -205,6 +206,16 @@ fn catalog(data: &Value, mart: bool, out: &mut Listings) -> Result<()> {
             {
                 continue;
             }
+            if id == MART
+                && (Price::parse(&p["input_usd"], 0)
+                    .and_then(|p| p.micros())
+                    .is_none_or(|v| v > MART_INPUT_MICRO)
+                    || Price::parse(&p["output_usd"], 0)
+                        .and_then(|p| p.micros())
+                        .is_none_or(|v| v > MART_OUTPUT_MICRO))
+            {
+                continue;
+            }
             if let Some(price) = Price::parse(&p["output_usd"], 0) {
                 out.add(
                     id,
@@ -215,6 +226,15 @@ fn catalog(data: &Value, mart: bool, out: &mut Listings) -> Result<()> {
                 );
             }
         } else if let Some(price) = Price::parse(&p["completion"], -6) {
+            if id == FREE_GLM
+                && (price.micros() != Some(0)
+                    || Price::parse(&p["prompt"], -6).and_then(|p| p.micros()) != Some(0)
+                    || !row["supported_parameters"]
+                        .as_array()
+                        .is_some_and(|v| v.iter().any(|s| s == "tools")))
+            {
+                continue;
+            }
             let note = if id.ends_with(":free") {
                 "free tier, limits apply"
             } else {
@@ -393,6 +413,32 @@ mod tests {
         );
         assert!(book(id, &text, 3200001).is_err());
         assert!(book("deepseek-v4.1-flash", &text, 2000000).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn supplemental_quotes_require_both_prices_and_tool_support() -> Result<()> {
+        for (mart, model, input, output) in
+            [(true, MART, "0.0002", "0.001"), (false, FREE_GLM, "0", "0")]
+        {
+            let row = json!({"id":model,"available":true,"supports_tools":true,"supported_parameters":["tools"],
+                "architecture":{"output_modalities":["text"]},"pricing":{"price_basis":"offers_now","unit":"1M tokens",
+                "input_usd":input,"output_usd":output,"prompt":input,"completion":output}});
+            let mut data = json!({"data":[row,row,row,row]});
+            data["data"][1]["pricing"][if mart { "input_usd" } else { "prompt" }] =
+                json!("0.000200000001");
+            data["data"][2]["pricing"][if mart { "output_usd" } else { "completion" }] =
+                json!("0.00100000001");
+            data["data"][3]["supports_tools"] = json!(false);
+            data["data"][3]["supported_parameters"] = json!([]);
+            let mut out = Listings::default();
+            catalog(&data, mart, &mut out)?;
+            assert_eq!(out.offers.len(), 1);
+            assert_eq!(
+                out.offers[0].1.price.micros(),
+                Some(if mart { 1000 } else { 0 })
+            );
+        }
         Ok(())
     }
 

@@ -1,6 +1,22 @@
-import { AssistantMessageEventStream, streamSimple } from '@oh-my-pi/pi-ai';
+import { createAssistantMessageEventStream, Effort, streamSimple, type Model } from '@oh-my-pi/pi-ai';
+import { buildModel } from '@oh-my-pi/pi-catalog/build';
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
-import { Assignment, contextWindow, isBulk, lease, replyBudget, replyLimit, route, type Pin } from './routing';
+import { Assignment, contextWindow, isBulk, lease, pinnedPayload, replyBudget, replyLimit, route, type Pin, type Target } from './routing';
+
+// Supplemental models use only the fixed Rust allowlist. Keep them private to the
+// adapter so selecting a raw provider cannot bypass the per-request price guard.
+const supplementalModels = new Map<string, Model<'openai-completions'>>();
+function supplemental(target: Target) {
+  const cached = supplementalModels.get(target.id);
+  if (cached) return cached;
+  const model = buildModel({
+    id:target.id, name:target.id, provider:target.provider,
+    baseUrl:target.url, api:'openai-completions', input:['text'], reasoning:false,
+    contextWindow, maxTokens:replyLimit, cost:{input:0,output:0,cacheRead:0,cacheWrite:0},
+  });
+  supplementalModels.set(target.id,model);
+  return model;
+}
 
 // OMP registers the transport process-wide but rebinds this factory for every
 // worker. A sibling can replace the callback before its own session_start.
@@ -9,9 +25,9 @@ type Session = {
   ctx: ExtensionContext;
   pending: Map<string, Spawn>;
   assignment?: Assignment;
+  mode: 'auto' | 'quality' | 'bulk';
 };
 const sessions = new Map<string, Session>();
-const rejected = new Map<string, {seller: string; issued: number}>();
 const entryType = 'ai-deals.assignment';
 
 function sharedRegistry() {
@@ -36,27 +52,20 @@ function takeSpawn(ctx: ExtensionContext) {
   return spawn;
 }
 
-function restoredPin(ctx: ExtensionContext, selector: string): Pin | null | undefined {
+function restoredPin(ctx: ExtensionContext, selector: string): unknown {
   const id = ctx.sessionManager.getSessionId();
   const entry = ctx.sessionManager.getBranch().findLast(e => e.type === 'custom' && e.customType === entryType);
   if (entry?.type !== 'custom') return;
   const data = entry.data;
   if (!data || typeof data !== 'object' || !('session' in data) || data.session !== id) return;
   if (!('selector' in data) || data.selector !== selector || !('pin' in data)) return null;
-  const pin = data.pin;
-  if (!pin || typeof pin !== 'object' || !('id' in pin) || typeof pin.id !== 'string' ||
-    !('seller' in pin) || typeof pin.seller !== 'string' || !('since' in pin) || typeof pin.since !== 'number') return null;
-  return {id:pin.id, seller:pin.seller, since:pin.since};
+  return data.pin ?? null;
 }
 
 export default function deals(pi: ExtensionAPI) {
   const current = (id: string) => {
     if (id !== 'auto' && id !== 'bulk') return;
-    const sale = lease(undefined, Date.now(), id === 'bulk');
-    if (!sale) return;
-    const failure = rejected.get(sale.id);
-    if (failure?.seller === sale.seller && failure.issued >= sale.issued) return;
-    return sale;
+    return lease(undefined, Date.now(), id === 'bulk');
   };
   const summary = (selector: string, s = current(selector.slice('ai-deals/'.length))) => {
     if (!selector.startsWith('ai-deals/')) return selector;
@@ -65,7 +74,7 @@ export default function deals(pi: ExtensionAPI) {
   };
   pi.on('session_start', (_event, ctx) => {
     const id = ctx.sessionManager.getSessionId();
-    const session: Session = {ctx, pending:new Map()};
+    const session: Session = {ctx, pending:new Map(), mode:'auto'};
     sessions.set(id, session);
     if (ctx.model?.provider !== 'ai-deals') return;
     const selector = ctx.model.id;
@@ -87,8 +96,8 @@ export default function deals(pi: ExtensionAPI) {
     if (event.modelRole !== 'task' && event.modelRole !== 'smol') return;
     const original = event.patterns[0];
     if (original !== 'ai-deals/auto' && original !== 'ai-deals/local') return;
-    const bulk = original === 'ai-deals/auto' &&
-      isBulk(event.itemIndex, event.spawnKey, ctx.getAsyncJobSnapshot()?.running ?? []);
+    const session = sessions.get(ctx.sessionManager.getSessionId());
+    const bulk = original === 'ai-deals/auto' && isBulk(event.agent, session?.mode ?? 'auto');
     const selector = bulk ? 'ai-deals/bulk' : original;
     if (!ctx.modelRegistry.find('ai-deals', selector.slice('ai-deals/'.length))) {
       return {block:true, reason:`${selector} unavailable`};
@@ -96,38 +105,42 @@ export default function deals(pi: ExtensionAPI) {
     const model = selector.slice('ai-deals/'.length);
     const sale = current(model);
     if (event.spawnKey) {
-      sessions.get(ctx.sessionManager.getSessionId())?.pending.set(event.spawnKey, {selector:model, pin:sale ?? null});
+      session?.pending.set(event.spawnKey, {selector:model, pin:sale ?? null});
     }
     return {model:bulk ? selector : event.patterns, note:(bulk ? 'Bulk: ' : '') + summary(selector, sale)};
   });
   pi.registerCommand('deals', {
-    description:'Show routes for new Task and Smol workers',
-    handler: async (_args, ctx) => {
+    description:'Show worker routes or choose auto, quality or bulk for new workers in this session',
+    handler: async (args, ctx) => {
+      const session = sessions.get(ctx.sessionManager.getSessionId());
+      if (!session) return;
+      const mode = args.trim();
+      if (mode === 'auto' || mode === 'quality' || mode === 'bulk') session.mode = mode;
+      else if (mode) return ctx.ui.notify('Use /deals [auto|quality|bulk]', 'warning');
       const show = (alias: string) => {
         const m = ctx.models.resolve(alias);
         return m ? `${m.provider}/${m.id}` : 'unavailable';
       };
       const task = show('@task'), smol = show('@smol');
-      const primary = task === smol ? `Task + Smol: ${summary(task)}` : `Task: ${summary(task)}\nSmol: ${summary(smol)}`;
-      const bulk = task === 'ai-deals/auto' || smol === 'ai-deals/auto'
-        ? `\nBulk (4th worker onward): ${summary('ai-deals/bulk')}` : '';
-      ctx.ui.notify(`New assignments:\n${primary}${bulk}\nRunning workers keep their seller or stay local.`, 'info');
+      const describe = (selector:string, agent:string) =>
+        summary(selector === 'ai-deals/auto' && isBulk(agent,session.mode) ? 'ai-deals/bulk' : selector);
+      ctx.ui.notify(`New assignments (${session.mode}):\nTask: ${describe(task,'task')}\nScout/Sonic: ${describe(smol,'scout')}\nQuality: ${summary('ai-deals/auto')}\nRunning workers keep their route or stay local.`, 'info');
     },
   });
   pi.registerProvider('ai-deals', {
     api:'ai-deals-stream', baseUrl:'http://127.0.0.1', apiKey:'unused-by-extension',
     models:[
-      {id:'auto', name:'Highest intelligence Surplus sale or local Qwen'},
-      {id:'bulk', name:'Cheapest Surplus sale including GPT-6 Luna and DeepSeek 1017 or local Qwen'},
+      {id:'auto', name:'Highest qualifying intelligence or local Qwen'},
+      {id:'bulk', name:'Cheapest qualifying worker or local Qwen'},
       {id:'local', name:'Local Qwen only (5090 → 3090)'},
     ].map(model => ({
       ...model, input:['text'],
-      reasoning:true, thinking:{mode:'effort', efforts:['max'], defaultLevel:'max', requiresEffort:true},
+      reasoning:true, thinking:{mode:'effort', efforts:[Effort.Max], defaultLevel:Effort.Max, requiresEffort:true},
       contextWindow, maxTokens:replyLimit,
       cost:{input:0,output:0,cacheRead:0,cacheWrite:0},
     })),
     streamSimple(selected, context, options = {}) {
-      const out = new AssistantMessageEventStream();
+      const out = createAssistantMessageEventStream();
       const {sessionId, signal, onResponse, onPayload, maxTokens} = options;
       const owner = sessionId ? sessions.get(sessionId) : undefined;
       const registry = owner?.ctx.modelRegistry ?? sharedRegistry();
@@ -143,10 +156,10 @@ export default function deals(pi: ExtensionAPI) {
         return out;
       }
       let budget: number;
-      try { budget = replyBudget(used ?? 0, selected.contextWindow, maxTokens); }
+      try { budget = replyBudget(used ?? 0, selected.contextWindow ?? 0, maxTokens); }
       catch (error) { out.fail(error instanceof Error ? error : new Error(String(error))); return out; }
       void route(sale, async target => {
-        const model = registry.find(target.provider, target.id);
+        const model = target.key ? supplemental(target) : registry.find(target.provider, target.id);
         if (!model || model.baseUrl !== target.url || model.api !== 'openai-completions') {
           throw new Error(`Unavailable or changed OMP endpoint: ${target.provider}/${target.id}`);
         }
@@ -156,26 +169,24 @@ export default function deals(pi: ExtensionAPI) {
         const backend = remote && model.thinking ? {
           ...model, thinking:{...model.thinking, unverified:false, dialectUnverified:false},
         } : model;
-        const apiKey = await registry.getApiKey(model, sessionId, {signal});
+        const apiKey = target.key ? process.env[target.key] : await registry.getApiKey(model, sessionId, {signal});
         if (!apiKey) throw new Error(`No authentication for ${target.provider}`);
         signal?.throwIfAborted();
         // Resolve auth separately for every backend. Never forward headers or a retry chain across providers.
         return streamSimple(backend, context, {
           apiKey, sessionId, signal, maxHttpAttempts:1, onResponse,
-          maxTokens:replyBudget(used ?? 0, model.contextWindow, Math.min(budget, model.maxTokens)), reasoning:target.effort,
+          maxTokens:replyBudget(used ?? 0, model.contextWindow ?? 0, Math.min(budget, model.maxTokens ?? budget)),
+          reasoning:target.key ? undefined : target.effort === 'high' ? Effort.High : Effort.Max,
           onPayload:async (payload, actual, requestSignal) => {
             const body = (await onPayload?.(payload, actual, requestSignal)) ?? payload;
             if (!remote || !sale) return body;
-            if (!assignment?.current()) throw new Error('Surplus lease ended');
-            if (!body || typeof body !== 'object' || !('model' in body) || body.model !== sale.id) throw new Error('Unexpected Surplus model');
-            return {...body, reasoning_effort:target.effort, provider:sale.seller, si_route:{objective:'price'}};
+            if (!assignment?.current()) throw new Error('Worker lease ended');
+            if (!body || typeof body !== 'object') throw new Error('Invalid worker request');
+            return pinnedPayload(body, sale);
           },
         });
       }, event => out.push(event), failed => {
-        assignment?.retire();
-        if ((rejected.get(failed.id)?.issued ?? 0) <= failed.issued) {
-          rejected.set(failed.id, {seller:failed.seller, issued:failed.issued});
-        }
+        assignment?.reject(failed);
       }, signal)
         .catch(error => out.fail(error));
       return out;

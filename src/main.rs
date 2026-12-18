@@ -2,8 +2,9 @@
 mod benchmark;
 mod markets;
 
+use ai_deals::{FLOOR, LOCAL_MODEL, LUNA, SOURCES, beats_local};
 use anyhow::{Context, Result, bail, ensure};
-use benchmark::{FLOOR, slug};
+use benchmark::slug;
 use chrono::{Local, Utc};
 use markets::{FEEDS, Price, Quote, SI};
 use rayon::prelude::*;
@@ -79,6 +80,8 @@ struct Snapshot {
     deals: BTreeMap<String, Deal>,
     above_limit: BTreeMap<String, Price>,
     errors: Vec<String>,
+    #[serde(default)]
+    capacity: BTreeMap<String, u64>,
 }
 #[derive(Default)]
 struct Scan {
@@ -157,11 +160,23 @@ impl Scan {
             .iter()
             .map(|m| slug(m))
             .chain(scan.quotes.values().map(|q| slug(&q.identity)))
+            .chain([slug(LOCAL_MODEL), slug(LUNA)])
             .collect();
         let bench = benchmark::lookup(&http, dir, keys, &mut scan.snapshot.errors)?;
+        let local = bench.local_score()?;
         scan.check_books(&http, &bench);
         for (id, quote) in std::mem::take(&mut scan.quotes) {
-            let Some(entry) = bench.qualify(&quote.identity) else {
+            if let Some((provider, model)) = id.split_once('/')
+                && let Some(source) = ai_deals::source(model)
+                && provider == source.provider
+                && let Some(price) = quote.price.micros()
+            {
+                scan.snapshot.capacity.insert(model.to_owned(), price);
+            }
+            let Some(entry) = bench
+                .qualify(&quote.identity)
+                .filter(|s| beats_local(s.score, local))
+            else {
                 continue;
             };
             if quote.price.affordable() {
@@ -220,12 +235,9 @@ impl Scan {
 }
 fn key_for(source: &str) -> Option<&'static str> {
     match source {
-        "deals-hub" => Some("AIHUBMIX_API_KEY"),
-        "deals-nim" => Some("NVIDIA_API_KEY"),
-        "deals-mart" => Some("MARTLLM_API_KEY"),
         "deals-pool" => Some("AISURPLUS_API_KEY"),
         "deals-harbor" => Some("TOKEN_HARBOR_API_KEY"),
-        _ => None,
+        _ => SOURCES.iter().find(|s| s.provider == source).map(|s| s.key),
     }
 }
 fn missing_key(id: &str) -> Option<&'static str> {

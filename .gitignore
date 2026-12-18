@@ -1,4 +1,5 @@
 /target/
+/omp/generated/
 /node_modules/
 .env
 .env.*

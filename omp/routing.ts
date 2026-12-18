@@ -3,97 +3,90 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { AssistantMessageEvent } from '@oh-my-pi/pi-ai';
 
-const october = 'deepseek-v4.1-flash-1017';
-const luna = 'gpt-6-luna';
-const providers: Record<string, string> = {
-  [october]: 'surplus',
-  [luna]: 'surplus-cheap',
-  'deepseek-v4.1-flash-1214': 'surplus', 'glm-5.4': 'surplus',
-  'gpt-6.2-sol': 'surplus-cheap', 'gpt-6.1-sol': 'surplus-cheap', 'gpt-6-sol': 'surplus-cheap',
-};
-export type Target = { provider: string; id: string; effort: 'high' | 'max'; url: string };
+import { initSync, Assignment as Worker, Router, configuration, failure, Failure, reply_budget, tier } from './generated/policy.js';
+
+initSync({module:readFileSync(new URL('./generated/policy_bg.wasm', import.meta.url))});
+const router = Router.create();
+export type Target = { provider: string; id: string; effort: 'high' | 'max' | 'default'; url: string; key?: string };
 export type Pin = { id: string; seller: string; since: number };
 export type Sale = Target & Pin & { issued: number; price: number };
-const local: Target[] = [
-  {provider:'basalt', id:'qwen4-35b-a3b', effort:'max', url:'http://127.0.0.1:11000/v1'},
-  {provider:'local-3090-llama', id:'qwen4-35b-a3b', effort:'high', url:'http://127.0.0.1:11001/v1'},
-];
+const config: {
+  local:Target[]; contextWindow:number; replyLimit:number;
+  sources:{provider:string;key:string}[]; martMaxPrice:{prompt:number;completion:number};
+} = JSON.parse(configuration());
+for (const {provider,key} of config.sources) {
+  router.access(provider, !!process.env[key], process.env.AI_DEALS_PUBLIC === '1');
+}
+const {local} = config;
+export const {contextWindow,replyLimit} = config;
 const file = join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'ai-deals', 'heartbeat.json');
+const empty = Buffer.alloc(0);
+let last: Buffer | undefined;
 
-// OMP may register an entire batch before its first spawn, or launch items as they stream.
-export function isBulk(itemIndex: number | undefined, spawnKey: string | undefined,
-  jobs: readonly {type: string; id: string; agentId?: string}[]): boolean {
-  if (itemIndex !== undefined && itemIndex >= 3) return true;
-  let earlier = 0;
-  for (const job of jobs) {
-    if (job.type !== 'task') continue;
-    if (spawnKey && (job.agentId === spawnKey || job.id === spawnKey)) break;
-    if (++earlier >= 3) return true;
-  }
-  return false;
+function refresh(path: string) {
+  let data: Buffer;
+  try { data = readFileSync(path); }
+  catch { data = empty; }
+  if (last?.equals(data)) return;
+  router.refresh(data);
+  last = data;
 }
 
-export function lease(path = file, now = Date.now(), bulk = false, pin?: Pin): Sale | undefined {
-  let beat;
-  try { beat = JSON.parse(readFileSync(path, 'utf8')); }
-  catch { return; } // Missing or unreadable state can never authorize cloud traffic.
-  if (!Number.isSafeInteger(beat?.at_ms) || beat.at_ms > now) return;
-  const override = bulk && beat.bulk && now - beat.bulk.book_ms < 90_000;
-  let s = override ? beat.bulk : beat.sale;
-  if (pin) {
-    const matches = (row: unknown) => row !== null && typeof row === 'object' &&
-      'model' in row && row.model === pin.id && 'provider_id' in row && row.provider_id === pin.seller &&
-      'since_ms' in row && row.since_ms === pin.since;
-    s = matches(beat.sale) ? beat.sale : matches(beat.bulk) ? beat.bulk :
-      Array.isArray(beat.retained) ? beat.retained.find(matches) : undefined;
+export { tier as isBulk };
+
+export function pinnedPayload(body: object, sale: Sale) {
+  if (!('model' in body) || body.model !== sale.id) throw new Error('Unexpected worker model');
+  switch (sale.provider) {
+    case 'deals-mart':
+      return {...body, reasoning_effort:sale.effort, provider:{sort:'price', max_price:config.martMaxPrice}};
+    case 'openrouter':
+      return {...body, reasoning:{effort:sale.effort}, provider:{max_price:{prompt:0,completion:0},allow_fallbacks:false}};
+    case 'deals-nim': return body;
+    case 'deals-hub': return {...body, reasoning_effort:sale.effort};
+    case 'surplus': case 'surplus-cheap':
+      return {...body, reasoning_effort:sale.effort, provider:sale.seller, si_route:{objective:'price'}};
+    default: throw new Error('Unexpected worker provider');
   }
-  if (typeof s?.model !== 'string' || !Object.hasOwn(providers, s.model)) return;
-  const provider = providers[s.model];
-  if (!provider || !Number.isSafeInteger(s.since_ms) || s.since_ms <= 0 || s.since_ms > beat.at_ms
-    || !Number.isSafeInteger(s.book_ms) || s.book_ms > beat.at_ms || now - s.book_ms >= 90_000
-    || !Number.isSafeInteger(s.output_micro) || s.output_micro < 0 || s.output_micro > 50_000
-    || !Number.isFinite(s.score) || s.score < 0 || s.score > 100
-    || (s.model === october || s.model === luna ? !bulk || (!pin && !override) : s.score < 35)
-    || typeof s.provider_id !== 'string' || !/^[a-zA-Z0-9._-]{1,160}$/.test(s.provider_id)) return;
-  const floor = provider === 'surplus' ? 90 : 99;
-  return {provider, id:s.model, effort:'max', seller:s.provider_id, issued:beat.at_ms,
-    since:s.since_ms, price:s.output_micro, url:`https://api.surplusintelligence.ai/min${floor}/v1`};
 }
 
-// Only the identity is persisted. Prices, endpoints and permission to send always come from a fresh book.
+export function lease(path = file, now = Date.now(), bulk = false): Sale | undefined {
+  refresh(path);
+  const worker = router.spawn(bulk ? 'bulk' : 'auto', now);
+  try {
+    const json = router.current(worker,now);
+    return json ? JSON.parse(json) : undefined;
+  } finally { worker.free(); }
+}
+
+// OMP owns session persistence. Rust owns all lease and rejection transitions.
 export class Assignment {
-  private pin: Pin | null;
+  private readonly worker: Worker;
 
-  constructor(readonly selector: string, initial: Pin | null, private readonly save: (pin: Pin | null) => void,
+  constructor(readonly selector: string, initial: unknown, private readonly save: (pin: Pin | null) => void,
     restored = false) {
-    this.pin = initial && {id:initial.id, seller:initial.seller, since:initial.since};
-    if (!restored) save(this.pin);
+    this.worker = Worker.restore(selector,JSON.stringify(initial) ?? 'null');
+    if (!restored) save(JSON.parse(this.worker.saved() ?? 'null'));
   }
 
-  current(path = file, now = Date.now()) {
-    if (!this.pin) return;
-    const sale = lease(path, now, this.selector === 'bulk', this.pin);
-    if (!sale) this.retire();
-    return sale;
+  current(path = file, now = Date.now()): Sale | undefined {
+    if (this.worker.local()) return;
+    refresh(path);
+    const json = router.current(this.worker,now);
+    if (json) return JSON.parse(json);
+    this.save(null);
   }
 
-  retire() {
-    if (!this.pin) return;
-    this.pin = null;
+  reject(sale: Sale) {
+    if (this.worker.local()) return;
+    router.reject(this.worker,sale.issued);
     this.save(null);
   }
 }
 
-export const contextWindow = 131072;
-export const replyLimit = 16384;
-
 export function replyBudget(used: number, window: number, requested = replyLimit) {
-  // Leave room for differences in chat templates and tokenizers at handoff.
-  const remaining = Math.min(window, contextWindow) - used - 4096;
-  if (!Number.isFinite(remaining) || remaining < 1024) {
-    throw new Error('Context too large for a safe handoff; compact the worker context before retrying');
-  }
-  return Math.min(remaining, requested, replyLimit);
+  const budget = reply_budget(used,window,requested);
+  if (!budget) throw new Error('Context too large for a safe handoff; compact the worker context before retrying');
+  return budget;
 }
 
 // Never replay a stream after exposing a text, thinking, image or tool event.
@@ -105,7 +98,7 @@ export async function route(
   signal?: AbortSignal,
 ) {
   const targets = sale ? [sale, ...local] : local;
-  for (const target of targets) {
+  attempts: for (const target of targets) {
     signal?.throwIfAborted();
     const last = target === targets.at(-1);
     let started: AssistantMessageEvent | undefined;
@@ -114,23 +107,23 @@ export async function route(
       const stream = await attempt(target);
       for await (const event of stream) {
         if (!committed && event.type === 'start') { started = event; continue; }
-        if (event.type === 'error' && event.reason !== 'aborted' && !signal?.aborted) {
-          if (!committed && !last) break;
-          if (target === sale) rejected(sale);
+        if (event.type === 'error') {
+          const action = failure(event.reason === 'aborted' || !!signal?.aborted,committed,last);
+          if (action !== Failure.Abort && target === sale) rejected(sale);
+          if (action === Failure.Retry) continue attempts;
         }
         committed = true;
         if (started) { push(started); started = undefined; }
         push(event);
         if (event.type === 'done' || event.type === 'error') return;
       }
-      if (last || committed) throw new Error(`${target.provider} ended without a final response`);
+      throw new Error(`${target.provider} ended without a final response`);
     } catch (error) {
-      if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
-      if (committed || last) {
-        if (target === sale) rejected(sale);
-        throw error;
-      }
+      const aborted = !!signal?.aborted || (error instanceof Error && error.name === 'AbortError');
+      const action = failure(aborted,committed,last);
+      if (action === Failure.Abort) throw error;
+      if (target === sale) rejected(sale);
+      if (action === Failure.Stop) throw error;
     }
-    if (sale && target === sale) rejected(sale);
   }
 }

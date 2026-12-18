@@ -3,14 +3,28 @@ name = "ai-deals"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.130"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 anyhow = "1"
 bigdecimal = { version = "0.4", features = ["serde"] }
 chrono = "0.4"
 rayon = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["arbitrary_precision"] }
 ureq = "3.5"
+
+[profile.policy]
+inherits = "release"
+opt-level = "s"
+lto = true
+panic = "abort"
 
 [profile.dev]
 debug = 0

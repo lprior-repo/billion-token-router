@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Assignment, isBulk, lease, replyBudget, route, type Pin } from './omp/routing';
+import { Assignment, isBulk, lease, pinnedPayload, replyBudget, route, type Pin } from './omp/routing';
 import type { AssistantMessage, AssistantMessageEvent } from '@oh-my-pi/pi-ai';
 
 function message(model: string): AssistantMessage {
@@ -15,7 +15,7 @@ function message(model: string): AssistantMessage {
 
 const now = 2_000_000;
 const sale = {model:'deepseek-v4.1-flash-1214',provider_id:'vendor',score:40.64,output_micro:50000,book_ms:now,since_ms:now};
-const fixture = {at_ms:now,sale};
+const fixture = {local_score:24.71,at_ms:now,sale};
 function withState(run: (file: string) => Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(),'ai-deals-'));
   return run(join(dir,'heartbeat.json')).finally(() => rmSync(dir,{recursive:true}));
@@ -35,7 +35,7 @@ test('new assignments track sale, expiry, outage, off-sale and renewal without r
   expect(await next(now+90000)).toEqual(['basalt']);
   for (const bad of [{output_micro:50001},{score:34.999},{book_ms:now+1},{model:'not-approved'},
     {since_ms:undefined},{since_ms:0},{since_ms:now+1}]) {
-    writeFileSync(file,JSON.stringify({at_ms:now,sale:{...sale,...bad}}));
+    writeFileSync(file,JSON.stringify({...fixture,sale:{...sale,...bad}}));
     expect(await next()).toEqual(['basalt']);
   }
   for (const state of ['{',JSON.stringify({at_ms:now,sale:null})]) {
@@ -62,20 +62,20 @@ test('new winners do not move active quality, bulk or local assignments', () => 
   const time = now + 60_000;
   const retained = [sale,october].map(s => ({...s,book_ms:time}));
   const winner = {...sale,model:'gpt-6.2-sol',provider_id:'new',score:48,book_ms:time,since_ms:time,output_micro:1000};
-  writeFileSync(file,JSON.stringify({at_ms:time,sale:winner,retained}));
+  writeFileSync(file,JSON.stringify({...fixture,at_ms:time,sale:winner,retained}));
   expect(offline.current(file,time)).toBeUndefined();
   expect(quality.current(file,time+40_000)).toMatchObject({id:sale.model,seller:'vendor',issued:time});
   expect(bulk.current(file,time+40_000)?.id).toBe(october.model);
   expect(start(time).current(file,time)?.id).toBe(winner.model);
   expect(start(time,true).current(file,time)?.seller).toBe('new');
   const cheaper = {...retained[0],provider_id:'cheaper',output_micro:2000};
-  writeFileSync(file,JSON.stringify({at_ms:time,sale:cheaper,retained}));
+  writeFileSync(file,JSON.stringify({...fixture,at_ms:time,sale:cheaper,retained}));
   expect(quality.current(file,time)?.seller).toBe('vendor');
   expect(start(time).current(file,time)?.seller).toBe('cheaper');
-  writeFileSync(file,JSON.stringify({at_ms:time,sale:cheaper}));
+  writeFileSync(file,JSON.stringify({...fixture,at_ms:time,sale:cheaper}));
   expect(quality.current(file,time)).toBeUndefined();
   expect(history.at(-1)).toBeNull();
-  writeFileSync(file,JSON.stringify({at_ms:time,sale:retained[0]}));
+  writeFileSync(file,JSON.stringify({...fixture,at_ms:time,sale:retained[0]}));
   expect(quality.current(file,time)).toBeUndefined();
   expect(start(time).current(file,time)?.seller).toBe('vendor');
 }));
@@ -87,23 +87,24 @@ test('expired, interrupted and over-budget renewals permanently retire the assig
     const worker = new Assignment('auto',lease(file,now)!, pin => history.push(pin));
     const time = now+100_000;
     const next = {...sale,book_ms:time};
-    writeFileSync(file,JSON.stringify({at_ms:time,sale:{...next,...update}}));
+    writeFileSync(file,JSON.stringify({...fixture,at_ms:time,sale:{...next,...update}}));
     expect(worker.current(file,time)).toBeUndefined();
-    writeFileSync(file,JSON.stringify({at_ms:time,sale:next}));
+    writeFileSync(file,JSON.stringify({...fixture,at_ms:time,sale:next}));
     expect(worker.current(file,time)).toBeUndefined();
     expect(history).toEqual([{id:sale.model,seller:'vendor',since:now},null]);
   }
 }));
 
 test('a rejection retires only its own assignment; no midstream replay or retirement on abort', () => withState(async file => {
-  writeFileSync(file,JSON.stringify(fixture));
-  for (const mode of ['early','partial','abort']) {
+  for (const [index,mode] of ['early','partial','abort'].entries()) {
     const attempts: string[] = [];
     const history: (Pin | null)[] = [];
-    const worker = new Assignment('auto',lease(file,now)!, pin => history.push(pin));
-    const sibling = new Assignment('auto',lease(file,now)!, pin => history.push(pin));
+    const time = now + 10_000 + index;
+    writeFileSync(file,JSON.stringify({...fixture,at_ms:time,sale:{...sale,provider_id:'rejection'}}));
+    const worker = new Assignment('auto',lease(file,time)!, pin => history.push(pin));
+    const sibling = new Assignment('auto',lease(file,time)!, pin => history.push(pin));
     const seen: string[] = [];
-    await route(worker.current(file,now), async target => (async function* (): AsyncGenerator<AssistantMessageEvent> {
+    await route(worker.current(file,time), async target => (async function* (): AsyncGenerator<AssistantMessageEvent> {
       attempts.push(target.provider);
       if (target.provider === 'basalt') {
         yield {type:'done',reason:'stop',message:message('local')};
@@ -111,13 +112,14 @@ test('a rejection retires only its own assignment; no midstream replay or retire
       }
       if (mode === 'partial') yield {type:'toolcall_start',partial:message('cloud'),contentIndex:0};
       yield {type:'error',reason:mode === 'abort' ? 'aborted' : 'error',error:message('cloud')};
-    })(), event => seen.push(event.type), () => worker.retire());
+    })(), event => seen.push(event.type), failed => worker.reject(failed));
     expect(attempts).toEqual(mode === 'early' ? ['surplus','basalt'] : ['surplus']);
     expect(seen).toEqual(mode === 'early' ? ['done'] : mode === 'partial' ? ['toolcall_start','error'] : ['error']);
-    expect(worker.current(file,now)?.seller).toBe(mode === 'abort' ? 'vendor' : undefined);
-    expect(sibling.current(file,now)?.seller).toBe('vendor');
+    expect(worker.current(file,time)?.seller).toBe(mode === 'abort' ? 'rejection' : undefined);
+    expect(sibling.current(file,time)?.seller).toBe('rejection');
+    expect(lease(file,time)?.seller).toBe(mode === 'abort' ? 'rejection' : undefined);
     const resumed = new Assignment('auto',history.at(-1)!, pin => history.push(pin),true);
-    expect(resumed.current(file,now)?.seller).toBe(mode === 'abort' ? 'vendor' : undefined);
+    expect(resumed.current(file,time)?.seller).toBe(mode === 'abort' ? 'rejection' : undefined);
   }
 }));
 
@@ -130,22 +132,36 @@ test('100K context fits local; long prompts reserve template space and never sil
   expect(replyBudget(125_952,131072)).toBe(1024);
   expect(() => replyBudget(125_953,131072)).toThrow('compact');
   expect(() => replyBudget(100_000,98_304)).toThrow('compact');
+  for (const used of [NaN,Infinity,-1,2**32,100.5]) {
+    expect(() => replyBudget(used,131072)).toThrow('compact');
+  }
 });
 
-test('fourth worker goes bulk without counting later siblings or shell jobs', () => {
-  const jobs = ['a','b','c','d'].map(id => ({type:'task',id}));
-  jobs.unshift({type:'bash',id:'shell'});
-  expect(jobs.slice(1).map(job => isBulk(0,job.id,jobs))).toEqual([false,false,false,true]);
-  expect(isBulk(2,'c',[])).toBe(false);
-  expect(isBulk(3,'d',[])).toBe(true);
-  expect(isBulk(undefined,'e',jobs)).toBe(true);
+test('bulk starts with the first task; complex and explicitly pinned quality work stay strong', () => {
+  for (const agent of ['task','scout','sonic']) {
+    expect(isBulk(agent,'auto')).toBe(true);
+    expect(isBulk(agent,'quality')).toBe(false);
+  }
+  expect(isBulk('reviewer','auto')).toBe(false);
+});
+
+test('optional routes never send Surplus controls and cannot exceed price limits', () => {
+  const pin = {id:'openai/gpt-6-luna',seller:'deals-mart',provider:'deals-mart',url:'https://api.martllm.com/v1',
+    effort:'max' as const,issued:now,since:now,price:688};
+  expect(pinnedPayload({model:pin.id,provider:{sort:'latency'}},pin)).toEqual({
+    model:pin.id,reasoning_effort:'max',provider:{sort:'price',max_price:{prompt:0.0002,completion:0.001}},
+  });
+  expect(() => pinnedPayload({model:'other'},pin)).toThrow('Unexpected worker model');
+  const free = {...pin,id:'z-ai/glm-5.3:free',provider:'openrouter',price:0};
+  expect(pinnedPayload({model:free.id},free)).toEqual({model:free.id,reasoning:{effort:'max'},
+    provider:{max_price:{prompt:0,completion:0},allow_fallbacks:false}});
 });
 
 test('quality floor is 35; October and Luna are bulk-only', () => withState(async file => {
   const quality = {...sale,score:35};
   const bulk = {...sale,model:'deepseek-v4.1-flash-1017',score:32.4,output_micro:12000};
   const store = (primary: typeof sale | null, override: typeof sale | null) =>
-    writeFileSync(file,JSON.stringify({at_ms:now,sale:primary,bulk:override}));
+    writeFileSync(file,JSON.stringify({...fixture,sale:primary,bulk:override}));
   store(quality,bulk);
   expect(lease(file,now)?.id).toBe(quality.model);
   expect(lease(file,now,true)?.id).toBe(bulk.model);
@@ -166,10 +182,13 @@ test('quality floor is 35; October and Luna are bulk-only', () => withState(asyn
   const deal = lease(file,now,true);
   expect(deal).toMatchObject({id:luna.model,provider:'surplus-cheap',price:545,
     url:'https://api.surplusintelligence.ai/min99/v1',effort:'max'});
-  writeFileSync(file,JSON.stringify({at_ms:now,sale:quality,bulk:{...bulk,output_micro:100},retained:[luna]}));
+  writeFileSync(file,JSON.stringify({...fixture,sale:quality,bulk:{...bulk,output_micro:100},retained:[luna]}));
   expect(lease(file,now,true)?.id).toBe(bulk.model);
-  expect(lease(file,now,true,deal)?.id).toBe(luna.model);
-  expect(lease(file,now,false,deal)).toBeUndefined();
+  const pins: (Pin|null)[] = [];
+  const bulkWorker = new Assignment('bulk',deal,pin => pins.push(pin));
+  const qualityWorker = new Assignment('auto',deal,pin => pins.push(pin));
+  expect(bulkWorker.current(file,now)?.id).toBe(luna.model);
+  expect(qualityWorker.current(file,now)).toBeUndefined();
   store({...luna,score:40},null);
   expect(lease(file,now)).toBeUndefined();
   expect(lease(file,now,true)).toBeUndefined();

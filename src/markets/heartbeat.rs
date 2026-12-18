@@ -1,56 +1,21 @@
-use super::{SI, available, order_book, valid};
-use crate::{
-    Http,
-    benchmark::{Benchmarks, FLOOR, LUNA, OCTOBER},
-    load, save,
+use super::{SI, available, order_book};
+use crate::{Http, Snapshot, benchmark::Benchmarks, load, save};
+use ai_deals::{
+    HUB, Heartbeat, LUNA, MART, MAX_OUTPUT, NIM, SOURCES, Sale, TARGETS, TTL_MS, fresh, source,
+    valid,
 };
 use anyhow::{Result, ensure};
 use chrono::Utc;
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::Path};
 
-// Only configured OMP worker routes, never a model supplied by a marketplace.
-const TARGETS: [(&str, u64); 7] = [
-    (LUNA, 99),
-    (OCTOBER, 90),
-    ("deepseek-v4.1-flash-1214", 90),
-    ("glm-5.4", 90),
-    ("gpt-6.2-sol", 99),
-    ("gpt-6.1-sol", 99),
-    ("gpt-6-sol", 99),
-];
 const FILE: &str = "heartbeat.json";
-const TTL_MS: i64 = 90_000;
 
-#[derive(Serialize, Deserialize)]
-struct Sale {
-    model: String,
-    provider_id: String,
-    output_micro: u64,
-    score: f64,
-    book_ms: i64,
-    #[serde(default)]
-    since_ms: i64,
-}
-#[derive(Default, Serialize, Deserialize)]
-struct Heartbeat {
-    at_ms: i64,
-    sale: Option<Sale>,
-    #[serde(default)]
-    bulk: Option<Sale>,
-    // Other sellers still eligible to renew existing assignments.
-    #[serde(default)]
-    retained: Vec<Sale>,
-}
-fn fresh(ms: i64, now: i64) -> bool {
-    (0..TTL_MS).contains(&now.saturating_sub(ms))
-}
 fn offer(row: &Value, floor: u64) -> Option<(u64, &str)> {
     let price = row["effective_output_per_1m"].as_u64()?;
     let seller = row["provider_id"].as_str()?;
-    if price > 50_000 || !valid(seller) || !available(row) {
+    if price > MAX_OUTPUT || !valid(seller) || !available(row) {
         return None;
     }
     // Match the configured minNN combined discount, without trusting rounded percentages.
@@ -79,7 +44,41 @@ fn select(id: &str, floor: u64, score: f64, data: &Value, now: i64) -> Result<Ve
         })
         .collect())
 }
-fn candidates(dir: &Path) -> Result<Vec<Sale>> {
+fn supplement(offers: &mut Vec<Sale>, snapshot: Snapshot, scores: &Benchmarks, now: i64) {
+    // The scan runs every five minutes. Never renew a stopped feed indefinitely.
+    let Ok(checked) = chrono::DateTime::parse_from_rfc3339(&snapshot.checked) else {
+        return;
+    };
+    let age = now.saturating_sub(checked.timestamp_millis());
+    if !(0..360_000).contains(&age) {
+        return;
+    }
+    for (model, output_micro) in snapshot.capacity {
+        let Some(s) = source(&model) else { continue };
+        let identity = match s.model {
+            MART => LUNA,
+            HUB => "glm-5.4",
+            id => id,
+        };
+        let Some(benchmark) = scores.worker_score(identity) else {
+            continue;
+        };
+        let effort = if s.model == NIM { "default" } else { "max" };
+        if !benchmark.effort.eq_ignore_ascii_case(effort) {
+            continue;
+        }
+        offers.push(Sale {
+            model,
+            provider_id: s.provider.into(),
+            output_micro,
+            score: benchmark.score,
+            book_ms: now - (age - (360_000 - TTL_MS)).max(0),
+            since_ms: now,
+        });
+    }
+}
+
+fn candidates(dir: &Path) -> Result<(Vec<Sale>, f64)> {
     let scores: Benchmarks = load(dir, "benchmarks.json")?;
     ensure!(
         scores.recent(Utc::now().timestamp_millis()),
@@ -89,7 +88,8 @@ fn candidates(dir: &Path) -> Result<Vec<Sale>> {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(TARGETS.len())
         .build()?;
-    Ok(pool.install(|| {
+    let local = scores.local_score()?;
+    let mut offers = pool.install(|| {
         TARGETS
             .par_iter()
             .filter_map(|&(id, floor)| {
@@ -115,90 +115,48 @@ fn candidates(dir: &Path) -> Result<Vec<Sale>> {
                 }
             })
             .flatten_iter()
-            .collect()
-    }))
+            .collect::<Vec<_>>()
+    });
+    match load(dir, "offers.json") {
+        Ok(snapshot) => supplement(
+            &mut offers,
+            snapshot,
+            &scores,
+            Utc::now().timestamp_millis(),
+        ),
+        Err(e) => eprintln!("Skipping supplemental capacity: {e:#}"),
+    }
+    Ok((offers, local))
 }
-impl Heartbeat {
-    fn renewals(&self, offers: &mut [Sale], at_ms: i64) {
-        // A missed sale or expired heartbeat ends the lease even if the worker was idle.
-        let prior: BTreeMap<_, _> = self
-            .sale
-            .iter()
-            .chain(&self.bulk)
-            .chain(&self.retained)
-            .filter(|s| fresh(s.book_ms, at_ms) && s.since_ms > 0 && s.since_ms <= self.at_ms)
-            .map(|s| ((s.model.as_str(), s.provider_id.as_str()), s.since_ms))
-            .collect();
-        for sale in offers {
-            sale.since_ms = prior
-                .get(&(sale.model.as_str(), sale.provider_id.as_str()))
-                .copied()
-                .unwrap_or(at_ms);
-        }
+fn show(beat: &Heartbeat, now: i64) {
+    let public = std::env::var("AI_DEALS_PUBLIC").as_deref() == Ok("1");
+    let mut router = ai_deals::Router::create();
+    for s in SOURCES {
+        let configured = std::env::var_os(s.key).is_some_and(|k| !k.is_empty());
+        router.access(s.provider, configured, public);
     }
-    fn choose(mut offers: Vec<Sale>, at_ms: i64) -> Self {
-        offers.retain(|s| fresh(s.book_ms, at_ms));
-        let quality = offers
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.score >= FLOOR && !matches!(s.model.as_str(), OCTOBER | LUNA))
-            .max_by(|(_, a), (_, b)| {
-                a.score
-                    .total_cmp(&b.score)
-                    .then_with(|| b.output_micro.cmp(&a.output_micro))
-            })
-            .map(|(i, _)| i);
-        let sale = quality.map(|i| offers.swap_remove(i));
-        // A missing bulk override means the quality winner is also cheapest.
-        let cheapest = offers
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| {
-                sale.as_ref()
-                    .is_none_or(|q| s.output_micro < q.output_micro)
-            })
-            .min_by(|(_, a), (_, b)| {
-                a.output_micro
-                    .cmp(&b.output_micro)
-                    .then_with(|| b.score.total_cmp(&a.score))
-            })
-            .map(|(i, _)| i);
-        let bulk = cheapest.map(|i| offers.swap_remove(i));
-        Self {
-            at_ms,
-            sale,
-            bulk,
-            retained: offers,
-        }
+    if let Some(score) = beat.local_score {
+        println!("Cloud must beat local Qwen4 35B A3B · AA {score:.2}");
     }
-
-    fn display(&self, now: i64) {
-        let quality = self.sale.as_ref().filter(|s| fresh(s.book_ms, now));
-        let bulk = self
-            .bulk
-            .as_ref()
-            .filter(|s| fresh(s.book_ms, now))
-            .or(quality);
-        for (label, route) in [("Quality", quality), ("Bulk", bulk)] {
-            let Some(sale) = route.filter(|_| fresh(self.at_ms, now)) else {
-                println!("{label}: local · no active Surplus lease");
-                continue;
-            };
-            println!(
-                "{label}: Surplus {}:max via {} · AA {:.2} · ${:.6}/M output · {}s remaining",
-                sale.model,
-                sale.provider_id,
-                sale.score,
-                sale.output_micro as f64 / 1_000_000.0,
-                (TTL_MS - (now - sale.book_ms)) / 1000
-            );
-        }
-        println!("Local order: RTX 5090 Qwen:max → RTX 3090 Qwen:high");
+    for (label, bulk) in [("Quality", false), ("Bulk", true)] {
+        let Some(sale) = beat.winner(bulk, now, |s| router.allowed(s)) else {
+            println!("{label}: local · no active lease");
+            continue;
+        };
+        println!(
+            "{label}: {} via {} · AA {:.2} · ${:.6}/M output · {}s remaining",
+            sale.model,
+            sale.provider_id,
+            sale.score,
+            sale.output_micro as f64 / 1_000_000.0,
+            (TTL_MS - (now - sale.book_ms)) / 1000
+        );
     }
+    println!("Local order: RTX 5090 Qwen:max → RTX 3090 Qwen:high");
 }
 pub(crate) fn display(dir: &Path) -> Result<()> {
     let beat: Heartbeat = load(dir, FILE)?;
-    beat.display(Utc::now().timestamp_millis());
+    show(&beat, Utc::now().timestamp_millis());
     Ok(())
 }
 pub(crate) fn renew(dir: &Path) -> Result<()> {
@@ -209,10 +167,10 @@ pub(crate) fn renew(dir: &Path) -> Result<()> {
         .open(dir.join("heartbeat.lock"))?;
     lock.try_lock()?;
     let result = load::<Heartbeat>(dir, FILE).and_then(|previous| {
-        let mut offers = candidates(dir)?;
+        let (mut offers, local) = candidates(dir)?;
         let at_ms = Utc::now().timestamp_millis();
         previous.renewals(&mut offers, at_ms);
-        Ok(Heartbeat::choose(offers, at_ms))
+        Ok(Heartbeat::choose(offers, at_ms, local))
     });
     let beat = match result {
         Ok(beat) => beat,
@@ -222,13 +180,14 @@ pub(crate) fn renew(dir: &Path) -> Result<()> {
         }
     };
     save(dir, FILE, &beat)?;
-    beat.display(beat.at_ms);
+    show(&beat, beat.at_ms);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ai_deals::OCTOBER;
     use serde_json::json;
     #[test]
     fn quality_and_bulk_choose_independently() {
@@ -247,6 +206,7 @@ mod tests {
                 candidate(OCTOBER, 32.40, 12_000),
             ],
             1000,
+            24.71,
         );
         assert_eq!(
             routes.sale.as_ref().map(|s| s.model.as_str()),
@@ -263,16 +223,18 @@ mod tests {
                     candidate(OCTOBER, 32.40, 12_000),
                 ],
                 1000,
+                24.71,
             );
             assert!(deals.sale.is_none());
             assert_eq!(deals.bulk.as_ref().map(|s| s.model.as_str()), Some(winner));
         }
-        let only = Heartbeat::choose(vec![candidate(OCTOBER, 32.40, 100)], 1000);
+        let only = Heartbeat::choose(vec![candidate(OCTOBER, 32.40, 100)], 1000, 24.71);
         assert!(only.sale.is_none());
         assert!(only.bulk.is_some());
         let tie = Heartbeat::choose(
             vec![candidate(OCTOBER, 32.40, 0), candidate("glm-5.4", 35.0, 0)],
             1000,
+            24.71,
         );
         assert_eq!(tie.sale.as_ref().map(|s| s.model.as_str()), Some("glm-5.4"));
         assert!(tie.bulk.is_none());
@@ -289,7 +251,7 @@ mod tests {
             let data = json!({"model":id,"book_as_of":time,"offers":offers});
             let mut list = select(id, 90, 41.68, &data, time)?;
             prev.renewals(&mut list, time);
-            Ok(Heartbeat::choose(list, time))
+            Ok(Heartbeat::choose(list, time, 24.71))
         };
         let first = next(&Heartbeat::default(), 1000, vec![row("old", 30000)])?;
         let beat = next(
