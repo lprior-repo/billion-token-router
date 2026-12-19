@@ -10,8 +10,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeSet, str::FromStr};
 
-pub(crate) mod heartbeat;
-
 pub const SI: &str = "https://api.surplusintelligence.ai/api/markets";
 const HARBOR: &str = "https://tokenharbor.ai/models";
 const KIMI: &str = "moonshotai/kimi-k3.1-pro";
@@ -119,7 +117,6 @@ fn surplus(data: &Value, out: &mut Listings) -> Result<()> {
             continue;
         }
         let providers = row["providers"].as_array().into_iter().flatten();
-        // The blended-cost ranking can lag the books, so include nearby provider asks.
         if std::iter::once(row).chain(providers).any(|r| {
             r["best_output_per_1m"]
                 .as_u64()

@@ -1,0 +1,1 @@
+{"model":"ai-deals/auto","messages":[{"role":"user","content":"hi \"there\""}],"stream":true,"reasoning_effort":"low","max_completion_tokens":99,"provider":"evil","stream_options":{"include_usage":false},"tools":[{"type":"function"}],"chat_template_kwargs":{"enable_thinking":false,"keep":1}}

@@ -9,7 +9,8 @@ use std::{
     path::Path,
 };
 
-use ai_deals::{FLOOR, FREE_GLM, LOCAL_MODEL, LUNA, OCTOBER};
+use crate::{FLOOR, FREE_GLM, LUNA, OCTOBER};
+use ai_deals_core::domain::LOCAL_MODEL;
 
 const AA: &str = "https://artificialanalysis.ai";
 
@@ -65,7 +66,7 @@ impl Benchmarks {
         self.measured(model).filter(|entry| entry.score >= FLOOR)
     }
 
-    pub(crate) fn local_score(&self) -> Result<f64> {
+    pub fn local_score(&self) -> Result<f64> {
         let baseline = self
             .measured(LOCAL_MODEL)
             .filter(|s| {
@@ -95,7 +96,6 @@ impl Benchmarks {
         if !(0.0..=100.0).contains(&score.score) {
             return None;
         }
-        // The undated marketplace ID is an older build, unlike AA's undated slug.
         if key == "deepseek-v4-1-flash"
             && (leaf(model) != "deepseek-v4.1-flash-1214"
                 || !score.name.split_whitespace().any(|s| s == "1214"))
@@ -119,7 +119,6 @@ impl Benchmarks {
     }
 }
 
-// Decode only the JSON payloads, never run scripts supplied by a site.
 pub fn chunks(page: &str) -> Result<String> {
     let mut data = String::new();
     for part in page.split("self.__next_f.push([1,").skip(1) {

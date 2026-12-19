@@ -1,0 +1,1 @@
+{"providers":[{"provider":"prov-a","tps_p50":598.8,"tps_samples":442331},{"provider":"prov-b","tps_p50":73.3,"tps_samples":12},{"provider":"prov-c","tps_p50":-5,"tps_samples":100}]}

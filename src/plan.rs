@@ -1,0 +1,236 @@
+use ai_deals_core::{
+    core::{Arrival, Attempt, Cause, Dispatch, Lane, Refusal, Status, WAIT_LIMIT_MS, WINDOW},
+    domain::{Gpu, Millis, RequestId, SellerId, SessionId, Tokens},
+    wire::{Body as Request, estimate_context},
+};
+use axum::http::{HeaderMap, StatusCode, header};
+use serde_json::{Value, json};
+use std::{fmt::Write as _, time::Duration};
+
+pub const ERROR_BODY: usize = 64 * 1024;
+pub const FULL_BODY: usize = 64 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct Tuning {
+    pub surplus: String,
+    pub cloud_first: Duration,
+    pub local_first: Duration,
+    pub idle: Duration,
+    pub tick: Duration,
+    pub poll: Duration,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            surplus: crate::SURPLUS.to_owned(),
+            cloud_first: Duration::from_secs(120),
+            local_first: Duration::from_secs(300),
+            idle: Duration::from_secs(300),
+            tick: Duration::from_secs(1),
+            poll: Duration::from_secs(30),
+        }
+    }
+}
+
+pub fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok()
+}
+
+pub fn bearer(headers: &HeaderMap) -> Option<String> {
+    header_str(headers, header::AUTHORIZATION.as_str())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_owned)
+        .filter(|k| !k.is_empty() && k != "local")
+}
+
+pub fn arrival(id: RequestId, headers: &HeaderMap, body: &Request, len: usize) -> Arrival {
+    let context = header_str(headers, "x-ai-deals-context")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or_else(|| estimate_context(len), Tokens::new);
+    Arrival {
+        id,
+        session: header_str(headers, "x-ai-deals-session")
+            .and_then(|s| SessionId::try_from(s).ok()),
+        lane: if bearer(headers).is_some() {
+            body.lane
+        } else {
+            Lane::Local
+        },
+        context,
+        requested: body.requested.unwrap_or(Tokens::new(u32::MAX)),
+    }
+}
+
+pub struct Outbound {
+    pub url: String,
+    pub body: Vec<u8>,
+    pub bearer: Option<String>,
+}
+
+pub fn outbound(dispatch: &Dispatch, headers: &HeaderMap, tuning: &Tuning) -> Outbound {
+    let key = bearer(headers);
+    let (url, bearer) = match &dispatch.attempt {
+        Attempt::Cloud(route) => (
+            format!(
+                "{}/min{}/v1/chat/completions",
+                tuning.surplus,
+                route.floor.get()
+            ),
+            key,
+        ),
+        Attempt::Local(gpu) => (gpu.url().to_owned(), None),
+    };
+    Outbound {
+        url,
+        body: Vec::new(),
+        bearer,
+    }
+}
+
+pub fn first_wait(dispatch: &Dispatch, tuning: &Tuning) -> Duration {
+    match &dispatch.attempt {
+        Attempt::Cloud(_) => tuning.cloud_first,
+        Attempt::Local(_) => tuning.local_first,
+    }
+}
+
+pub fn recv_wait() -> Duration {
+    Duration::from_millis(WAIT_LIMIT_MS.unsigned_abs()) + Duration::from_secs(30)
+}
+
+pub fn cause(e: &reqwest::Error) -> Cause {
+    if e.is_connect() {
+        Cause::Connect
+    } else if e.is_timeout() {
+        Cause::Timeout
+    } else {
+        Cause::Stream
+    }
+}
+
+pub fn seller(headers: &reqwest::header::HeaderMap) -> Option<SellerId> {
+    let raw = headers.get("x-si-provider-family")?.to_str().ok()?;
+    SellerId::try_from(raw.to_ascii_lowercase()).ok()
+}
+
+pub fn route_label(dispatch: &Dispatch, seller: Option<&SellerId>) -> String {
+    match &dispatch.attempt {
+        Attempt::Cloud(r) => format!(
+            "surplus/{}@{}",
+            r.model,
+            seller.map_or("?", SellerId::as_str)
+        ),
+        Attempt::Local(g) => format!("local/{}", g.name()),
+    }
+}
+
+pub fn error_json(kind: &str, message: &str) -> Value {
+    json!({"error":{"message":message,"type":kind,"code":kind}})
+}
+
+pub struct Refused {
+    pub status: StatusCode,
+    pub body: Value,
+    pub retry_after: bool,
+}
+
+pub fn refusal(refusal: Refusal, context: Tokens) -> Refused {
+    match refusal {
+        Refusal::Context => Refused {
+            status: StatusCode::BAD_REQUEST,
+            body: error_json(
+                "context_length_exceeded",
+                &format!(
+                    "This model's maximum context length is {WINDOW} tokens. However, your messages resulted in {} tokens.",
+                    context.get()
+                ),
+            ),
+            retry_after: false,
+        },
+        Refusal::Busy | Refusal::Waited => Refused {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            body: error_json("overloaded", "ai-deals: every local slot is busy"),
+            retry_after: true,
+        },
+        r => Refused {
+            status: StatusCode::BAD_GATEWAY,
+            body: error_json("upstream_unavailable", &format!("ai-deals: {r:?}")),
+            retry_after: false,
+        },
+    }
+}
+
+pub fn render(s: &Status, at: Millis) -> String {
+    let mut out = String::new();
+    let books = s
+        .books_at
+        .map_or("never".into(), |b| format!("{}s ago", at.since(b) / 1000));
+    let _ = writeln!(
+        out,
+        "Books: {books} · local Qwen AA {}",
+        s.local.as_deref().unwrap_or("?")
+    );
+    if s.plan.is_empty() {
+        let _ = writeln!(
+            out,
+            "Cloud: nothing smarter than local under $0.01/M output → GPUs"
+        );
+    }
+    for (i, r) in s.plan.iter().enumerate() {
+        let sellers: Vec<&str> = r.ids().map(SellerId::as_str).collect();
+        let _ = writeln!(
+            out,
+            "{}. {} AA {} · ≤${:.6}/M out · gate min{} · {}",
+            i + 1,
+            r.model,
+            r.score,
+            r.output.get() as f64 / 1e6,
+            r.floor.get(),
+            sellers.join(" → ")
+        );
+    }
+    for (g, c) in Gpu::ALL.iter().zip(s.cards) {
+        let down = if c.down_until > at {
+            format!(" (down {})", when(c.down_until, at))
+        } else {
+            String::new()
+        };
+        let _ = writeln!(out, "{}: {}/{} busy{down}", g.name(), c.busy, Gpu::SLOTS);
+    }
+    let _ = writeln!(
+        out,
+        "Queue {} · in flight {} · sessions {}",
+        s.waiting, s.inflight, s.sessions
+    );
+    for (m, until) in &s.ejected {
+        let _ = writeln!(out, "Ejected {m} for {}", when(*until, at));
+    }
+    for (seller, until) in &s.blocked {
+        let _ = writeln!(
+            out,
+            "Blocked seller {seller} for {} (overcharge)",
+            when(*until, at)
+        );
+    }
+    if let Some(off) = s.cloud_off_until {
+        let _ = writeln!(out, "Cloud paused {} (auth or balance)", when(off, at));
+    }
+    let l = s.ledger;
+    let _ = writeln!(
+        out,
+        "Requests {} · cloud attempts {} · local attempts {} · failovers {} · refused {} · overcharges {} · spend ${:.6}",
+        l.arrived,
+        l.cloud,
+        l.local,
+        l.failovers,
+        l.rejected,
+        l.overcharges,
+        l.spend.get() as f64 / 1e6
+    );
+    out
+}
+
+fn when(at: Millis, now: Millis) -> String {
+    format!("{}s", at.since(now).max(0) / 1000)
+}

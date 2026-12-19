@@ -1,0 +1,502 @@
+mod sim;
+
+use sim::*;
+
+fn assert_u64(st: &serde_json::Value, path: &str, expected: u64) {
+    assert_eq!(
+        st.pointer(path).and_then(serde_json::Value::as_u64),
+        Some(expected),
+        "{path} mismatch in {st}"
+    );
+}
+
+#[test]
+fn cloud_sse_success() {
+    let fixture = fixture(
+        "sse",
+        (11400, 11000, 11001, 18443),
+        GpuMode::Fast,
+        SurplusMode::Normal,
+        true,
+        vec![sol_market()],
+        None,
+    );
+    let router = fixture.router;
+    let min50 = fixture.min50_hits.clone();
+    let gpu_hits = fixture.gpu_hits.clone();
+    let case = async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let hit = send_request(
+            router,
+            "POST",
+            "/v1/chat/completions",
+            None,
+            Some(&chat_body("gpt-6.2-sol", true)),
+            &[],
+        )
+        .await;
+        assert_eq!(hit.status, StatusCode::OK);
+        assert_eq!(hit.route.as_deref(), Some("surplus/gpt-6.2-sol@s1"));
+        assert!(String::from_utf8_lossy(&hit.body).contains("hi"));
+        let st = status_json_by(router).await;
+        assert_u64(&st, "/ledger/cloud", 1);
+        assert_u64(&st, "/ledger/failovers", 0);
+        assert_u64(&st, "/ledger/spend", 5);
+        assert_eq!(min50.load(Ordering::SeqCst), 1);
+        assert_eq!(gpu_hits.load(Ordering::SeqCst), 0);
+        Ok(())
+    };
+    run_case(fixture, case);
+}
+
+async fn status_json_by(router: SocketAddr) -> serde_json::Value {
+    let hit = send_request(router, "GET", "/status.json", None, None, &[]).await;
+    assert_eq!(hit.status, StatusCode::OK);
+    serde_json::from_slice(&hit.body).unwrap()
+}
+
+#[test]
+fn cloud_503_then_timeout_then_local() {
+    let fixture = fixture(
+        "503",
+        (11406, 11000, 11001, 18449),
+        GpuMode::Fast,
+        SurplusMode::Min50503Hang99,
+        true,
+        vec![sol_market(), glm_market()],
+        Some(Duration::from_secs(5)),
+    );
+    let router = fixture.router;
+    let min50 = fixture.min50_hits.clone();
+    let min99 = fixture.min99_hits.clone();
+    let gpu_hits = fixture.gpu_hits.clone();
+    let case = async move {
+        let hit = send_request(
+            router,
+            "POST",
+            "/v1/chat/completions",
+            None,
+            Some(&chat_body("gpt-6.2-sol", true)),
+            &[],
+        )
+        .await;
+        assert_eq!(hit.status, StatusCode::OK);
+        assert_eq!(hit.route.as_deref(), Some("local/RTX 5090"));
+        let st = status_json_by(router).await;
+        assert_u64(&st, "/ledger/failovers", 2);
+        assert_u64(&st, "/ledger/local", 1);
+        assert_u64(&st, "/ledger/cloud", 2);
+        assert_eq!(min50.load(Ordering::SeqCst), 1);
+        assert_eq!(min99.load(Ordering::SeqCst), 1);
+        assert_eq!(gpu_hits.load(Ordering::SeqCst), 1);
+        Ok(())
+    };
+    run_case(fixture, case);
+}
+
+#[test]
+fn sse_error_falls_local() {
+    let fixture = fixture(
+        "glmsse",
+        (11407, 11000, 11001, 18450),
+        GpuMode::Fast,
+        SurplusMode::Min50SseError,
+        true,
+        vec![glm_market()],
+        None,
+    );
+    let router = fixture.router;
+    let min99 = fixture.min99_hits.clone();
+    let gpu_hits = fixture.gpu_hits.clone();
+    let case = async move {
+        let hit = send_request(
+            router,
+            "POST",
+            "/v1/chat/completions",
+            None,
+            Some(&chat_body("glm-5.4", true)),
+            &[],
+        )
+        .await;
+        assert_eq!(hit.status, StatusCode::OK);
+        assert_eq!(hit.route.as_deref(), Some("local/RTX 5090"));
+        assert!(String::from_utf8_lossy(&hit.body).contains("hi"));
+        let st = status_json_by(router).await;
+        assert_u64(&st, "/ledger/failovers", 1);
+        assert_u64(&st, "/ledger/local", 1);
+        assert_eq!(min99.load(Ordering::SeqCst), 1);
+        assert_eq!(gpu_hits.load(Ordering::SeqCst), 1);
+        Ok(())
+    };
+    run_case(fixture, case);
+}
+
+#[test]
+fn failure_after_first_byte_is_not_replayed() {
+    let fixture = fixture(
+        "noreplay",
+        (11401, 11000, 11001, 18444),
+        GpuMode::Fast,
+        SurplusMode::Min50VisibleThenError,
+        true,
+        vec![sol_market()],
+        None,
+    );
+    let router = fixture.router;
+    let min50 = fixture.min50_hits.clone();
+    let gpu_hits = fixture.gpu_hits.clone();
+    let case = async move {
+        let hit = send_request(
+            router,
+            "POST",
+            "/v1/chat/completions",
+            None,
+            Some(&chat_body("gpt-6.2-sol", true)),
+            &[],
+        )
+        .await;
+        assert_eq!(hit.status, StatusCode::OK);
+        let text = String::from_utf8_lossy(&hit.body);
+        assert!(text.contains("hi"));
+        assert!(text.contains("boom"));
+        let st = status_json_by(router).await;
+        assert_u64(&st, "/ledger/failovers", 0);
+        assert_u64(&st, "/ledger/cloud", 1);
+        assert_eq!(min50.load(Ordering::SeqCst), 1);
+        assert_eq!(gpu_hits.load(Ordering::SeqCst), 0);
+        Ok(())
+    };
+    run_case(fixture, case);
+}
+
+#[test]
+fn local_lane_bypasses_cloud() {
+    let fixture = fixture(
+        "lane",
+        (11402, 11000, 11001, 18445),
+        GpuMode::Fast,
+        SurplusMode::Normal,
+        true,
+        vec![sol_market()],
+        None,
+    );
+    let router = fixture.router;
+    let min50 = fixture.min50_hits.clone();
+    let gpu_hits = fixture.gpu_hits.clone();
+    let case = async move {
+        let hit = send_request(
+            router,
+            "POST",
+            "/v1/chat/completions",
+            Some("sk-live-1"),
+            Some(&chat_body("local", true)),
+            &[],
+        )
+        .await;
+        assert_eq!(hit.status, StatusCode::OK);
+        assert_eq!(hit.route.as_deref(), Some("local/RTX 5090"));
+        let st = status_json_by(router).await;
+        assert_u64(&st, "/ledger/cloud", 0);
+        assert_u64(&st, "/ledger/local", 1);
+        assert_eq!(gpu_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(min50.load(Ordering::SeqCst), 0);
+        Ok(())
+    };
+    run_case(fixture, case);
+}
+
+#[test]
+fn nine_concurrent_queue_for_slots() {
+    let fixture = fixture(
+        "queue",
+        (11403, 11000, 11001, 18446),
+        GpuMode::Hold(6),
+        SurplusMode::Normal,
+        true,
+        vec![sol_market()],
+        None,
+    );
+    let router = fixture.router;
+    let gpu_hits = fixture.gpu_hits.clone();
+    let case = async move {
+        let mut tasks = Vec::new();
+        for _ in 0..9 {
+            tasks.push(tokio::spawn(async move {
+                let body = chat_body("local", true);
+                send_request(
+                    router,
+                    "POST",
+                    "/v1/chat/completions",
+                    Some("sk-live-1"),
+                    Some(&body),
+                    &[],
+                )
+                .await
+            }));
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let st = status_json_by(router).await;
+        assert_u64(&st, "/waiting", 1);
+        assert_u64(&st, "/ledger/local", 8);
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let st = status_json_by(router).await;
+        assert_u64(&st, "/waiting", 0);
+        assert_u64(&st, "/ledger/local", 9);
+        assert_eq!(gpu_hits.load(Ordering::SeqCst), 9);
+        Ok(())
+    };
+    run_case(fixture, case);
+}
+
+#[test]
+fn disconnect_frees_gpu_slot() {
+    let fixture = fixture(
+        "disconnect",
+        (11404, 11000, 11001, 18447),
+        GpuMode::Hold(8),
+        SurplusMode::Normal,
+        true,
+        vec![sol_market()],
+        None,
+    );
+    let router = fixture.router;
+    let gpu_hits = fixture.gpu_hits.clone();
+    let case = async move {
+        let first = tokio::time::timeout(
+            Duration::from_secs(2),
+            send_request(
+                router,
+                "POST",
+                "/v1/chat/completions",
+                Some("sk-live-1"),
+                Some(&chat_body("local", true)),
+                &[],
+            ),
+        )
+        .await;
+        assert!(first.is_err(), "first request should be dropped mid-stream");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let second = send_request(
+            router,
+            "POST",
+            "/v1/chat/completions",
+            Some("sk-live-1"),
+            Some(&chat_body("local", true)),
+            &[],
+        )
+        .await;
+        assert_eq!(second.status, StatusCode::OK);
+        assert_eq!(second.route.as_deref(), Some("local/RTX 5090"));
+        let st = status_json_by(router).await;
+        assert_u64(&st, "/ledger/local", 2);
+        assert_u64(&st, "/waiting", 0);
+        assert!(gpu_hits.load(Ordering::SeqCst) >= 1);
+        Ok(())
+    };
+    run_case(fixture, case);
+}
+
+#[test]
+fn partition_routes_local() {
+    let fixture = fixture(
+        "partition",
+        (11409, 11000, 11001, 18452),
+        GpuMode::Fast,
+        SurplusMode::Normal,
+        true,
+        vec![sol_market(), glm_market()],
+        Some(Duration::from_secs(5)),
+    );
+    let router = fixture.router;
+    let gpu_hits = fixture.gpu_hits.clone();
+    let case = async move {
+        let warm = send_request(
+            router,
+            "POST",
+            "/v1/chat/completions",
+            None,
+            Some(&chat_body("gpt-6.2-sol", true)),
+            &[],
+        )
+        .await;
+        assert_eq!(warm.status, StatusCode::OK);
+        partition(ROUTER_IP, SURPLUS_IP);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let hit = send_request(
+            router,
+            "POST",
+            "/v1/chat/completions",
+            None,
+            Some(&chat_body("glm-5.4", true)),
+            &[],
+        )
+        .await;
+        assert_eq!(hit.status, StatusCode::OK);
+        assert_eq!(hit.route.as_deref(), Some("local/RTX 5090"));
+        let st = status_json_by(router).await;
+        assert_u64(&st, "/ledger/failovers", 1);
+        assert_u64(&st, "/ledger/local", 1);
+        assert_u64(&st, "/ledger/cloud", 2);
+        assert_eq!(gpu_hits.load(Ordering::SeqCst), 1);
+        Ok(())
+    };
+    run_case(fixture, case);
+}
+
+#[test]
+fn latency_times_out_to_local() {
+    let fixture = fixture(
+        "latency",
+        (11410, 11000, 11001, 18453),
+        GpuMode::Fast,
+        SurplusMode::Normal,
+        true,
+        vec![sol_market()],
+        Some(Duration::from_secs(5)),
+    );
+    let router = fixture.router;
+    let gpu_hits = fixture.gpu_hits.clone();
+    let case = async move {
+        let hit = send_request(
+            router,
+            "POST",
+            "/v1/chat/completions",
+            None,
+            Some(&chat_body("gpt-6.2-sol", true)),
+            &[],
+        )
+        .await;
+        assert_eq!(hit.status, StatusCode::OK);
+        assert_eq!(hit.route.as_deref(), Some("local/RTX 5090"));
+        let st = status_json_by(router).await;
+        assert_u64(&st, "/ledger/failovers", 1);
+        assert_u64(&st, "/ledger/local", 1);
+        assert_u64(&st, "/ledger/cloud", 1);
+        assert_eq!(gpu_hits.load(Ordering::SeqCst), 1);
+        Ok(())
+    };
+    let mut builder = turmoil::Builder::new();
+    builder.tick_duration(Duration::from_secs(1));
+    builder.simulation_duration(Duration::from_secs(1200));
+    builder.max_message_latency(Duration::from_secs(10));
+    let mut sim = builder.build();
+    let router_fixture = fixture.clone();
+    sim.host(ROUTER_IP, move || {
+        let fixture = router_fixture.clone();
+        async move { tokio::join!(router_host(fixture.clone()), gpu_in_router(fixture)).1 }
+    });
+    sim.host(SURPLUS_IP, move || {
+        let surplus = fixture.surplus;
+        let surplus_mode = fixture.surplus_mode;
+        let min50 = fixture.min50_hits.clone();
+        let min99 = fixture.min99_hits.clone();
+        async move { surplus_listener(surplus, surplus_mode, min50, min99).await }
+    });
+    sim.client(CLIENT_IP, case);
+    sim.run().unwrap();
+}
+
+#[test]
+fn missing_benchmarks_falls_local() {
+    let fixture = fixture(
+        "nobooks",
+        (11408, 11000, 11001, 18451),
+        GpuMode::Fast,
+        SurplusMode::NoBooks,
+        false,
+        vec![sol_market()],
+        None,
+    );
+    let router = fixture.router;
+    let case = async move {
+        let text = send_request(router, "GET", "/status", None, None, &[]).await;
+        assert_eq!(text.status, StatusCode::OK);
+        let text = String::from_utf8_lossy(&text.body).to_string();
+        assert!(text.contains("Books: never"), "status was: {text}");
+        let hit = send_request(
+            router,
+            "POST",
+            "/v1/chat/completions",
+            None,
+            Some(&chat_body("gpt-6.2-sol", true)),
+            &[],
+        )
+        .await;
+        assert_eq!(hit.status, StatusCode::OK);
+        assert_eq!(hit.route.as_deref(), Some("local/RTX 5090"));
+        let models = send_request(router, "GET", "/v1/models", None, None, &[]).await;
+        assert_eq!(models.status, StatusCode::OK);
+        Ok(())
+    };
+    run_case(fixture, case);
+}
+
+#[test]
+fn oversized_context_rejected() {
+    let fixture = fixture(
+        "context",
+        (11405, 11000, 11001, 18448),
+        GpuMode::Fast,
+        SurplusMode::Normal,
+        true,
+        vec![sol_market()],
+        None,
+    );
+    let router = fixture.router;
+    let min50 = fixture.min50_hits.clone();
+    let gpu_hits = fixture.gpu_hits.clone();
+    let case = async move {
+        let hit = send_request(
+            router,
+            "POST",
+            "/v1/chat/completions",
+            None,
+            Some(&chat_body("gpt-6.2-sol", true)),
+            &[("x-ai-deals-context", "131073")],
+        )
+        .await;
+        assert_eq!(hit.status, StatusCode::BAD_REQUEST);
+        assert!(String::from_utf8_lossy(&hit.body).contains("context_length_exceeded"));
+        assert_eq!(gpu_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(min50.load(Ordering::SeqCst), 0);
+        Ok(())
+    };
+    run_case(fixture, case);
+}
+
+#[test]
+fn non_stream_json_committed_with_spend() {
+    let fixture = fixture(
+        "glmjson",
+        (11411, 11000, 11001, 18454),
+        GpuMode::Fast,
+        SurplusMode::Normal,
+        true,
+        vec![glm_market()],
+        None,
+    );
+    let router = fixture.router;
+    let min99 = fixture.min99_hits.clone();
+    let case = async move {
+        let hit = send_request(
+            router,
+            "POST",
+            "/v1/chat/completions",
+            None,
+            Some(&chat_body("glm-5.4", false)),
+            &[],
+        )
+        .await;
+        assert_eq!(hit.status, StatusCode::OK);
+        assert_eq!(hit.route.as_deref(), Some("surplus/glm-5.4@s2"));
+        assert!(String::from_utf8_lossy(&hit.body).contains("hi"));
+        let st = status_json_by(router).await;
+        assert_u64(&st, "/ledger/cloud", 1);
+        assert_u64(&st, "/ledger/spend", 5);
+        assert_eq!(min99.load(Ordering::SeqCst), 1);
+        Ok(())
+    };
+    run_case(fixture, case);
+}

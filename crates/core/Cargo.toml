@@ -1,0 +1,36 @@
+[package]
+name = "ai-deals-core"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+arrayvec = { version = "0.7", features = ["serde"] }
+memchr = "2.8.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
+sonic-rs = "0.5.12"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+criterion = { version = "0.7", default-features = false }
+proptest = "1"
+rand = "0.9"
+rand_chacha = "0.9"
+rayon = "1"
+
+[[bench]]
+name = "core"
+harness = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+disallowed_methods = "deny"
+disallowed_types = "deny"
+disallowed_macros = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+dbg_macro = "deny"
+exit = "deny"
+mem_forget = "deny"

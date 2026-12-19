@@ -1,0 +1,925 @@
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    clippy::print_stderr
+)]
+
+use ai_deals_core::{
+    book::{Heartbeat, MAX_SELLERS, Market, Offer, Speeds, TTL_MS},
+    core::{
+        Arrival, Attempt, BLOCK_MS, CLOUD_OFF_MS, Cause, Core, Dispatch, EJECT_MAX_MS, Effect,
+        GPU_DOWN_MS, Input, Lane, REPLY, Refusal, Usage, WAIT_LIMIT_MS, reply_budget,
+    },
+    domain::{CAP, Gpu, Millis, ModelId, RequestId, SellerId, SessionId, Spend, Tokens, Tps},
+};
+use rand::{Rng as _, RngCore, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+use serde_json::Number;
+use std::{
+    collections::BTreeMap,
+    hash::{DefaultHasher, Hash, Hasher},
+};
+
+const MODELS: [&str; 6] = [
+    "gpt-6.3-astra",
+    "gpt-6.2-sol",
+    "glm-5.4",
+    "gpt-6-luna",
+    "kimi-k3",
+    "deepseek-v4.1-flash-1214",
+];
+const SELLERS: [&str; 6] = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
+const SESSIONS: u64 = 12;
+const STEPS: usize = 4_000;
+const START: Millis = Millis::new(1_800_000_000_000);
+
+struct Rng(ChaCha8Rng);
+
+impl Rng {
+    fn seeded(seed: u64) -> Self {
+        Self(ChaCha8Rng::seed_from_u64(seed))
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.0.random_range(0..n.max(1))
+    }
+
+    fn chance(&mut self, percent: u64) -> bool {
+        self.0.next_u32() % 100 < percent as u32
+    }
+
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[self.below(items.len() as u64) as usize]
+    }
+}
+
+const MARATHON_MS: u64 = 900_000;
+
+#[derive(Debug, Clone, Copy)]
+struct Swarm {
+    cloud_fail: u64,
+    local_fail: u64,
+    breaks: u64,
+    overcharge: u64,
+    cancel: u64,
+    local_lane: u64,
+    burst: u64,
+    healthy: u64,
+    marathon: u64,
+}
+
+impl Swarm {
+    fn draw(rng: &mut Rng) -> Self {
+        Self {
+            cloud_fail: rng.below(80),
+            local_fail: rng.below(50),
+            breaks: rng.below(30),
+            overcharge: rng.below(20),
+            cancel: rng.below(25),
+            local_lane: rng.below(101),
+            burst: rng.below(60),
+            healthy: 40 + rng.below(61),
+            marathon: rng.below(8),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Event {
+    Arrive,
+    Duplicate,
+    Books,
+    Tick,
+    Fail {
+        id: RequestId,
+        attempt: u32,
+        cause: Cause,
+    },
+    Commit {
+        id: RequestId,
+        attempt: u32,
+        seller: Option<SellerId>,
+    },
+    Break {
+        id: RequestId,
+        attempt: u32,
+    },
+    Finish {
+        id: RequestId,
+        attempt: u32,
+    },
+    Cancel {
+        id: RequestId,
+    },
+    Stray,
+}
+
+#[derive(Debug, Clone)]
+struct Live {
+    lane: Lane,
+    session: Option<SessionId>,
+    context: Tokens,
+    attempt: u32,
+    current: Option<Dispatch>,
+    committed: Option<Option<SellerId>>,
+    tried: Vec<ModelId>,
+    gpus: u8,
+}
+
+#[derive(Debug, Default, Clone)]
+struct Affinity {
+    gpu: Option<Gpu>,
+    seller: Option<SellerId>,
+}
+
+struct World {
+    rng: Rng,
+    swarm: Swarm,
+    now: Millis,
+    seq: u64,
+    queue: BTreeMap<(Millis, u64), Event>,
+    core: Core,
+    effects: Vec<Effect>,
+    live: BTreeMap<RequestId, Live>,
+    next_id: u64,
+    beat: Option<Heartbeat>,
+    busy: [u8; 2],
+    down: [Millis; 2],
+    blocked: BTreeMap<SellerId, Millis>,
+    fined: BTreeMap<ModelId, Millis>,
+    affinity: BTreeMap<SessionId, Affinity>,
+    pristine: bool,
+    faults: bool,
+    trace: DefaultHasher,
+    stats: Stats,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Stats {
+    arrived: u64,
+    cloud: u64,
+    local: u64,
+    finished: u64,
+    rejected: [u64; 4],
+    cancelled: u64,
+    overcharges: u64,
+    failovers: u64,
+    duplicates: u64,
+}
+
+fn num(n: u64) -> Option<Number> {
+    Some(Number::from(n))
+}
+
+impl World {
+    fn new(seed: u64) -> Self {
+        let mut rng = Rng::seeded(seed);
+        let swarm = Swarm::draw(&mut rng);
+        let mut w = Self {
+            rng,
+            swarm,
+            now: START,
+            seq: 0,
+            queue: BTreeMap::new(),
+            core: Core::default(),
+            effects: Vec::with_capacity(64),
+            live: BTreeMap::new(),
+            next_id: 1,
+            beat: None,
+            busy: [0; 2],
+            down: [Millis::new(0); 2],
+            blocked: BTreeMap::new(),
+            fined: BTreeMap::new(),
+            affinity: BTreeMap::new(),
+            pristine: true,
+            faults: true,
+            trace: DefaultHasher::new(),
+            stats: Stats::default(),
+        };
+        w.schedule(0, Event::Books);
+        w.schedule(1_000, Event::Tick);
+        w.schedule(0, Event::Arrive);
+        w
+    }
+
+    fn schedule(&mut self, delay: i64, event: Event) {
+        self.seq += 1;
+        self.queue.insert((self.now.after(delay), self.seq), event);
+    }
+
+    fn market(&mut self, model: &str) -> Option<Market> {
+        let score = 200 + self.rng.below(400);
+        let book = self
+            .now
+            .after(-(self.rng.below(TTL_MS as u64 + 20_000) as i64));
+        let offers: Vec<Offer> = (0..self.rng.below(7))
+            .map(|_| {
+                let list_out = 100_000 + self.rng.below(900_000);
+                let list_in = 50_000 + self.rng.below(450_000);
+                let output = match self.rng.below(4) {
+                    0 => CAP.get() + 1 + self.rng.below(400_000),
+                    1 => CAP.get(),
+                    _ => 1 + self.rng.below(CAP.get()),
+                };
+                let input = if self.rng.chance(10) {
+                    list_in
+                } else {
+                    self.rng.below(list_in / 10 + 1)
+                };
+                Offer {
+                    provider_id: Some(self.rng.pick(&SELLERS).to_string()),
+                    effective_input_per_1m: num(input),
+                    effective_output_per_1m: num(output),
+                    direct_input_per_1m: num(list_in),
+                    direct_output_per_1m: num(list_out),
+                    cache_write_per_1m: self
+                        .rng
+                        .chance(20)
+                        .then(|| Number::from(self.rng.below(list_in))),
+                    healthy: self.rng.chance(self.swarm.healthy),
+                    available: self.rng.chance(self.swarm.healthy),
+                    pricing_mode: Some(
+                        if self.rng.chance(95) {
+                            "per_token"
+                        } else {
+                            "flat"
+                        }
+                        .into(),
+                    ),
+                    cap_remaining: self.rng.chance(10).then(|| Number::from(0u64)),
+                }
+            })
+            .collect();
+        let mut speeds = Speeds::new();
+        for s in SELLERS {
+            let p50 = 10.0 + self.rng.below(200) as f64;
+            let samples = 50 + self.rng.below(500);
+            if let (true, Some(tps)) = (self.rng.chance(60), Tps::measured(p50, samples)) {
+                speeds.insert(SellerId::try_from(s).unwrap(), tps);
+            }
+        }
+        let score = ai_deals_core::domain::Score::try_from(score as f64 / 10.0).ok()?;
+        Market::new(
+            ModelId::try_from(model).ok()?,
+            score,
+            book,
+            &offers,
+            &speeds,
+            self.now,
+        )
+        .ok()
+    }
+
+    fn books(&mut self) {
+        let models: Vec<&str> = MODELS
+            .iter()
+            .copied()
+            .filter(|_| self.rng.chance(70))
+            .collect();
+        let markets = models.iter().filter_map(|m| self.market(m)).collect();
+        let local =
+            ai_deals_core::domain::Score::try_from(24.0 + self.rng.below(100) as f64 / 10.0)
+                .unwrap();
+        let beat = Heartbeat::new(self.now, local, markets);
+        self.beat = Some(beat.clone());
+        self.step(Input::Books(beat));
+    }
+
+    fn arrive(&mut self) {
+        let id = RequestId::new(self.next_id);
+        self.next_id += 1;
+        let lane = if self.rng.chance(self.swarm.local_lane) {
+            Lane::Local
+        } else {
+            Lane::Auto
+        };
+        let session = self
+            .rng
+            .chance(90)
+            .then(|| SessionId::try_from(format!("s{}", self.rng.below(SESSIONS))).unwrap());
+        let context = Tokens::new(match self.rng.below(20) {
+            0 => 126_000 + self.rng.below(10_000) as u32,
+            _ => self.rng.below(120_000) as u32,
+        });
+        let requested = Tokens::new(self.rng.below(40_000) as u32);
+        self.live.insert(
+            id,
+            Live {
+                lane,
+                session: session.clone(),
+                context,
+                attempt: 0,
+                current: None,
+                committed: None,
+                tried: Vec::new(),
+                gpus: 0,
+            },
+        );
+        self.stats.arrived += 1;
+        self.step(Input::Arrive(Arrival {
+            id,
+            session,
+            lane,
+            context,
+            requested,
+        }));
+        let touched = self.effects.iter().any(|e| matches!(e, Effect::Dispatch { id: x, .. } | Effect::Reject { id: x, .. } if *x == id));
+        assert!(touched || self.core.holds(id), "arrival {id:?} vanished");
+        if reply_budget(context, requested).is_none() {
+            assert!(
+                matches!(
+                    self.effects.as_slice(),
+                    [Effect::Reject {
+                        refusal: Refusal::Context,
+                        ..
+                    }]
+                ),
+                "context overflow admitted"
+            );
+        }
+    }
+
+    fn step(&mut self, input: Input) {
+        format!("{:?}{input:?}", self.now).hash(&mut self.trace);
+        let mut out = std::mem::take(&mut self.effects);
+        out.clear();
+        self.core.step(self.now, input, &mut out);
+        self.core
+            .check()
+            .unwrap_or_else(|v| panic!("core invariant: {v}"));
+        for e in &out {
+            format!("{e:?}").hash(&mut self.trace);
+            self.observe(e);
+        }
+        assert_eq!(
+            self.core.cards().map(|c| c.busy),
+            self.busy,
+            "slot accounting diverged"
+        );
+        assert!(self.busy.iter().all(|&b| b <= Gpu::SLOTS));
+        for route in self.core.status(self.now).plan {
+            assert!(route.output <= CAP, "status plans over cap");
+        }
+        self.effects = out;
+    }
+
+    fn usable(&self, l: &Live, g: Gpu) -> bool {
+        l.gpus & g.bit() == 0
+            && self.down[g.index()] <= self.now
+            && self.busy[g.index()] < Gpu::SLOTS
+    }
+
+    fn check_cloud(&self, l: &Live, d: &Dispatch, route: &ai_deals_core::book::Route) {
+        assert_eq!(l.lane, Lane::Auto, "local lane sent to cloud");
+        assert!(
+            route.output <= CAP && !route.sellers.is_empty() && route.sellers.len() <= MAX_SELLERS
+        );
+        assert!(
+            !l.tried.contains(&route.model),
+            "model retried for one request"
+        );
+        let beat = self.beat.as_ref().expect("cloud without books");
+        assert!(
+            route.score > beat.local,
+            "cloud model not smarter than local"
+        );
+        let market = beat
+            .markets()
+            .iter()
+            .find(|m| m.model == route.model)
+            .expect("route outside books");
+        assert!(market.fresh(self.now), "stale book routed");
+        assert!(
+            self.fined.get(&route.model).is_none_or(|&u| self.now >= u),
+            "fined model routed"
+        );
+        for p in &route.sellers {
+            let s = &p.id;
+            let seller = market
+                .sellers
+                .iter()
+                .find(|x| &x.id == s)
+                .expect("seller outside book");
+            assert!(
+                seller.output <= CAP && seller.output <= route.output && seller.input == p.input
+            );
+            assert!(seller.floor >= route.floor, "seller below route floor");
+            assert!(
+                !seller.exposure.admits(route.floor),
+                "floor admits an over-cap ask"
+            );
+            assert!(
+                self.blocked.get(s).is_none_or(|&u| self.now >= u),
+                "blocked seller routed"
+            );
+        }
+        if let Some(a) = l
+            .session
+            .as_ref()
+            .and_then(|s| self.affinity.get(s))
+            .and_then(|a| a.seller.as_ref())
+            && route.serves(a)
+        {
+            assert_eq!(&route.sellers[0].id, a, "session seller not first");
+        }
+        if self.pristine && l.tried.is_empty() {
+            let best = beat
+                .candidates(self.now)
+                .map(|m| m.score)
+                .max()
+                .expect("fresh market");
+            assert_eq!(route.score, best, "not the smartest market");
+        }
+        assert!(d.max_tokens.get() <= REPLY);
+    }
+
+    fn check_local(&self, l: &Live, g: Gpu) {
+        assert!(self.usable(l, g), "gpu not usable");
+        let order = match l
+            .session
+            .as_ref()
+            .and_then(|s| self.affinity.get(s))
+            .and_then(|a| a.gpu)
+        {
+            Some(Gpu::Rtx3090) => [Gpu::Rtx3090, Gpu::Rtx5090],
+            _ => Gpu::ALL,
+        };
+        let first = order.into_iter().find(|&x| self.usable(l, x));
+        assert_eq!(first, Some(g), "gpu preference ignored");
+        if l.lane == Lane::Auto && self.pristine && l.tried.is_empty() {
+            assert!(
+                self.beat
+                    .as_ref()
+                    .is_none_or(|b| b.candidates(self.now).next().is_none()),
+                "local used while cloud open"
+            );
+        }
+    }
+
+    fn observe(&mut self, e: &Effect) {
+        match e {
+            Effect::Dispatch { id, dispatch } => {
+                let l = self
+                    .live
+                    .get(id)
+                    .expect("dispatch for unknown request")
+                    .clone();
+                assert!(l.committed.is_none(), "replay after output");
+                assert!(l.current.is_none(), "two attempts at once");
+                let budget = reply_budget(l.context, Tokens::new(u32::MAX)).expect("budget");
+                assert!(dispatch.max_tokens <= budget && dispatch.max_tokens.get() >= 1);
+                match &dispatch.attempt {
+                    Attempt::Cloud(route) => {
+                        self.check_cloud(&l, dispatch, route);
+                        self.stats.cloud += 1;
+                    }
+                    Attempt::Local(g) => {
+                        self.check_local(&l, *g);
+                        self.busy[g.index()] += 1;
+                        self.stats.local += 1;
+                    }
+                }
+                let l = self.live.get_mut(id).unwrap();
+                l.attempt += 1;
+                l.current = Some(dispatch.clone());
+                match &dispatch.attempt {
+                    Attempt::Cloud(r) => l.tried.push(r.model.clone()),
+                    Attempt::Local(g) => l.gpus |= g.bit(),
+                }
+                let attempt = l.attempt;
+                self.gateway(*id, attempt, dispatch.clone());
+            }
+            Effect::Reject {
+                id,
+                refusal: Refusal::Duplicate,
+            } => {
+                assert!(self.core.holds(*id), "duplicate refusal for a free id");
+            }
+            Effect::Reject { id, refusal } => {
+                let l = self.live.remove(id).expect("reject for unknown request");
+                assert!(l.committed.is_none(), "rejected after output");
+                assert!(l.current.is_none(), "rejected mid attempt");
+                assert!(!self.core.holds(*id));
+                if *refusal == Refusal::Context {
+                    assert!(l.attempt == 0);
+                }
+                let slot = match refusal {
+                    Refusal::Context => 0,
+                    Refusal::Busy => 1,
+                    Refusal::Exhausted => 2,
+                    Refusal::Waited | Refusal::Duplicate => 3,
+                };
+                self.stats.rejected[slot] += 1;
+            }
+            Effect::Overcharge {
+                model,
+                seller,
+                charged,
+                limit,
+            } => {
+                assert!(charged > limit);
+                self.stats.overcharges += 1;
+                self.pristine = false;
+                if let Some(s) = seller {
+                    self.blocked.insert(s.clone(), self.now.after(BLOCK_MS));
+                }
+                self.fined
+                    .insert(model.clone(), self.now.after(EJECT_MAX_MS));
+            }
+        }
+    }
+
+    fn gateway(&mut self, id: RequestId, attempt: u32, d: Dispatch) {
+        let delay = 1 + self.rng.below(3_000) as i64;
+        let fail = self.faults
+            && self.rng.chance(match d.attempt {
+                Attempt::Cloud(_) => self.swarm.cloud_fail,
+                Attempt::Local(_) => self.swarm.local_fail,
+            });
+        if fail {
+            let cause = match self.rng.below(5) {
+                0 => Cause::Connect,
+                1 => Cause::Timeout,
+                2 => Cause::Stream,
+                _ => Cause::Status(
+                    *self
+                        .rng
+                        .pick(&[400, 401, 402, 404, 408, 413, 429, 500, 502, 503]),
+                ),
+            };
+            self.schedule(delay, Event::Fail { id, attempt, cause });
+            return;
+        }
+        let seller = match &d.attempt {
+            Attempt::Cloud(r) => match self.rng.below(10) {
+                0 => SellerId::try_from(*self.rng.pick(&SELLERS)).ok(),
+                1 => None,
+                _ => Some(self.rng.pick(&r.sellers).id.clone()),
+            },
+            Attempt::Local(_) => None,
+        };
+        self.schedule(
+            delay,
+            Event::Commit {
+                id,
+                attempt,
+                seller,
+            },
+        );
+        let span = if self.rng.chance(self.swarm.marathon) {
+            MARATHON_MS
+        } else {
+            60_000
+        };
+        let tail = delay + 1 + self.rng.below(span) as i64;
+        if self.faults && self.rng.chance(self.swarm.breaks) {
+            self.schedule(tail, Event::Break { id, attempt });
+        }
+        self.schedule(tail + 1, Event::Finish { id, attempt });
+    }
+
+    fn current(&self, id: RequestId, attempt: u32) -> Option<&Live> {
+        self.live
+            .get(&id)
+            .filter(|l| l.attempt == attempt && l.current.is_some())
+    }
+
+    fn release(&mut self, id: RequestId) -> Option<Live> {
+        let l = self.live.get_mut(&id)?;
+        if let Some(Dispatch {
+            attempt: Attempt::Local(g),
+            ..
+        }) = l.current.take()
+        {
+            self.busy[g.index()] -= 1;
+        }
+        Some(l.clone())
+    }
+
+    fn fail(&mut self, id: RequestId, attempt: u32, cause: Cause) {
+        let Some(l) = self.current(id, attempt) else {
+            return;
+        };
+        if l.committed.is_some() {
+            return;
+        }
+        let was = l.current.clone().unwrap();
+        self.release(id);
+        match was.attempt {
+            Attempt::Local(g) if matches!(cause, Cause::Connect | Cause::Timeout) => {
+                self.down[g.index()] = self.now.after(GPU_DOWN_MS);
+            }
+            Attempt::Cloud(_) if !matches!(cause, Cause::Status(400 | 404 | 413)) => {
+                self.pristine = false
+            }
+            _ => (),
+        }
+        self.stats.failovers += 1;
+        self.step(Input::Failed { id, cause });
+    }
+
+    fn commit(&mut self, id: RequestId, attempt: u32, seller: Option<SellerId>) {
+        let Some(l) = self.current(id, attempt) else {
+            return;
+        };
+        let d = l.current.clone().unwrap();
+        let session = l.session.clone();
+        let kept = match &d.attempt {
+            Attempt::Cloud(r) => seller.clone().filter(|s| r.serves(s)),
+            Attempt::Local(_) => None,
+        };
+        self.live.get_mut(&id).unwrap().committed = Some(kept.clone());
+        if let Some(s) = session {
+            let a = self.affinity.entry(s).or_default();
+            match d.attempt {
+                Attempt::Cloud(_) => a.seller = kept.or(a.seller.take()),
+                Attempt::Local(g) => a.gpu = Some(g),
+            }
+        }
+        self.step(Input::Committed { id, seller });
+        assert!(self.core.committed_to(id));
+    }
+
+    fn finish(&mut self, id: RequestId, attempt: u32) {
+        let Some(l) = self.current(id, attempt).cloned() else {
+            return;
+        };
+        let d = l.current.clone().unwrap();
+        let served = l.committed.clone().flatten();
+        let usage = match &d.attempt {
+            Attempt::Cloud(r) if self.rng.chance(90) => {
+                let prompt = l.context;
+                let completion =
+                    Tokens::new(self.rng.below(u64::from(d.max_tokens.get()) + 1) as u32);
+                let limit = Spend::of(prompt, r.input_of(served.as_ref()))
+                    .plus(Spend::of(completion, CAP))
+                    .plus(Spend::new(1));
+                let charged = if self.faults && self.rng.chance(self.swarm.overcharge) {
+                    limit.plus(Spend::new(1 + self.rng.below(1_000)))
+                } else {
+                    Spend::new(self.rng.below(limit.get() + 1))
+                };
+                Some(Usage {
+                    prompt,
+                    completion,
+                    charged: Some(charged),
+                })
+            }
+            _ => None,
+        };
+        let over = usage
+            .and_then(|u| u.charged)
+            .is_some_and(|c| match &d.attempt {
+                Attempt::Cloud(r) => {
+                    let u = usage.unwrap();
+                    c > Spend::of(u.prompt, r.input_of(served.as_ref()))
+                        .plus(Spend::of(u.completion, CAP))
+                        .plus(Spend::new(1))
+                }
+                Attempt::Local(_) => false,
+            });
+        let before = self.stats.overcharges;
+        self.release(id);
+        self.live.remove(&id);
+        self.stats.finished += 1;
+        self.step(Input::Finished { id, usage });
+        assert_eq!(
+            self.stats.overcharges - before,
+            u64::from(over),
+            "overcharge audit wrong"
+        );
+        assert!(!self.core.holds(id));
+    }
+
+    fn cancel(&mut self, id: RequestId) {
+        if self.release(id).is_none() {
+            return;
+        }
+        self.live.remove(&id);
+        self.stats.cancelled += 1;
+        self.step(Input::Cancelled { id });
+        assert!(!self.core.holds(id));
+    }
+
+    fn stray(&mut self) {
+        let id = RequestId::new(self.rng.below(self.next_id + 5));
+        if self.live.contains_key(&id) {
+            return;
+        }
+        let input = match self.rng.below(4) {
+            0 => Input::Failed {
+                id,
+                cause: Cause::Stream,
+            },
+            1 => Input::Committed { id, seller: None },
+            2 => Input::Finished { id, usage: None },
+            _ => Input::Cancelled { id },
+        };
+        self.step(input);
+        assert!(self.effects.iter().all(|e| !matches!(e, Effect::Dispatch { id: x, .. } | Effect::Reject { id: x, .. } if *x == id)));
+    }
+
+    fn duplicate(&mut self) {
+        let Some(&id) = self
+            .live
+            .keys()
+            .nth(self.rng.below(self.live.len() as u64) as usize)
+        else {
+            return;
+        };
+        if !self.core.holds(id) {
+            return;
+        }
+        let a = Arrival {
+            id,
+            session: None,
+            lane: Lane::Local,
+            context: Tokens::new(10),
+            requested: Tokens::new(10),
+        };
+        self.stats.duplicates += 1;
+        self.step(Input::Arrive(a));
+        assert!(matches!(
+            self.effects.as_slice(),
+            [Effect::Reject {
+                refusal: Refusal::Duplicate,
+                ..
+            }]
+        ));
+        assert!(self.core.holds(id), "duplicate evicted the original");
+    }
+
+    fn handle(&mut self, event: Event) {
+        match event {
+            Event::Arrive => {
+                if self.faults {
+                    self.arrive();
+                    let gap = if self.rng.chance(self.swarm.burst) {
+                        self.rng.below(20)
+                    } else {
+                        self.rng.below(4_000)
+                    };
+                    self.schedule(gap as i64, Event::Arrive);
+                    let later = self.rng.below(30_000) as i64;
+                    if self.rng.chance(self.swarm.cancel) {
+                        let id = RequestId::new(self.next_id - 1);
+                        self.schedule(later, Event::Cancel { id });
+                    }
+                    match self.rng.below(50) {
+                        0 => self.schedule(later / 6, Event::Duplicate),
+                        1 => self.schedule(later / 6, Event::Stray),
+                        _ => (),
+                    }
+                }
+            }
+            Event::Duplicate => self.duplicate(),
+            Event::Stray => self.stray(),
+            Event::Books => {
+                if self.faults {
+                    self.books();
+                    let next = 30_000 + self.rng.below(5_000) as i64;
+                    self.schedule(next, Event::Books);
+                }
+            }
+            Event::Tick => {
+                self.step(Input::Tick);
+                self.schedule(1_000, Event::Tick);
+            }
+            Event::Fail { id, attempt, cause } => self.fail(id, attempt, cause),
+            Event::Commit {
+                id,
+                attempt,
+                seller,
+            } => self.commit(id, attempt, seller),
+            Event::Break { id, attempt } => {
+                if self.current(id, attempt).is_some() {
+                    self.step(Input::Failed {
+                        id,
+                        cause: Cause::Stream,
+                    });
+                    assert!(
+                        self.effects.is_empty(),
+                        "failure after output caused effects"
+                    );
+                }
+            }
+            Event::Finish { id, attempt } => self.finish(id, attempt),
+            Event::Cancel { id } => self.cancel(id),
+        }
+    }
+
+    fn pop(&mut self) -> bool {
+        let Some(((at, _), event)) = self.queue.pop_first() else {
+            return false;
+        };
+        assert!(at >= self.now, "time went backwards");
+        self.now = at;
+        self.handle(event);
+        true
+    }
+
+    fn run(mut self) -> (u64, Stats) {
+        for _ in 0..STEPS {
+            assert!(self.pop());
+        }
+        self.faults = false;
+        let deadline = self
+            .now
+            .after(WAIT_LIMIT_MS + CLOUD_OFF_MS + TTL_MS + MARATHON_MS as i64 + 120_000);
+        while !self.live.is_empty() && self.now < deadline {
+            assert!(self.pop());
+        }
+        assert!(
+            self.live.is_empty(),
+            "requests stuck after drain: {:?}",
+            self.live.keys().take(8).collect::<Vec<_>>()
+        );
+        let status = self.core.status(self.now);
+        assert_eq!((status.inflight, status.waiting), (0, 0));
+        assert_eq!(self.busy, [0, 0]);
+        assert_eq!(
+            status.ledger.arrived,
+            self.stats.arrived + self.stats.duplicates
+        );
+        assert_eq!(
+            status.ledger.rejected,
+            self.stats.rejected.iter().sum::<u64>() + self.stats.duplicates
+        );
+        assert_eq!(
+            (
+                status.ledger.cloud,
+                status.ledger.local,
+                status.ledger.overcharges,
+                status.ledger.failovers
+            ),
+            (
+                self.stats.cloud,
+                self.stats.local,
+                self.stats.overcharges,
+                self.stats.failovers
+            )
+        );
+        (self.trace.finish(), self.stats)
+    }
+}
+
+fn seeds() -> Vec<u64> {
+    match std::env::var("DST_SEED") {
+        Ok(s) => vec![s.parse().expect("DST_SEED")],
+        Err(_) => {
+            let n = std::env::var("DST_SEEDS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(64);
+            (0..n).map(|i| 0xA1DE_A150_0000_0000 ^ i).collect()
+        }
+    }
+}
+
+impl Stats {
+    fn add(self, s: Self) -> Self {
+        Self {
+            arrived: self.arrived + s.arrived,
+            cloud: self.cloud + s.cloud,
+            local: self.local + s.local,
+            finished: self.finished + s.finished,
+            rejected: [0, 1, 2, 3].map(|i| self.rejected[i] + s.rejected[i]),
+            cancelled: self.cancelled + s.cancelled,
+            overcharges: self.overcharges + s.overcharges,
+            failovers: self.failovers + s.failovers,
+            duplicates: self.duplicates + s.duplicates,
+        }
+    }
+}
+
+#[test]
+fn simulation_holds_every_invariant() {
+    use rayon::prelude::*;
+    let outcome: Result<Stats, u64> = seeds()
+        .into_par_iter()
+        .map(|seed| std::panic::catch_unwind(|| World::new(seed).run().1).map_err(|_| seed))
+        .try_reduce(Stats::default, |a, b| Ok(a.add(b)));
+    let total = outcome.unwrap_or_else(|seed| panic!("DST failed: rerun with DST_SEED={seed}"));
+    assert!(
+        total.cloud > 0
+            && total.local > 0
+            && total.failovers > 0
+            && total.overcharges > 0
+            && total.cancelled > 0
+            && total.rejected.iter().all(|&n| n > 0)
+            && total.duplicates > 0,
+        "{total:?}"
+    );
+    eprintln!("{total:?}");
+}
+
+#[test]
+fn simulation_is_deterministic() {
+    for seed in seeds().into_iter().take(8) {
+        assert_eq!(
+            World::new(seed).run().0,
+            World::new(seed).run().0,
+            "seed {seed} diverged"
+        );
+    }
+}

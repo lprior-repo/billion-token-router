@@ -1,0 +1,287 @@
+use ai_deals_core::{
+    book::{Heartbeat, Market, Offer, Speeds},
+    core::{Arrival, Core, Effect, Input, Lane, Usage},
+    domain::{Millis, ModelId, RequestId, Score, SellerId, SessionId, Spend, Tokens, Tps},
+    wire::{Body, Precommit, Tail, Verdict},
+};
+use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
+use serde_json::{Number, json};
+use std::hint::black_box;
+
+const NOW: Millis = Millis::new(1_800_000_000_000);
+const MODELS: [(&str, f64); 6] = [
+    ("gpt-6.3-astra", 61.0),
+    ("gpt-6.2-sol", 53.8),
+    ("kimi-k3", 47.0),
+    ("glm-5.4", 37.2),
+    ("gpt-6-luna", 36.0),
+    ("deepseek-v4.1-flash-1214", 35.0),
+];
+
+fn offers(n: usize) -> Vec<Offer> {
+    (0..n)
+        .map(|i| Offer {
+            provider_id: Some(format!("seller-{}", i % 24)),
+            effective_input_per_1m: Some(Number::from(100 + (i as u64 * 7) % 900)),
+            effective_output_per_1m: Some(Number::from(500 + (i as u64 * 131) % 30_000)),
+            direct_input_per_1m: Some(Number::from(200_000u64)),
+            direct_output_per_1m: Some(Number::from(800_000u64)),
+            cache_write_per_1m: None,
+            healthy: i % 11 != 0,
+            available: true,
+            pricing_mode: Some("per_token".into()),
+            cap_remaining: None,
+        })
+        .collect()
+}
+
+fn speeds() -> Speeds {
+    (0..24)
+        .filter_map(|i| {
+            Some((
+                SellerId::try_from(format!("seller-{i}")).ok()?,
+                Tps::measured(20.0 + f64::from(i) * 3.0, 100)?,
+            ))
+        })
+        .collect()
+}
+
+fn heartbeat() -> Heartbeat {
+    let speeds = speeds();
+    let book = offers(64);
+    let markets = MODELS
+        .iter()
+        .map(|(m, s)| {
+            Market::new(
+                ModelId::try_from(*m).unwrap(),
+                Score::try_from(*s).unwrap(),
+                NOW,
+                &book,
+                &speeds,
+                NOW,
+            )
+            .unwrap()
+        })
+        .collect();
+    Heartbeat::new(NOW, Score::try_from(24.0).unwrap(), markets)
+}
+
+fn arrival(id: u64, lane: Lane) -> Input {
+    Input::Arrive(Arrival {
+        id: RequestId::new(id),
+        session: SessionId::try_from(format!("session-{}", id % 64)).ok(),
+        lane,
+        context: Tokens::new(40_000),
+        requested: Tokens::new(32_000),
+    })
+}
+
+fn chat_body(messages: usize) -> Vec<u8> {
+    let turns: Vec<_> = (0..messages)
+        .map(|i| match i % 3 {
+            0 => json!({"role":"user","content":"x".repeat(2_000)}),
+            1 => json!({"role":"assistant","content":null,"tool_calls":[{"id":format!("call_{i}"),"type":"function","function":{"name":"read","arguments":"{\"path\":\"src/core.rs\"}"}}]}),
+            _ => json!({"role":"tool","tool_call_id":format!("call_{}", i - 1),"content":"y".repeat(4_000)}),
+        })
+        .collect();
+    serde_json::to_vec(&json!({"model":"auto","stream":true,"max_tokens":32000,"messages":turns,
+        "tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}],"reasoning_effort":"max"}))
+    .unwrap()
+}
+
+fn sse() -> Vec<u8> {
+    let mut s = Vec::new();
+    for _ in 0..400 {
+        s.extend_from_slice(br#"data: {"choices":[{"index":0,"delta":{"reasoning_content":"thinking about the slot accounting"}}]}"#);
+        s.extend_from_slice(b"\n\n");
+    }
+    s.extend_from_slice(br#"data: {"choices":[{"index":0,"delta":{"content":"Here"}}]}"#);
+    s.extend_from_slice(b"\n\n");
+    s
+}
+
+fn core_benches(c: &mut Criterion) {
+    let beat = heartbeat();
+    let mut g = c.benchmark_group("core");
+    g.throughput(Throughput::Elements(1));
+    g.bench_function("cloud_request_lifecycle", |b| {
+        let mut core = Core::default();
+        let mut out = Vec::with_capacity(16);
+        core.step(NOW, Input::Books(beat.clone()), &mut out);
+        let mut id = 0u64;
+        b.iter(|| {
+            id += 1;
+            let rid = RequestId::new(id);
+            out.clear();
+            core.step(NOW, arrival(id, Lane::Auto), &mut out);
+            core.step(
+                NOW,
+                Input::Committed {
+                    id: rid,
+                    seller: SellerId::try_from("seller-23").ok(),
+                },
+                &mut out,
+            );
+            let usage = Usage {
+                prompt: Tokens::new(40_000),
+                completion: Tokens::new(2_000),
+                charged: Some(Spend::new(5)),
+            };
+            core.step(
+                NOW,
+                Input::Finished {
+                    id: rid,
+                    usage: Some(usage),
+                },
+                &mut out,
+            );
+            black_box(out.len())
+        });
+    });
+    g.bench_function("local_queue_wake", |b| {
+        b.iter_batched(
+            || {
+                let mut core = Core::default();
+                let mut out = Vec::with_capacity(64);
+                (0..40).for_each(|i| core.step(NOW, arrival(i, Lane::Local), &mut out));
+                (core, out)
+            },
+            |(mut core, mut out)| {
+                out.clear();
+                for i in 0..8 {
+                    core.step(
+                        NOW,
+                        Input::Finished {
+                            id: RequestId::new(i),
+                            usage: None,
+                        },
+                        &mut out,
+                    );
+                }
+                black_box(out.len())
+            },
+            BatchSize::SmallInput,
+        );
+    });
+    g.bench_function("failover_walk", |b| {
+        let mut core = Core::default();
+        let mut out = Vec::with_capacity(16);
+        core.step(NOW, Input::Books(beat.clone()), &mut out);
+        let mut id = 1_000_000u64;
+        b.iter(|| {
+            id += 1;
+            let rid = RequestId::new(id);
+            out.clear();
+            core.step(NOW, arrival(id, Lane::Auto), &mut out);
+            core.step(
+                NOW,
+                Input::Failed {
+                    id: rid,
+                    cause: ai_deals_core::core::Cause::Status(400),
+                },
+                &mut out,
+            );
+            core.step(NOW, Input::Cancelled { id: rid }, &mut out);
+            black_box(matches!(out.first(), Some(Effect::Dispatch { .. })))
+        });
+    });
+    g.bench_function("status", |b| {
+        let mut core = Core::default();
+        let mut out = Vec::new();
+        core.step(NOW, Input::Books(beat.clone()), &mut out);
+        b.iter(|| black_box(core.status(NOW).plan.len()));
+    });
+    g.finish();
+}
+
+fn book_benches(c: &mut Criterion) {
+    let speeds = speeds();
+    let book = offers(256);
+    let mut g = c.benchmark_group("book");
+    g.throughput(Throughput::Elements(book.len() as u64));
+    g.bench_function("market_new_256_offers", |b| {
+        b.iter(|| {
+            black_box(
+                Market::new(
+                    ModelId::try_from("glm-5.4").unwrap(),
+                    Score::try_from(37.2).unwrap(),
+                    NOW,
+                    &book,
+                    &speeds,
+                    NOW,
+                )
+                .unwrap(),
+            )
+        });
+    });
+    let market = Market::new(
+        ModelId::try_from("glm-5.4").unwrap(),
+        Score::try_from(37.2).unwrap(),
+        NOW,
+        &book,
+        &speeds,
+        NOW,
+    )
+    .unwrap();
+    let affinity = SellerId::try_from("seller-3").unwrap();
+    g.throughput(Throughput::Elements(1));
+    g.bench_function("route", |b| {
+        b.iter(|| black_box(market.route(|_| false, Some(&affinity))))
+    });
+    g.finish();
+}
+
+fn wire_benches(c: &mut Criterion) {
+    let body = chat_body(300);
+    let beat = heartbeat();
+    let route = beat
+        .candidates(NOW)
+        .next()
+        .unwrap()
+        .route(|_| false, None)
+        .unwrap();
+    let dispatch = ai_deals_core::core::Dispatch {
+        attempt: ai_deals_core::core::Attempt::Cloud(route),
+        max_tokens: Tokens::new(16_384),
+    };
+    let mut g = c.benchmark_group("wire");
+    g.throughput(Throughput::Bytes(body.len() as u64));
+    g.bench_function("parse_render_chat_body", |b| {
+        let mut out = Vec::with_capacity(body.len() + 1024);
+        b.iter(|| {
+            let parsed = Body::parse(black_box(&body)).unwrap();
+            parsed.render(&dispatch, &mut out);
+            black_box(out.len())
+        });
+    });
+    let stream = sse();
+    g.throughput(Throughput::Bytes(stream.len() as u64));
+    g.bench_function("precommit_until_visible", |b| {
+        b.iter(|| {
+            let mut p = Precommit::default();
+            let mut verdict = Verdict::Pending;
+            for chunk in stream.chunks(1_400) {
+                verdict = p.push(chunk);
+                if verdict != Verdict::Pending {
+                    break;
+                }
+            }
+            black_box(verdict)
+        });
+    });
+    let mut tail_stream = stream.clone();
+    tail_stream.extend_from_slice(br#"data: {"choices":[],"usage":{"prompt_tokens":40000,"completion_tokens":2000,"cost":0.000005}}"#);
+    tail_stream.extend_from_slice(b"\n\ndata: [DONE]\n\n");
+    g.throughput(Throughput::Bytes(tail_stream.len() as u64));
+    g.bench_function("tail_usage", |b| {
+        b.iter(|| {
+            let mut t = Tail::default();
+            tail_stream.chunks(1_400).for_each(|c| t.push(c));
+            black_box(t.usage())
+        });
+    });
+    g.finish();
+}
+
+criterion_group!(benches, core_benches, book_benches, wire_benches);
+criterion_main!(benches);

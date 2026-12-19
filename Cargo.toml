@@ -1,30 +1,56 @@
 [package]
 name = "ai-deals"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
-[lib]
-crate-type = ["rlib", "cdylib"]
+[workspace]
+members = ["crates/core"]
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["arbitrary_precision"] }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-wasm-bindgen = "=0.2.130"
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ai-deals-core = { path = "crates/core" }
 anyhow = "1"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json"] }
 bigdecimal = { version = "0.4", features = ["serde"] }
+bytes = "1.12.2"
 chrono = "0.4"
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "io"] }
+memchr = "2.8.4"
+mimalloc = "0.1.52"
 rayon = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
+sonic-rs = "0.5.12"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 ureq = "3.5"
 
-[profile.policy]
-inherits = "release"
-opt-level = "s"
-lto = true
+[profile.release]
+lto = "fat"
+codegen-units = 1
 panic = "abort"
+
+[profile.bench]
+inherits = "release"
+debug = 1
 
 [profile.dev]
 debug = 0
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+hyper = { version = "1.13", features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", features = ["client", "http1", "server", "tokio"] }
+turmoil = "0.7.2"
+
+[profile.profiling]
+inherits = "release"
+debug = "full"
+strip = "none"
+
+
+[profile.mutants]
+inherits = "test"
+opt-level = 3
+debug = 0
+incremental = false

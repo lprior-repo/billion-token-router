@@ -1,15 +1,35 @@
-# Requires rustup target add wasm32-unknown-unknown and wasm-bindgen-cli 0.2.130.
-.PHONY: all policy verify
-all: policy
-	cargo build --locked
+.PHONY: all verify install bench profile dst mutants fuzz
+all:
+	cargo build --locked --release
 
-policy:
-	cargo build --locked --lib --profile policy --target wasm32-unknown-unknown --target-dir target
-	wasm-bindgen --target web --out-dir omp/generated --out-name policy target/wasm32-unknown-unknown/policy/ai_deals.wasm
+verify:
+	cargo fmt --all --check
+	cargo clippy --locked --workspace --all-targets -- -D warnings
+	cargo test --locked --workspace --release
+	! cargo tree --locked -p ai-deals-core -e normal --prefix none | grep -qE '^(tokio|reqwest|hyper|mio|socket2|axum|ureq) '
 
-verify: policy
-	cargo fmt --check
-	cargo clippy --locked --all-targets -- -D warnings
-	cargo clippy --locked --lib --target wasm32-unknown-unknown -- -D warnings
-	cargo test --locked
-	bun test routing.test.ts
+dst:
+	DST_SEEDS=$${DST_SEEDS:-100000} cargo test --locked --release -p ai-deals-core --test dst -- --nocapture
+
+bench:
+	cargo bench --locked -p ai-deals-core --bench core
+
+profile:
+	bin=$$(cargo bench --locked -p ai-deals-core --bench core --profile profiling --no-run --message-format=json 2>/dev/null | jq -r 'select(.executable != null) | .executable' | tail -1); \
+	valgrind --tool=callgrind --callgrind-out-file=/tmp/ai-deals.callgrind -- $$bin --bench --profile-time 2 $${FILTER:-} >/dev/null && \
+	callgrind_annotate --inclusive=no /tmp/ai-deals.callgrind | head -60
+
+mutants:
+	DST_SEEDS=256 cargo mutants --package ai-deals-core -j 3
+
+fuzz:
+	cd fuzz && for t in core_ops book_parse wire_body wire_stream; do cargo +nightly fuzz run --fuzz-dir . $$t -- -max_total_time=$${FUZZ_SECS:-120} || exit 1; done
+
+install:
+	cargo install --locked --path . --root $(HOME)/.local --force
+	install -Dm644 systemd/user/ai-deals-router.service $(HOME)/.config/systemd/user/ai-deals-router.service
+	-systemctl --user disable --now ai-deals-heartbeat.timer
+	rm -f $(HOME)/.config/systemd/user/ai-deals-heartbeat.timer $(HOME)/.config/systemd/user/ai-deals-heartbeat.service
+	systemctl --user daemon-reload
+	systemctl --user enable --now ai-deals-router.service
+	systemctl --user restart ai-deals-router.service

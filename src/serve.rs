@@ -1,0 +1,549 @@
+use crate::heartbeat::{self, SpeedCache, now};
+use crate::plan::{self, ERROR_BODY, FULL_BODY, Tuning};
+use ai_deals_core::{
+    book::Heartbeat,
+    core::{Attempt, Cause, Core, Dispatch, Effect, Input, MAX_TRIED, Refusal},
+    domain::{Millis, RequestId, SellerId, Tokens},
+    wire::{Body as Request, Precommit, Tail, Verdict, usage},
+};
+use axum::{
+    Router,
+    body::Body,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use bytes::{Bytes, BytesMut};
+use futures_util::{Stream, StreamExt, stream::BoxStream};
+use std::{
+    collections::HashMap,
+    future::Future,
+    io,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::mpsc;
+
+pub const ADDR: &str = "127.0.0.1:11400";
+const MAX_STEPS: usize = MAX_TRIED + 4;
+
+pub struct Reply {
+    pub status: StatusCode,
+    pub content_type: Option<HeaderValue>,
+    pub seller: Option<SellerId>,
+    pub stream: BoxStream<'static, io::Result<Bytes>>,
+}
+
+pub trait Upstream: Clone + Send + Sync + 'static {
+    fn send(
+        &self,
+        outbound: &plan::Outbound,
+    ) -> impl Future<Output = std::result::Result<Reply, Cause>> + Send;
+}
+
+#[derive(Clone)]
+pub struct ReqwestUpstream(pub reqwest::Client);
+
+impl Upstream for ReqwestUpstream {
+    async fn send(&self, outbound: &plan::Outbound) -> std::result::Result<Reply, Cause> {
+        let mut request = self
+            .0
+            .post(&outbound.url)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(outbound.body.clone());
+        if let Some(key) = &outbound.bearer {
+            request = request.bearer_auth(key);
+        }
+        let response = request.send().await.map_err(|e| plan::cause(&e))?;
+        Ok(Reply {
+            status: response.status(),
+            content_type: response.headers().get(header::CONTENT_TYPE).cloned(),
+            seller: plan::seller(response.headers()),
+            stream: response
+                .bytes_stream()
+                .map(|chunk| chunk.map_err(|e| io::Error::other(e.to_string())))
+                .boxed(),
+        })
+    }
+}
+
+struct Ledger {
+    core: Core,
+    inbox: HashMap<RequestId, mpsc::Sender<Effect>>,
+    effects: Vec<Effect>,
+}
+
+struct Hub<U> {
+    ledger: Mutex<Ledger>,
+    upstream: U,
+    http: reqwest::Client,
+    next: AtomicU64,
+}
+
+#[derive(Clone)]
+struct Shell<U> {
+    hub: Arc<Hub<U>>,
+    tuning: Tuning,
+}
+
+impl<U> Hub<U> {
+    fn apply(&self, input: Input) {
+        self.with(|l| l.step(now(), input));
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Ledger) -> T) -> T {
+        f(&mut self.ledger.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl Ledger {
+    fn step(&mut self, at: Millis, input: Input) {
+        self.core.step(at, input, &mut self.effects);
+        for effect in self.effects.drain(..) {
+            match &effect {
+                Effect::Dispatch { id, .. } | Effect::Reject { id, .. } => {
+                    #[allow(clippy::result_large_err)]
+                    let delivered = self.inbox.get(id).map(|tx| tx.try_send(effect.clone()));
+                    if let Some(Err(e)) = delivered {
+                        eprintln!("ai-deals: dropped effect for {}: {e}", id.get());
+                    }
+                }
+                Effect::Overcharge {
+                    model,
+                    seller,
+                    charged,
+                    limit,
+                } => eprintln!(
+                    "ai-deals: OVERCHARGE {model} via {seller:?}: charged {} > limit {} micro-dollars; blocked",
+                    charged.get(),
+                    limit.get()
+                ),
+            }
+        }
+    }
+}
+
+struct Lease<U> {
+    hub: Arc<Hub<U>>,
+    id: RequestId,
+}
+
+impl<U> Drop for Lease<U> {
+    fn drop(&mut self) {
+        let id = self.id;
+        self.hub.with(|l| {
+            l.inbox.remove(&id);
+            l.step(now(), Input::Cancelled { id });
+        });
+    }
+}
+
+struct Committed {
+    status: StatusCode,
+    content_type: Option<HeaderValue>,
+    seller: Option<SellerId>,
+    head: Bytes,
+    rest: Option<BoxStream<'static, io::Result<Bytes>>>,
+}
+
+enum Outcome {
+    Committed(Committed),
+    Failed(Cause, Option<(StatusCode, Bytes)>),
+}
+
+async fn capped(
+    mut stream: BoxStream<'static, io::Result<Bytes>>,
+    cap: usize,
+) -> std::result::Result<Bytes, Cause> {
+    let mut body = BytesMut::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| Cause::Stream)?;
+        if body.len() + chunk.len() > cap {
+            return Err(Cause::Stream);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.freeze())
+}
+
+async fn attempt<U: Upstream>(
+    hub: &Hub<U>,
+    body: &Request,
+    dispatch: &Dispatch,
+    headers: &HeaderMap,
+    tuning: &Tuning,
+) -> Outcome {
+    let mut outbound = plan::outbound(dispatch, headers, tuning);
+    body.render(dispatch, &mut outbound.body);
+    let reply = match tokio::time::timeout(
+        plan::first_wait(dispatch, tuning),
+        hub.upstream.send(&outbound),
+    )
+    .await
+    {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(cause)) => {
+            return Outcome::Failed(cause, None);
+        }
+        Err(_) => {
+            return Outcome::Failed(Cause::Timeout, None);
+        }
+    };
+    if !reply.status.is_success() {
+        let detail = capped(reply.stream, ERROR_BODY).await.unwrap_or_default();
+        return Outcome::Failed(
+            Cause::Status(reply.status.as_u16()),
+            Some((reply.status, detail)),
+        );
+    }
+    if body.stream {
+        precommit(reply, dispatch, tuning).await
+    } else {
+        whole(reply, tuning).await
+    }
+}
+
+async fn whole(reply: Reply, tuning: &Tuning) -> Outcome {
+    match tokio::time::timeout(tuning.local_first, capped(reply.stream, FULL_BODY)).await {
+        Ok(Ok(bytes))
+            if ai_deals_core::wire::classify(&bytes) != ai_deals_core::wire::Event::Failed =>
+        {
+            Outcome::Committed(Committed {
+                status: reply.status,
+                content_type: reply.content_type,
+                seller: reply.seller,
+                head: bytes,
+                rest: None,
+            })
+        }
+        Ok(Ok(bytes)) => Outcome::Failed(Cause::Stream, Some((StatusCode::BAD_GATEWAY, bytes))),
+        Ok(Err(c)) => Outcome::Failed(c, None),
+        Err(_) => Outcome::Failed(Cause::Timeout, None),
+    }
+}
+
+async fn precommit(reply: Reply, dispatch: &Dispatch, tuning: &Tuning) -> Outcome {
+    let mut stream = reply.stream;
+    let mut pre = Precommit::default();
+    let scan = async {
+        while let Some(chunk) = stream.next().await {
+            match pre.push(&chunk.map_err(|_| Cause::Stream)?) {
+                Verdict::Pending => (),
+                Verdict::Commit => return Ok(true),
+                Verdict::Failed => return Ok(false),
+            }
+        }
+        Err(Cause::Stream)
+    };
+    let scanned = tokio::time::timeout(plan::first_wait(dispatch, tuning), scan).await;
+    match scanned {
+        Ok(Ok(true)) => Outcome::Committed(Committed {
+            status: reply.status,
+            content_type: reply.content_type,
+            seller: reply.seller,
+            head: Bytes::from(pre.into_bytes()),
+            rest: Some(stream),
+        }),
+        Ok(Ok(false)) => Outcome::Failed(
+            Cause::Stream,
+            Some((StatusCode::BAD_GATEWAY, Bytes::from(pre.into_bytes()))),
+        ),
+        Ok(Err(c)) => Outcome::Failed(c, None),
+        Err(_) => Outcome::Failed(Cause::Timeout, None),
+    }
+}
+
+struct Relay<U> {
+    lease: Lease<U>,
+    head: Option<Bytes>,
+    rest: Option<BoxStream<'static, io::Result<Bytes>>>,
+    tail: Tail,
+    idle: Duration,
+}
+
+impl<U> Drop for Relay<U> {
+    fn drop(&mut self) {
+        if self.rest.take().is_none() {
+            return;
+        }
+        let usage = self.tail.usage();
+        if usage.is_some() {
+            let id = self.lease.id;
+            self.lease.hub.apply(Input::Finished { id, usage });
+        }
+    }
+}
+
+impl<U: Upstream> Relay<U> {
+    fn finish(&mut self) {
+        let id = self.lease.id;
+        let usage = self.tail.usage();
+        self.rest = None;
+        self.lease.hub.apply(Input::Finished { id, usage });
+    }
+
+    async fn next(mut self) -> Option<(io::Result<Bytes>, Self)> {
+        if let Some(head) = self.head.take() {
+            self.tail.push(&head);
+            return Some((Ok(head), self));
+        }
+        let stream = self.rest.as_mut()?;
+        match tokio::time::timeout(self.idle, stream.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                self.tail.push(&chunk);
+                Some((Ok(chunk), self))
+            }
+            Ok(None) => {
+                self.finish();
+                None
+            }
+            Ok(Some(Err(_))) | Err(_) => {
+                self.finish();
+                Some((Err(io::Error::other("upstream stream ended early")), self))
+            }
+        }
+    }
+
+    fn stream(self) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
+        futures_util::stream::unfold(self, Relay::next)
+    }
+}
+
+fn respond<U: Upstream>(
+    lease: Lease<U>,
+    dispatch: &Dispatch,
+    up: Committed,
+    tuning: &Tuning,
+) -> Response {
+    let id = lease.id;
+    let seller = up.seller.clone().or_else(|| match &dispatch.attempt {
+        Attempt::Cloud(route) if route.sellers.len() == 1 => route.ids().next().cloned(),
+        Attempt::Cloud(_) => None,
+        Attempt::Local(_) => None,
+    });
+    lease.hub.apply(Input::Committed {
+        id,
+        seller: seller.clone(),
+    });
+    let route = plan::route_label(dispatch, seller.as_ref());
+    let body = match up.rest {
+        Some(rest) => Body::from_stream(
+            Relay {
+                lease,
+                head: Some(up.head),
+                rest: Some(rest),
+                tail: Tail::default(),
+                idle: tuning.idle,
+            }
+            .stream(),
+        ),
+        None => {
+            lease.hub.apply(Input::Finished {
+                id,
+                usage: usage(&up.head),
+            });
+            Body::from(up.head)
+        }
+    };
+    let mut response = (up.status, body).into_response();
+    let headers = response.headers_mut();
+    if let Some(ct) = up.content_type {
+        headers.insert(header::CONTENT_TYPE, ct);
+    }
+    if let Ok(v) = HeaderValue::from_str(&route) {
+        headers.insert("x-ai-deals-route", v);
+    }
+    response
+}
+
+fn error(status: StatusCode, kind: &str, message: &str) -> Response {
+    (status, axum::Json(plan::error_json(kind, message))).into_response()
+}
+
+fn refused(refusal: Refusal, context: Tokens, last: Option<(StatusCode, Bytes)>) -> Response {
+    if let (Refusal::Exhausted, Some((status, body))) = (refusal, last) {
+        return (status, [(header::CONTENT_TYPE, "application/json")], body).into_response();
+    }
+    let r = plan::refusal(refusal, context);
+    let mut response = (r.status, axum::Json(r.body)).into_response();
+    if r.retry_after {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    }
+    response
+}
+
+async fn chat<U: Upstream>(
+    State(shell): State<Shell<U>>,
+    headers: HeaderMap,
+    raw: Bytes,
+) -> Response {
+    let body = match Request::parse(&raw) {
+        Ok(b) => b,
+        Err(e) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &e.to_string(),
+            );
+        }
+    };
+    let id = RequestId::new(shell.hub.next.fetch_add(1, Ordering::Relaxed));
+    let (tx, mut rx) = mpsc::channel(4);
+    let arrival = plan::arrival(id, &headers, &body, raw.len());
+    let context = arrival.context;
+    drop(raw);
+    shell.hub.with(|l| {
+        l.inbox.insert(id, tx);
+        l.step(now(), Input::Arrive(arrival));
+    });
+    let lease = Lease {
+        hub: Arc::clone(&shell.hub),
+        id,
+    };
+    let mut last = None;
+    for _ in 0..MAX_STEPS {
+        let Ok(Some(effect)) = tokio::time::timeout(plan::recv_wait(), rx.recv()).await else {
+            break;
+        };
+        let Effect::Dispatch { dispatch, .. } = effect else {
+            if let Effect::Reject { refusal, .. } = effect {
+                return refused(refusal, context, last);
+            }
+            continue;
+        };
+        match attempt(&shell.hub, &body, &dispatch, &headers, &shell.tuning).await {
+            Outcome::Committed(up) => return respond(lease, &dispatch, up, &shell.tuning),
+            Outcome::Failed(cause, detail) => {
+                last = detail.or(last);
+                shell.hub.apply(Input::Failed { id, cause });
+            }
+        }
+    }
+    drop(lease);
+    error(
+        StatusCode::GATEWAY_TIMEOUT,
+        "timeout",
+        "ai-deals: no route completed",
+    )
+}
+
+async fn status<U: Upstream>(State(shell): State<Shell<U>>) -> String {
+    let at = now();
+    plan::render(&shell.hub.with(|l| l.core.status(at)), at)
+}
+
+async fn status_json<U: Upstream>(State(shell): State<Shell<U>>) -> Response {
+    let at = now();
+    axum::Json(shell.hub.with(|l| l.core.status(at))).into_response()
+}
+
+async fn models() -> Response {
+    axum::Json(serde_json::json!({"object":"list","data":[
+        {"id":"auto","object":"model","owned_by":"ai-deals"},
+        {"id":"local","object":"model","owned_by":"ai-deals"}]}))
+    .into_response()
+}
+
+async fn poll_books<U: Upstream>(hub: Arc<Hub<U>>, dir: PathBuf, tuning: Tuning) {
+    let mut cache = SpeedCache::default();
+    let mut every =
+        tokio::time::interval_at(tokio::time::Instant::now() + tuning.poll, tuning.poll);
+    loop {
+        every.tick().await;
+        match heartbeat::poll(&hub.http, &dir, &mut cache, &tuning.surplus).await {
+            Ok(beat) => hub.apply(Input::Books(beat)),
+            Err(e) => eprintln!("ai-deals: books unavailable: {e:#}"),
+        }
+    }
+}
+
+async fn tick<U: Upstream>(hub: Arc<Hub<U>>, tuning: Tuning) {
+    let mut every = tokio::time::interval(tuning.tick);
+    loop {
+        every.tick().await;
+        hub.apply(Input::Tick);
+    }
+}
+
+pub fn app<U: Upstream>(
+    dir: PathBuf,
+    http: reqwest::Client,
+    upstream: U,
+    tuning: Tuning,
+    books: Option<Heartbeat>,
+) -> (Router, impl Future<Output = ()>) {
+    let hub = Arc::new(Hub {
+        ledger: Mutex::new(Ledger {
+            core: Core::default(),
+            inbox: HashMap::new(),
+            effects: Vec::with_capacity(16),
+        }),
+        upstream,
+        http,
+        next: AtomicU64::new(1),
+    });
+    if let Some(beat) = books {
+        hub.apply(Input::Books(beat));
+    }
+    let background = {
+        let hub = Arc::clone(&hub);
+        let tuning = tuning.clone();
+        async move {
+            tokio::join!(
+                poll_books(Arc::clone(&hub), dir, tuning.clone()),
+                tick(hub, tuning)
+            );
+        }
+    };
+    let shell = Shell {
+        hub: Arc::clone(&hub),
+        tuning,
+    };
+    let router = Router::new()
+        .route("/v1/chat/completions", post(chat::<U>))
+        .route("/v1/models", get(models))
+        .route("/status", get(status::<U>))
+        .route("/status.json", get(status_json::<U>))
+        .layer(DefaultBodyLimit::max(ai_deals_core::wire::MAX_BODY))
+        .with_state(shell);
+    (router, background)
+}
+
+pub fn client() -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(5))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(64)
+        .build()?)
+}
+
+pub fn run(dir: PathBuf, addr: &str) -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let http = client()?;
+        let (router, background) = app(dir, http.clone(), ReqwestUpstream(http), Tuning::default(), None);
+        let background = tokio::spawn(background);
+        eprintln!("ai-deals: routing on http://{addr}/v1");
+        let shutdown = async {
+            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => (),
+                _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending().await } } => (),
+            }
+        };
+        let served = axum::serve(listener, router).with_graceful_shutdown(shutdown).await;
+        background.abort();
+        Ok(served?)
+    })
+}

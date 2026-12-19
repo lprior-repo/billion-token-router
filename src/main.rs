@@ -1,14 +1,20 @@
 #![forbid(unsafe_code)]
-mod benchmark;
 mod markets;
 
-use ai_deals::{FLOOR, LOCAL_MODEL, LUNA, SOURCES, beats_local};
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use ai_deals::benchmark;
+use ai_deals::net::{Http, load, save};
+use ai_deals::serve;
+use ai_deals::{FLOOR, LUNA, SOURCES, TARGETS, beats_local};
+use ai_deals_core::domain::LOCAL_MODEL;
 use anyhow::{Context, Result, bail, ensure};
 use benchmark::slug;
 use chrono::{Local, Utc};
 use markets::{FEEDS, Price, Quote, SI};
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -17,7 +23,6 @@ use std::{
     os::unix::{fs::DirBuilderExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
 };
 
 const HOT: [&str; 7] = [
@@ -29,44 +34,9 @@ const HOT: [&str; 7] = [
     "gpt-6-sol",
     "minimax-m4",
 ];
-const USAGE: &str = "ai-deals [--status | --notify | --heartbeat | --route | --check PROVIDER/MODEL | --use PROVIDER/MODEL]\nDefault: live scan (AA ≥ 35, at most $0.05/M output). --status: last scheduled scan.\n--heartbeat renews OMP routes. --route shows the current $0.01/M route and its minNN floor.\n--check verifies live eligibility and local OMP registration. --use starts OMP after checking.\n--notify updates the snapshot and alerts on entry, return or a further 25% drop.";
+const USAGE: &str = "ai-deals [--status | --notify | --serve | --route | --check PROVIDER/MODEL | --use PROVIDER/MODEL]\nDefault: live scan (AA ≥ 35, at most $0.05/M output). --status: last scheduled scan.\n--serve runs the OMP router on 127.0.0.1:11400. --route shows its live plan, GPUs and spend.\n--check verifies live eligibility and local OMP registration. --use starts OMP after checking.\n--notify updates the snapshot and alerts on entry, return or a further 25% drop.";
 type Active = BTreeMap<String, Price>;
 
-struct Http(ureq::Agent);
-impl Http {
-    fn new() -> Self {
-        Self(
-            ureq::Agent::config_builder()
-                .timeout_global(Some(Duration::from_secs(10)))
-                .build()
-                .into(),
-        )
-    }
-    fn get(&self, url: &str) -> Result<String> {
-        Ok(self
-            .0
-            .get(url)
-            .header("User-Agent", "ai-deals/2.0")
-            .call()?
-            .body_mut()
-            .with_config()
-            .limit(12_000_000)
-            .read_to_string()?)
-    }
-}
-fn load<T: DeserializeOwned + Default>(dir: &Path, name: &str) -> Result<T> {
-    let path = dir.join(name);
-    if !path.try_exists()? {
-        return Ok(T::default());
-    }
-    ensure!(path.metadata()?.len() <= 12_000_000, "oversized {name}");
-    serde_json::from_slice(&fs::read(path)?).with_context(|| format!("reading {name}"))
-}
-fn save(dir: &Path, name: &str, value: &impl Serialize) -> Result<()> {
-    let tmp = dir.join(format!("{name}.new"));
-    fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
-    Ok(fs::rename(tmp, dir.join(name))?)
-}
 #[derive(Serialize, Deserialize)]
 struct Deal {
     #[serde(flatten)]
@@ -161,6 +131,7 @@ impl Scan {
             .map(|m| slug(m))
             .chain(scan.quotes.values().map(|q| slug(&q.identity)))
             .chain([slug(LOCAL_MODEL), slug(LUNA)])
+            .chain(TARGETS.iter().map(|m| slug(m)))
             .collect();
         let bench = benchmark::lookup(&http, dir, keys, &mut scan.snapshot.errors)?;
         let local = bench.local_score()?;
@@ -347,8 +318,14 @@ fn main() -> Result<()> {
             println!("{USAGE}");
             return Ok(());
         }
-        [flag] if flag == "--heartbeat" => return markets::heartbeat::renew(&dir),
-        [flag] if flag == "--route" => return markets::heartbeat::display(&dir),
+        [flag] if flag == "--serve" => return serve::run(dir, serve::ADDR),
+        [flag] if flag == "--route" => {
+            print!(
+                "{}",
+                Http::new().get(&format!("http://{}/status", serve::ADDR))?
+            );
+            return Ok(());
+        }
         [flag] if flag == "--status" => {
             let snapshot: Snapshot = load(&dir, "offers.json")?;
             ensure!(!snapshot.checked.is_empty(), "no scheduled scan yet");

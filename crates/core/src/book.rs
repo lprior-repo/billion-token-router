@@ -1,0 +1,660 @@
+use crate::domain::{CAP, Discount, Exposure, Floor, Micro, Millis, ModelId, Score, SellerId, Tps};
+use arrayvec::ArrayVec;
+use serde::{Deserialize, Serialize};
+use serde_json::Number;
+use std::{cmp::Reverse, collections::BTreeMap};
+
+pub const MAX_SELLERS: usize = 8;
+pub const MAX_OFFERS: usize = 4_096;
+pub const TTL_MS: i64 = 90_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BookError {
+    #[error("book is for another model")]
+    Mismatch,
+    #[error("book is stale or from the future")]
+    Stale,
+    #[error("book has more than {MAX_OFFERS} offers")]
+    Oversized,
+    #[error("unreadable book: {0}")]
+    Json(String),
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Offer {
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub effective_input_per_1m: Option<Number>,
+    #[serde(default)]
+    pub effective_output_per_1m: Option<Number>,
+    #[serde(default)]
+    pub direct_input_per_1m: Option<Number>,
+    #[serde(default)]
+    pub direct_output_per_1m: Option<Number>,
+    #[serde(default)]
+    pub cache_write_per_1m: Option<Number>,
+    #[serde(default)]
+    pub healthy: bool,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub pricing_mode: Option<String>,
+    #[serde(default)]
+    pub cap_remaining: Option<Number>,
+}
+
+#[derive(Deserialize)]
+struct Page {
+    model: String,
+    book_as_of: i64,
+    offers: Vec<Offer>,
+}
+
+#[derive(Deserialize)]
+struct Performance {
+    #[serde(default)]
+    providers: Vec<ProviderSpeed>,
+}
+
+#[derive(Deserialize)]
+struct ProviderSpeed {
+    provider: String,
+    #[serde(default)]
+    tps_p50: Option<f64>,
+    #[serde(default)]
+    tps_samples: Option<u64>,
+}
+
+pub type Speeds = BTreeMap<SellerId, Tps>;
+
+pub fn speeds(json: &[u8]) -> Result<Speeds, BookError> {
+    let perf: Performance =
+        serde_json::from_slice(json).map_err(|e| BookError::Json(e.to_string()))?;
+    Ok(perf
+        .providers
+        .into_iter()
+        .take(MAX_OFFERS)
+        .filter_map(|p| {
+            let tps = Tps::measured(p.tps_p50?, p.tps_samples?)?;
+            Some((SellerId::try_from(p.provider).ok()?, tps))
+        })
+        .collect())
+}
+
+fn micro(n: &Option<Number>) -> Option<Micro> {
+    n.as_ref()?.as_u64().map(Micro::new)
+}
+
+struct Ask {
+    seller: SellerId,
+    input: Micro,
+    output: Micro,
+    floor: Option<Floor>,
+    exposure: Exposure,
+    live: bool,
+}
+
+impl Ask {
+    fn read(o: &Offer) -> Option<Self> {
+        let seller = SellerId::try_from(o.provider_id.as_deref()?).ok()?;
+        let input = micro(&o.effective_input_per_1m)?;
+        let output = micro(&o.effective_output_per_1m)?;
+        let list_in = micro(&o.direct_input_per_1m).unwrap_or_default();
+        let list_out = micro(&o.direct_output_per_1m).unwrap_or_default();
+        let write = micro(&o.cache_write_per_1m).unwrap_or_default();
+        let into = Discount::between(list_in, input);
+        let floor = into
+            .zip(Discount::between(list_out, output))
+            .and_then(|(i, o)| Floor::try_from(i.min(o)).ok());
+        let live = o.healthy
+            && o.available
+            && o.pricing_mode.as_deref() == Some("per_token")
+            && o.cap_remaining
+                .as_ref()
+                .is_none_or(|n| n.as_f64().is_some_and(|n| n > 0.0));
+        Some(Self {
+            seller,
+            input: input.max(write),
+            output,
+            floor,
+            exposure: into.map_or(Exposure::Total, |d| Exposure::Upto(d.get())),
+            live,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Seller {
+    pub id: SellerId,
+    pub input: Micro,
+    pub output: Micro,
+    pub floor: Floor,
+    pub exposure: Exposure,
+    pub tps: Option<Tps>,
+}
+
+impl Seller {
+    fn rank(&self) -> (Reverse<Option<Tps>>, Micro, Micro, &SellerId) {
+        (Reverse(self.tps), self.output, self.input, &self.id)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Market {
+    pub model: ModelId,
+    pub score: Score,
+    pub book: Millis,
+    pub sellers: Vec<Seller>,
+}
+
+struct Tally {
+    best: Option<(Floor, Micro)>,
+    exposure: Exposure,
+    input: Micro,
+}
+
+fn merge(tally: &mut BTreeMap<SellerId, Tally>, ask: Ask) {
+    let entry = tally.entry(ask.seller).or_insert(Tally {
+        best: None,
+        exposure: Exposure::Clear,
+        input: Micro::default(),
+    });
+    if ask.output > CAP {
+        entry.exposure = entry.exposure.worst(ask.exposure);
+        return;
+    }
+    entry.input = entry.input.max(ask.input);
+    if let (true, Some(floor)) = (ask.live, ask.floor) {
+        let better = entry
+            .best
+            .is_none_or(|(f, o)| (floor, Reverse(ask.output)) > (f, Reverse(o)));
+        if better {
+            entry.best = Some((floor, ask.output));
+        }
+    }
+}
+
+impl Market {
+    pub fn new(
+        model: ModelId,
+        score: Score,
+        book: Millis,
+        offers: &[Offer],
+        speeds: &Speeds,
+        now: Millis,
+    ) -> Result<Self, BookError> {
+        if offers.len() > MAX_OFFERS {
+            return Err(BookError::Oversized);
+        }
+        if !(0..TTL_MS).contains(&now.since(book)) {
+            return Err(BookError::Stale);
+        }
+        let mut tally = BTreeMap::new();
+        offers
+            .iter()
+            .filter_map(Ask::read)
+            .for_each(|a| merge(&mut tally, a));
+        let mut sellers: Vec<Seller> = tally
+            .into_iter()
+            .filter_map(|(id, t)| {
+                let (floor, output) = t.best?;
+                let tps = speeds.get(&id).copied();
+                let exposure = t.exposure;
+                (!exposure.admits(floor)).then_some(Seller {
+                    id,
+                    input: t.input,
+                    output,
+                    floor,
+                    exposure,
+                    tps,
+                })
+            })
+            .collect();
+        sellers.sort_by(|a, b| a.rank().cmp(&b.rank()));
+        Ok(Self {
+            model,
+            score,
+            book,
+            sellers,
+        })
+    }
+
+    pub fn parse(
+        model: ModelId,
+        score: Score,
+        json: &[u8],
+        speeds: &Speeds,
+        now: Millis,
+    ) -> Result<Self, BookError> {
+        let page: Page =
+            serde_json::from_slice(json).map_err(|e| BookError::Json(e.to_string()))?;
+        if page.model != model.as_str() {
+            return Err(BookError::Mismatch);
+        }
+        Self::new(
+            model,
+            score,
+            Millis::new(page.book_as_of),
+            &page.offers,
+            speeds,
+            now,
+        )
+    }
+
+    pub fn fresh(&self, now: Millis) -> bool {
+        (0..TTL_MS).contains(&now.since(self.book))
+    }
+
+    fn top_speed(&self) -> Option<Tps> {
+        self.sellers.first().and_then(|s| s.tps)
+    }
+
+    fn cheapest(&self) -> Option<Micro> {
+        self.sellers.iter().map(|s| s.output).min()
+    }
+
+    pub fn route(
+        &self,
+        blocked: impl Fn(&SellerId) -> bool,
+        affinity: Option<&SellerId>,
+    ) -> Option<Route> {
+        let mut floor = Floor::MAX;
+        let mut chosen: ArrayVec<&Seller, MAX_SELLERS> = ArrayVec::new();
+        for s in self.sellers.iter().filter(|s| !blocked(&s.id)) {
+            if chosen.is_full() {
+                break;
+            }
+            let lowered = floor.min(s.floor);
+            if !s.exposure.admits(lowered) && chosen.iter().all(|c| !c.exposure.admits(lowered)) {
+                floor = lowered;
+                chosen.push(s);
+            }
+        }
+        if chosen.is_empty() {
+            return None;
+        }
+        if let Some(i) = affinity.and_then(|a| chosen.iter().position(|s| &s.id == a)) {
+            chosen[..=i].rotate_right(1);
+        }
+        Some(Route {
+            model: self.model.clone(),
+            score: self.score,
+            floor,
+            output: chosen.iter().map(|s| s.output).max().unwrap_or_default(),
+            sellers: chosen
+                .into_iter()
+                .map(|s| Pick {
+                    id: s.id.clone(),
+                    input: s.input,
+                })
+                .collect(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Pick {
+    pub id: SellerId,
+    pub input: Micro,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Route {
+    pub model: ModelId,
+    pub score: Score,
+    pub floor: Floor,
+    pub sellers: ArrayVec<Pick, MAX_SELLERS>,
+    pub output: Micro,
+}
+
+impl Route {
+    pub fn ids(&self) -> impl ExactSizeIterator<Item = &SellerId> {
+        self.sellers.iter().map(|p| &p.id)
+    }
+
+    pub fn serves(&self, seller: &SellerId) -> bool {
+        self.sellers.iter().any(|p| &p.id == seller)
+    }
+
+    pub fn max_input(&self) -> Micro {
+        self.sellers
+            .iter()
+            .map(|p| p.input)
+            .max()
+            .unwrap_or_default()
+    }
+
+    pub fn input_of(&self, seller: Option<&SellerId>) -> Micro {
+        let known = seller.and_then(|s| self.sellers.iter().find(|p| &p.id == s));
+        known.map_or_else(
+            || {
+                self.sellers
+                    .iter()
+                    .map(|p| p.input)
+                    .min()
+                    .unwrap_or_default()
+            },
+            |p| p.input,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Heartbeat {
+    pub at: Millis,
+    pub local: Score,
+    markets: Vec<Market>,
+}
+
+impl Heartbeat {
+    pub fn new(at: Millis, local: Score, mut markets: Vec<Market>) -> Self {
+        markets.retain(|m| m.score > local && !m.sellers.is_empty());
+        markets.sort_by(|a, b| {
+            (
+                Reverse(a.score),
+                Reverse(a.top_speed()),
+                a.cheapest(),
+                &a.model,
+            )
+                .cmp(&(
+                    Reverse(b.score),
+                    Reverse(b.top_speed()),
+                    b.cheapest(),
+                    &b.model,
+                ))
+        });
+        Self { at, local, markets }
+    }
+
+    pub fn markets(&self) -> &[Market] {
+        &self.markets
+    }
+
+    pub fn candidates(&self, now: Millis) -> impl Iterator<Item = &Market> {
+        self.markets.iter().filter(move |m| m.fresh(now))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const NOW: Millis = Millis::new(1_000_000);
+
+    fn offer(seller: &str, input: u64, output: u64) -> Offer {
+        serde_json::from_value(json!({"provider_id":seller,"healthy":true,"available":true,
+            "pricing_mode":"per_token","direct_input_per_1m":100_000,"direct_output_per_1m":500_000,
+            "effective_input_per_1m":input,"effective_output_per_1m":output}))
+        .unwrap()
+    }
+
+    fn market(offers: &[Offer], speeds: &Speeds) -> Market {
+        let model = ModelId::try_from("gpt-6-luna").unwrap();
+        Market::new(
+            model,
+            Score::try_from(30.0).unwrap(),
+            NOW,
+            offers,
+            speeds,
+            NOW,
+        )
+        .unwrap()
+    }
+
+    fn ids(r: &Route) -> Vec<&str> {
+        r.ids().map(SellerId::as_str).collect()
+    }
+
+    fn seller(id: &str) -> SellerId {
+        SellerId::try_from(id).unwrap()
+    }
+
+    #[test]
+    fn only_healthy_available_per_token_asks_with_capacity_are_listed() {
+        let gated = |seller: &str, field: &str, value: serde_json::Value| -> Offer {
+            let mut v = json!({"provider_id":seller,"healthy":true,"available":true,
+                "pricing_mode":"per_token","direct_input_per_1m":100_000,"direct_output_per_1m":500_000,
+                "effective_input_per_1m":100,"effective_output_per_1m":1_000});
+            v[field] = value;
+            serde_json::from_value(v).unwrap()
+        };
+        let offers = [
+            gated("sick", "healthy", json!(false)),
+            gated("away", "available", json!(false)),
+            gated("flat", "pricing_mode", json!("flat")),
+            gated("unpriced", "pricing_mode", serde_json::Value::Null),
+            gated("spent", "cap_remaining", json!(0)),
+            gated("owed", "cap_remaining", json!(-1)),
+            gated("sliver", "cap_remaining", json!(0.5)),
+            gated("open", "cap_remaining", serde_json::Value::Null),
+        ];
+        let m = market(&offers, &Speeds::new());
+        let mut listed: Vec<&str> = m.sellers.iter().map(|s| s.id.as_str()).collect();
+        listed.sort_unstable();
+        assert_eq!(listed, ["open", "sliver"]);
+    }
+
+    #[test]
+    fn floor_is_the_weaker_discount_rounded_down() {
+        let m = market(&[offer("a", 99_000, 10_000)], &Speeds::new());
+        assert_eq!(m.sellers[0].floor.get(), 1);
+        let m = market(&[offer("a", 2_001, 1_000)], &Speeds::new());
+        assert_eq!(m.sellers[0].floor.get(), 97);
+        let m = market(&[offer("a", 0, 0)], &Speeds::new());
+        assert_eq!(m.sellers[0].floor, Floor::MAX);
+        let m = market(&[offer("a", 100_000, 0)], &Speeds::new());
+        assert!(
+            m.sellers.is_empty(),
+            "no input discount would need min0, which admits all"
+        );
+    }
+
+    #[test]
+    fn the_cap_is_inclusive_and_dead_asks_never_route() {
+        let mut dead = offer("c", 0, 0);
+        dead.healthy = false;
+        let m = market(
+            &[offer("a", 0, 10_000), offer("b", 0, 10_001), dead],
+            &Speeds::new(),
+        );
+        assert_eq!(
+            m.sellers.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
+    }
+
+    #[test]
+    fn a_pricier_ask_from_the_same_seller_is_gated_out_by_the_floor() {
+        let m = market(
+            &[offer("ih", 210, 1_050), offer("ih", 70_000, 350_000)],
+            &Speeds::new(),
+        );
+        assert_eq!(m.sellers[0].exposure, Exposure::Upto(30));
+        assert_eq!(m.route(|_| false, None).unwrap().floor, Floor::MAX);
+        let m = market(
+            &[offer("ih", 210, 1_050), offer("ih", 900, 12_000)],
+            &Speeds::new(),
+        );
+        assert!(
+            m.sellers.is_empty(),
+            "a 99%-off-input pricey ask is admitted at min99"
+        );
+        let mut sick = offer("ih", 900, 12_000);
+        sick.healthy = false;
+        assert!(
+            market(&[offer("ih", 210, 1_050), sick], &Speeds::new())
+                .sellers
+                .is_empty()
+        );
+        let mut unknown = offer("ih", 900, 12_000);
+        unknown.direct_input_per_1m = None;
+        assert!(
+            market(&[offer("ih", 210, 1_050), unknown], &Speeds::new())
+                .sellers
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_sellers_deepest_discount_then_lowest_price_wins() {
+        let m = market(
+            &[
+                offer("ih", 100, 9_000),
+                offer("ih", 100, 2_000),
+                offer("ih", 300, 1_000),
+                offer("ih", 100, 1_500),
+            ],
+            &Speeds::new(),
+        );
+        assert_eq!(
+            (m.sellers.len(), m.sellers[0].output, m.sellers[0].input),
+            (1, Micro::new(1_000), Micro::new(300))
+        );
+    }
+
+    #[test]
+    fn input_prices_follow_the_seller_that_served() {
+        let r = market(
+            &[offer("a", 100, 1_000), offer("b", 300, 1_000)],
+            &Speeds::new(),
+        )
+        .route(|_| false, None)
+        .unwrap();
+        assert_eq!(r.input_of(Some(&seller("b"))), Micro::new(300));
+        assert_eq!(r.input_of(Some(&seller("a"))), Micro::new(100));
+        assert_eq!(r.input_of(Some(&seller("zz"))), Micro::new(100));
+        assert_eq!(r.input_of(None), Micro::new(100));
+    }
+
+    #[test]
+    fn faster_sellers_go_first_then_cheaper() {
+        let speeds: Speeds = [
+            (seller("slow"), Tps::measured(50.0, 100).unwrap()),
+            (seller("fast"), Tps::measured(600.0, 100).unwrap()),
+        ]
+        .into();
+        let m = market(
+            &[
+                offer("cheap", 100, 100),
+                offer("slow", 100, 50),
+                offer("fast", 100, 900),
+            ],
+            &speeds,
+        );
+        assert_eq!(
+            ids(&m.route(|_| false, None).unwrap()),
+            ["fast", "slow", "cheap"]
+        );
+        let r = m
+            .route(|s| s.as_str() == "fast", Some(&seller("cheap")))
+            .unwrap();
+        assert_eq!(ids(&r), ["cheap", "slow"]);
+        assert_eq!(
+            (r.max_input(), r.output),
+            (Micro::new(100), Micro::new(100))
+        );
+    }
+
+    #[test]
+    fn a_lower_floor_never_admits_a_listed_sellers_pricey_ask() {
+        let m = market(
+            &[
+                offer("a", 500, 2_000),
+                offer("b", 2_500, 3_000),
+                offer("a", 3_000, 20_000),
+                offer("c", 4_000, 4_000),
+            ],
+            &Speeds::new(),
+        );
+        let r = m.route(|_| false, None).unwrap();
+        assert_eq!((ids(&r), r.floor.get()), (vec!["a"], 99));
+        let m = market(
+            &[
+                offer("a", 500, 2_000),
+                offer("b", 2_500, 3_000),
+                offer("c", 4_000, 4_000),
+            ],
+            &Speeds::new(),
+        );
+        let r = m.route(|_| false, None).unwrap();
+        assert_eq!((ids(&r), r.floor.get()), (vec!["a", "b", "c"], 96));
+    }
+
+    #[test]
+    fn sellers_per_route_are_bounded() {
+        let offers: Vec<_> = (0..20)
+            .map(|i| offer(&format!("s{i:02}"), 100, 100 + i))
+            .collect();
+        assert_eq!(
+            market(&offers, &Speeds::new())
+                .route(|_| false, None)
+                .unwrap()
+                .sellers
+                .len(),
+            MAX_SELLERS
+        );
+    }
+
+    #[test]
+    fn stale_future_mismatched_and_oversized_books_are_refused() {
+        let model = || ModelId::try_from("gpt-6-luna").unwrap();
+        let score = Score::try_from(30.0).unwrap();
+        let at = |book: i64| {
+            Market::new(model(), score, Millis::new(book), &[], &Speeds::new(), NOW).err()
+        };
+        assert_eq!(at(NOW.get() - TTL_MS), Some(BookError::Stale));
+        assert_eq!(at(NOW.get() + 1), Some(BookError::Stale));
+        let page = br#"{"model":"glm-5.4","book_as_of":1000000,"offers":[]}"#;
+        assert_eq!(
+            Market::parse(model(), score, page, &Speeds::new(), NOW).err(),
+            Some(BookError::Mismatch)
+        );
+        let many = vec![Offer::default(); MAX_OFFERS + 1];
+        assert_eq!(
+            Market::new(model(), score, NOW, &many, &Speeds::new(), NOW).err(),
+            Some(BookError::Oversized)
+        );
+    }
+
+    #[test]
+    fn performance_feeds_need_enough_samples() {
+        let s = speeds(br#"{"providers":[{"provider":"inferhub","tps_p50":598.8,"tps_samples":442331},
+            {"provider":"openrouter","tps_p50":null,"tps_samples":12},{"provider":"a/b","tps_p50":9,"tps_samples":99}]}"#)
+        .unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[&seller("inferhub")].tenths(), 5_988);
+    }
+
+    #[test]
+    fn heartbeat_ranks_intelligence_then_speed_then_price() {
+        let mk = |id: &str, score: f64, tps: f64, out: u64| {
+            let speeds: Speeds = [(seller("s"), Tps::measured(tps, 100).unwrap())].into();
+            Market::new(
+                ModelId::try_from(id).unwrap(),
+                Score::try_from(score).unwrap(),
+                NOW,
+                &[offer("s", 0, out)],
+                &speeds,
+                NOW,
+            )
+            .unwrap()
+        };
+        let beat = Heartbeat::new(
+            NOW,
+            Score::try_from(24.0).unwrap(),
+            vec![
+                mk("glm-5.4", 37.2, 70.0, 1),
+                mk("dsk", 37.29, 300.0, 9_000),
+                mk("luna", 24.39, 600.0, 1),
+                mk("qwen-cheap", 37.2, 70.0, 0),
+                mk("local-ish", 23.9, 900.0, 0),
+                mk("sol", 53.8, 1.0, 10_000),
+            ],
+        );
+        let order: Vec<_> = beat.candidates(NOW).map(|m| m.model.as_str()).collect();
+        assert_eq!(order, ["sol", "dsk", "qwen-cheap", "glm-5.4", "luna"]);
+        assert_eq!(beat.candidates(NOW.after(TTL_MS)).count(), 0);
+    }
+}
