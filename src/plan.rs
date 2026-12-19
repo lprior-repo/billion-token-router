@@ -53,7 +53,10 @@ pub fn arrival(id: RequestId, headers: &HeaderMap, body: &Request<'_>, len: usiz
         .map_or_else(|| estimate_context(len), Tokens::new);
     Arrival {
         id,
-        session: session(headers),
+        root: header_str(headers, "x-ai-deals-root")
+            .and_then(|s| SessionId::try_from(s).ok())
+            .or_else(|| body.root.clone()),
+        session: session(headers).or_else(|| body.session.clone()),
         lane: if bearer(headers).is_some() {
             body.lane
         } else {
@@ -80,7 +83,13 @@ pub fn outbound<'a>(dispatch: &Dispatch, headers: &'a HeaderMap, tuning: &Tuning
             )),
             bearer(headers),
         ),
-        Attempt::Local(gpu) => (Cow::Borrowed(gpu.url()), None),
+        Attempt::Local(gpu) => {
+            let url = match gpu {
+                Gpu::Rtx5090 => "http://127.0.0.1:11000/v1/chat/completions",
+                Gpu::Rtx3090 => "http://127.0.0.1:11001/v1/chat/completions",
+            };
+            (Cow::Borrowed(url), None)
+        }
     };
     Outbound {
         url,
@@ -154,7 +163,10 @@ pub fn refusal(refusal: Refusal, context: Tokens) -> Refused {
         },
         Refusal::Busy | Refusal::Waited => Refused {
             status: StatusCode::SERVICE_UNAVAILABLE,
-            body: error_json("overloaded", "ai-deals: every local slot is busy"),
+            body: error_json(
+                "overloaded",
+                "ai-deals: admission limit or queue timeout reached",
+            ),
             retry_after: true,
         },
         r => Refused {
@@ -204,8 +216,8 @@ pub fn render(s: &Status, at: Millis) -> String {
     }
     let _ = writeln!(
         out,
-        "Queue {} · in flight {} · sessions {}",
-        s.waiting, s.inflight, s.sessions
+        "Queue {} across {} roots · in flight {} · cloud busy {} · sessions {}",
+        s.waiting, s.waiting_roots, s.inflight, s.cloud_busy, s.sessions
     );
     for (m, until) in &s.ejected {
         let _ = writeln!(out, "Ejected {m} for {}", when(*until, at));

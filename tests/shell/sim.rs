@@ -579,7 +579,7 @@ pub fn fixture(
 }
 
 pub async fn router_host(fixture: Fixture) -> turmoil::Result {
-    let (router, background) = app(
+    let (router, background, _) = app(
         fixture.dir,
         ai_deals::serve::client().unwrap(),
         HyperUpstream,

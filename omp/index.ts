@@ -4,7 +4,10 @@ import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 const daemon = 'http://127.0.0.1:11400';
 const contextWindow = 131_072;
 const maxTokens = 16_384;
+type Manager = ExtensionContext['sessionManager'];
 const sessions = new Map<string, ExtensionContext>();
+const current = new WeakMap<Manager, string>();
+const providerOwners = new WeakMap<object, Manager>();
 
 function dealsHeaders(sessionId: string | undefined, used: number | undefined): Record<string, string> {
   const headers: Record<string, string> = {};
@@ -13,22 +16,61 @@ function dealsHeaders(sessionId: string | undefined, used: number | undefined): 
   return headers;
 }
 
-function routeLocally(selected: {id: string}): boolean {
-  return selected.id === 'local';
+// OMP stores descendants under <timestamp>_<root-id>/<worker>/...;
+// parentId alone is only a process-local label, often literally "Main".
+function rootId(ctx: ExtensionContext): string {
+  const manager = ctx.sessionManager;
+  const file = manager.getSessionFile() ?? manager.getHeader()?.parentSession;
+  const root = file?.match(/(?:^|\/)\d{4}-\d{2}-\d{2}T[\d-]+Z_([\w-]+)(?:\.jsonl$|\/)/);
+  if (root) return root[1];
+  return `omp-${process.pid}`;
+}
+
+async function release(id: string) {
+  try {
+    const response = await fetch(`${daemon}/v1/session`, {
+      method:'DELETE', headers:dealsHeaders(id, undefined), signal:AbortSignal.timeout(1000),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  } catch (error) {
+    console.warn(`ai-deals: could not release session affinity: ${error}`);
+  }
+}
+
+function track(ctx: ExtensionContext, id: string) {
+  const manager = ctx.sessionManager;
+  const previous = current.get(manager);
+  current.set(manager, id);
+  sessions.set(id, ctx);
+  if (previous && previous !== id && sessions.get(previous)?.sessionManager === manager) {
+    sessions.delete(previous);
+    return release(previous);
+  }
 }
 
 export default function deals(pi: ExtensionAPI) {
-  pi.on('session_start', (_event, ctx) => { sessions.set(ctx.sessionManager.getSessionId(), ctx); });
-  pi.on('session_shutdown', async (_event, ctx) => {
-    const id = ctx.sessionManager.getSessionId();
-    if (!sessions.delete(id)) return;
-    try {
-      await fetch(`${daemon}/v1/session`, {
-        method:'DELETE', headers:dealsHeaders(id, undefined), signal:AbortSignal.timeout(1000),
-      });
-    } catch (error) {
-      console.warn(`ai-deals: could not release session affinity: ${error}`);
-    }
+  const opened = (_event: unknown, ctx: ExtensionContext) => track(ctx, ctx.sessionManager.getSessionId());
+  pi.on('session_start', opened);
+  pi.on('session_switch', opened);
+  pi.on('session_branch', opened);
+  // Native GPU providers bypass streamSimple. Stamp only loopback requests;
+  // the router strips both private fields before rendering upstream JSON.
+  pi.on('before_provider_request', ({payload}, ctx) => {
+    const url = ctx.model?.baseUrl;
+    if (url !== `${daemon}/gpu/5090/v1` && url !== `${daemon}/gpu/3090/v1`) return;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+    return Object.assign(payload, {
+      ai_deals_root:rootId(ctx),
+      ai_deals_session:current.get(ctx.sessionManager) ?? ctx.sessionManager.getSessionId(),
+    });
+  });
+  pi.on('session_shutdown', (_event, ctx) => {
+    const manager = ctx.sessionManager;
+    const id = current.get(manager) ?? manager.getSessionId();
+    current.delete(manager);
+    if (sessions.get(id)?.sessionManager !== manager) return;
+    sessions.delete(id);
+    return release(id);
   });
   pi.registerCommand('deals', {
     description:'Show the ai-deals router plan, GPU slots and spend',
@@ -48,21 +90,34 @@ export default function deals(pi: ExtensionAPI) {
       cost:{input:0, output:0, cacheRead:0, cacheWrite:0},
     })),
     streamSimple(selected, context, options = {}) {
-      const {sessionId, signal} = options;
-      const owner = sessionId ? sessions.get(sessionId) : undefined;
+      const {sessionId, signal, providerSessionState} = options;
+      let owner = sessionId ? sessions.get(sessionId) : undefined;
+      if (sessionId && providerSessionState) {
+        // An in-place reset rotates the provider id but keeps the session's state map.
+        if (owner) {
+          providerOwners.set(providerSessionState, owner.sessionManager);
+        } else {
+          const manager = providerOwners.get(providerSessionState);
+          const prior = manager && current.get(manager);
+          owner = prior ? sessions.get(prior) : undefined;
+          if (owner && owner.sessionManager === manager) void track(owner, sessionId);
+        }
+      }
       const used = owner?.getContextUsage()?.tokens;
       const headers = dealsHeaders(sessionId, used);
+      if (owner) headers['x-ai-deals-root'] = rootId(owner);
+      const request = {...options, maxHttpAttempts:1, streamFirstEventTimeoutMs:1_200_000};
       const model: Model<'openai-completions'> = {
         ...selected, api:'openai-completions', baseUrl:`${daemon}/v1`, headers:{...selected.headers, ...headers},
       };
       const registry = owner?.modelRegistry;
-      if (!registry || routeLocally(selected)) {
-        return streamSimple(model, context, {...options, apiKey:'local', maxHttpAttempts:1});
+      if (!registry || selected.id === 'local') {
+        return streamSimple(model, context, {...request, apiKey:'local'});
       }
       const out = createAssistantMessageEventStream();
       void registry.getApiKeyForProvider('surplus', sessionId, {signal})
         .then(async apiKey => {
-          for await (const event of streamSimple(model, context, {...options, apiKey:apiKey ?? 'local', maxHttpAttempts:1})) out.push(event);
+          for await (const event of streamSimple(model, context, {...request, apiKey:apiKey ?? 'local'})) out.push(event);
         })
         .catch(error => out.fail(error instanceof Error ? error : new Error(String(error))));
       return out;

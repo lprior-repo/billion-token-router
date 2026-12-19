@@ -8,7 +8,7 @@ use ai_deals_core::{
     book::{Heartbeat, MAX_SELLERS, Market, Offer, Speeds, TTL_MS},
     core::{
         Arrival, Attempt, Cause, Core, Dispatch, EJECT_MAX_MS, Effect, GPU_DOWN_MS, Input, Lane,
-        REPLY, Refusal, Usage, WAIT_LIMIT_MS, reply_budget,
+        MAX_WAITING, REPLY, Refusal, Usage, WAIT_LIMIT_MS, reply_budget,
     },
     domain::{CAP, Gpu, Millis, ModelId, RequestId, SellerId, SessionId, Spend, Tokens, Tps},
 };
@@ -296,7 +296,9 @@ impl World {
     fn arrive(&mut self) {
         let id = RequestId::new(self.next_id);
         self.next_id += 1;
-        let lane = if self.rng.chance(self.swarm.local_lane) {
+        let lane = if self.rng.chance(12) {
+            Lane::Pinned(*self.rng.pick(&Gpu::ALL))
+        } else if self.rng.chance(self.swarm.local_lane) {
             Lane::Local
         } else {
             Lane::Auto
@@ -325,6 +327,7 @@ impl World {
         );
         self.stats.arrived += 1;
         self.step(Input::Arrive(Arrival {
+            root: SessionId::try_from(format!("root{}", id.get() % 15)).ok(),
             id,
             session,
             lane,
@@ -365,7 +368,13 @@ impl World {
             "slot accounting diverged"
         );
         assert!(self.busy.iter().all(|&b| b <= Gpu::SLOTS));
-        for route in self.core.status(self.now).plan {
+        let status = self.core.status(self.now);
+        assert_eq!(
+            status.sessions,
+            self.affinity.len(),
+            "ended session resurrected"
+        );
+        for route in status.plan {
             assert!(route.output <= CAP, "status plans over cap");
         }
         self.effects = out;
@@ -446,12 +455,12 @@ impl World {
 
     fn check_local(&self, l: &Live, g: Gpu) {
         assert!(self.usable(l, g), "gpu not usable");
-        let order = match l
-            .session
-            .as_ref()
-            .and_then(|s| self.affinity.get(s))
-            .and_then(|a| a.gpu)
-        {
+        if let Lane::Pinned(pin) = l.lane {
+            assert_eq!(g, pin, "pinned request spilled");
+            return;
+        }
+        let cached = l.session.as_ref().and_then(|s| self.affinity.get(s));
+        let order = match cached.and_then(|a| a.gpu) {
             Some(Gpu::Rtx3090) => [Gpu::Rtx3090, Gpu::Rtx5090],
             _ => Gpu::ALL,
         };
@@ -612,6 +621,25 @@ impl World {
             return;
         }
         let was = l.current.clone().unwrap();
+        if matches!(was.attempt, Attempt::Cloud(_)) {
+            if self.rng.chance(15) {
+                let usage = Usage {
+                    prompt: Tokens::new(0),
+                    completion: Tokens::new(1),
+                    charged: Some(Spend::new(2)),
+                };
+                let before = self.stats.overcharges;
+                self.step(Input::Billed {
+                    id,
+                    seller: None,
+                    usage,
+                });
+                assert_eq!(self.stats.overcharges, before + 1);
+            }
+            if matches!(cause, Cause::Status(401 | 402 | 403 | 429)) {
+                self.live.get_mut(&id).unwrap().lane = Lane::Local;
+            }
+        }
         self.release(id);
         match was.attempt {
             Attempt::Local(g) if matches!(cause, Cause::Connect | Cause::Timeout) => {
@@ -743,6 +771,7 @@ impl World {
             return;
         }
         let a = Arrival {
+            root: None,
             id,
             session: None,
             lane: Lane::Local,
@@ -765,6 +794,19 @@ impl World {
         match event {
             Event::Arrive => {
                 if self.faults {
+                    if self.rng.chance(10) {
+                        let ended =
+                            SessionId::try_from(format!("s{}", self.rng.below(SESSIONS))).unwrap();
+                        self.affinity.remove(&ended);
+                        for live in self
+                            .live
+                            .values_mut()
+                            .filter(|l| l.session.as_ref() == Some(&ended))
+                        {
+                            live.session = None;
+                        }
+                        self.step(Input::SessionEnded(ended));
+                    }
                     self.arrive();
                     let gap = if self.rng.chance(self.swarm.burst) {
                         self.rng.below(20)
@@ -904,14 +946,94 @@ impl Stats {
     }
 }
 
+// A normal 4k-event trace cannot hit the 10k queue ceiling. Exercise the
+// overload boundary once per campaign rather than making every seed huge.
+fn admission_burst(seed: u64) -> Stats {
+    let mut rng = Rng::seeded(seed);
+    let mut core = Core::default();
+    let mut stats = Stats::default();
+    let mut effects = Vec::new();
+    let slots = usize::from(Gpu::SLOTS) * Gpu::ALL.len();
+    for i in 0..MAX_WAITING + slots + 1 {
+        let id = RequestId::new(i as u64);
+        let lane = if i < slots || rng.chance(50) {
+            Lane::Local
+        } else {
+            Lane::Pinned(*rng.pick(&Gpu::ALL))
+        };
+        core.step(
+            START,
+            Input::Arrive(Arrival {
+                id,
+                lane,
+                root: SessionId::try_from(format!("root-{}", rng.below(15))).ok(),
+                session: None,
+                context: Tokens::new(100),
+                requested: Tokens::new(100),
+            }),
+            &mut effects,
+        );
+        stats.arrived += 1;
+        match effects.as_slice() {
+            [Effect::Dispatch { dispatch, .. }] if i < slots => {
+                assert!(matches!(dispatch.attempt, Attempt::Local(_)));
+                stats.local += 1;
+            }
+            [] if i >= slots && i < MAX_WAITING + slots => assert!(core.holds(id)),
+            [
+                Effect::Reject {
+                    id: rejected,
+                    refusal: Refusal::Busy,
+                },
+            ] if i == MAX_WAITING + slots => {
+                assert_eq!(*rejected, id);
+                assert!(!core.holds(id));
+                stats.rejected[1] += 1;
+            }
+            _ => panic!("incorrect admission at {i}: {effects:?}"),
+        }
+        effects.clear();
+    }
+    core.check().unwrap();
+    core.step(START.after(WAIT_LIMIT_MS), Input::Tick, &mut effects);
+    assert_eq!(effects.len(), MAX_WAITING);
+    for effect in effects {
+        assert!(matches!(
+            effect,
+            Effect::Reject {
+                refusal: Refusal::Waited,
+                ..
+            }
+        ));
+        stats.rejected[3] += 1;
+    }
+    for i in 0..slots {
+        core.step(
+            START,
+            Input::Cancelled {
+                id: RequestId::new(i as u64),
+            },
+            &mut Vec::new(),
+        );
+        stats.cancelled += 1;
+    }
+    assert_eq!(core.status(START).inflight, 0);
+    core.check().unwrap();
+    stats
+}
+
 #[test]
 fn simulation_holds_every_invariant() {
     use rayon::prelude::*;
-    let outcome: Result<Stats, u64> = seeds()
+    let seeds = seeds();
+    let burst = admission_burst(seeds[0]);
+    let outcome: Result<Stats, u64> = seeds
         .into_par_iter()
         .map(|seed| std::panic::catch_unwind(|| World::new(seed).run().1).map_err(|_| seed))
         .try_reduce(Stats::default, |a, b| Ok(a.add(b)));
-    let total = outcome.unwrap_or_else(|seed| panic!("DST failed: rerun with DST_SEED={seed}"));
+    let total = outcome
+        .unwrap_or_else(|seed| panic!("DST failed: rerun with DST_SEED={seed}"))
+        .add(burst);
     assert!(
         total.cloud > 0
             && total.local > 0

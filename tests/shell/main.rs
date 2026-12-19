@@ -226,7 +226,7 @@ fn gpu_pins_share_the_router_and_session_end_releases_affinity() {
         for (path, expected) in [
             ("/gpu/5090/v1/chat/completions", "local/RTX 5090"),
             ("/gpu/3090/v1/chat/completions", "local/RTX 3090"),
-            ("/v1/chat/completions", "local/RTX 3090"),
+            ("/v1/chat/completions", "surplus/gpt-6.2-sol@s1"),
         ] {
             let hit = send_request(router, "POST", path, None, Some(&body), &headers).await;
             assert_eq!(hit.route.as_deref(), Some(expected));

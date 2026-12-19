@@ -2,7 +2,9 @@
 use ai_deals_core::{
     book::{Heartbeat, Market, Offer, Speeds},
     core::{Arrival, Attempt, Cause, Core, Effect, Input, Lane, Usage},
-    domain::{CAP, Millis, ModelId, RequestId, Score, SellerId, SessionId, Spend, Tokens, Tps},
+    domain::{
+        CAP, Gpu, Millis, ModelId, RequestId, Score, SellerId, SessionId, Spend, Tokens, Tps,
+    },
 };
 use libfuzzer_sys::fuzz_target;
 use serde_json::Number;
@@ -59,6 +61,11 @@ struct RawOffer {
 
 #[derive(Debug)]
 enum Op {
+    End(u8),
+    Bill {
+        slot: u8,
+        charged: u64,
+    },
     Arrive {
         slot: u8,
         lane: u8,
@@ -129,6 +136,11 @@ fn decode(data: &[u8]) -> Vec<(i64, Op)> {
                 slot: r.byte() % SLOTS,
             },
             6 => Op::Tick,
+            8 => Op::End(r.byte() % 4),
+            9 => Op::Bill {
+                slot: r.byte() % SLOTS,
+                charged: r.u64le(),
+            },
             7 => {
                 let n = r.byte() % 6;
                 let mut offers = Vec::with_capacity(n as usize);
@@ -166,6 +178,24 @@ fuzz_target!(|data| {
         now = now.after(delta);
         let mut out = Vec::new();
         match op {
+            Op::End(session) => core.step(
+                now,
+                Input::SessionEnded(SessionId::try_from(format!("s{session}")).unwrap()),
+                &mut out,
+            ),
+            Op::Bill { slot, charged } => core.step(
+                now,
+                Input::Billed {
+                    id: RequestId::new(slot as u64 + 1),
+                    seller: None,
+                    usage: Usage {
+                        prompt: Tokens::new(1),
+                        completion: Tokens::new(1),
+                        charged: Some(Spend::new(charged)),
+                    },
+                },
+                &mut out,
+            ),
             Op::Arrive {
                 slot,
                 lane: lane_b,
@@ -173,10 +203,11 @@ fuzz_target!(|data| {
                 context,
                 requested,
             } => {
-                let arriving = if lane_b % 2 == 1 {
-                    Lane::Local
-                } else {
-                    Lane::Auto
+                let arriving = match lane_b % 4 {
+                    0 => Lane::Auto,
+                    1 => Lane::Local,
+                    2 => Lane::Pinned(Gpu::Rtx5090),
+                    _ => Lane::Pinned(Gpu::Rtx3090),
                 };
                 if !core.holds(RequestId::new(slot as u64 + 1)) {
                     tried[slot as usize].clear();
@@ -185,6 +216,7 @@ fuzz_target!(|data| {
                 core.step(
                     now,
                     Input::Arrive(Arrival {
+                        root: SessionId::try_from(format!("root{}", session % 3)).ok(),
                         id: RequestId::new(slot as u64 + 1),
                         session: (session != 0xFF)
                             .then(|| SessionId::try_from(format!("s{}", session % 4)).unwrap()),
@@ -325,6 +357,9 @@ fuzz_target!(|data| {
                         idx,
                         now.get()
                     );
+                    if let Lane::Pinned(gpu) = lane[slot] {
+                        assert_eq!(dispatch.attempt, Attempt::Local(gpu));
+                    }
                     if lane[slot] == Lane::Local {
                         assert!(
                             matches!(dispatch.attempt, Attempt::Local(_)),

@@ -1,16 +1,16 @@
+mod queue;
 use crate::{
-    book::{Heartbeat, Route},
+    book::{Heartbeat, Market, Route},
     domain::{CAP, Gpu, Millis, ModelId, RequestId, SellerId, SessionId, Spend, Tokens},
 };
+use queue::Queue;
 use serde::Serialize;
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
-pub const MAX_INFLIGHT: usize = 256;
-pub const MAX_WAITING: usize = 64;
-pub const MAX_SESSIONS: usize = 4_096;
+pub const MAX_WAITING: usize = 10_000;
+const MAX_CLOUD: usize = 128;
+pub const MAX_INFLIGHT: usize = MAX_WAITING + MAX_CLOUD + 2 * Gpu::SLOTS as usize;
+pub const MAX_SESSIONS: usize = MAX_INFLIGHT;
 pub const MAX_TRIED: usize = 16;
 pub const MAX_PENALTIES: usize = 1_024;
 pub const WAIT_LIMIT_MS: i64 = 600_000;
@@ -39,6 +39,7 @@ pub enum Lane {
 #[derive(Debug, Clone)]
 pub struct Arrival {
     pub id: RequestId,
+    pub root: Option<SessionId>,
     pub session: Option<SessionId>,
     pub lane: Lane,
     pub context: Tokens,
@@ -92,6 +93,26 @@ pub enum Input {
 pub enum Attempt {
     Cloud(Arc<Route>),
     Local(Gpu),
+}
+
+// Queue scans only need the destination. Materialize seller-specific routes
+// and take a shared reference only when actually dispatching.
+enum Choice<'a> {
+    Local(Gpu),
+    Cloud(&'a Arc<Route>, Option<(&'a Market, &'a SellerId)>),
+}
+
+impl Choice<'_> {
+    fn dispatch(self) -> Attempt {
+        match self {
+            Self::Local(g) => Attempt::Local(g),
+            Self::Cloud(route, preferred) => Attempt::Cloud(
+                preferred
+                    .and_then(|(market, seller)| market.route(Some(seller)))
+                    .map_or_else(|| Arc::clone(route), Arc::new),
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +175,7 @@ impl Phase {
 
 #[derive(Debug, Clone)]
 struct Request {
+    root: Option<SessionId>,
     session: Option<SessionId>,
     lane: Lane,
     budget: Tokens,
@@ -170,16 +192,10 @@ pub struct Card {
 
 #[derive(Debug, Clone, Default)]
 struct Affinity {
-    target: Option<CacheTarget>,
+    cloud: Option<(ModelId, Option<SellerId>)>,
     // A temporary local answer must not displace a session's cloud cache.
     fallback_gpu: Option<Gpu>,
     stamp: u64,
-}
-
-#[derive(Debug, Clone)]
-enum CacheTarget {
-    Cloud(ModelId, Option<SellerId>),
-    Pinned(Gpu),
 }
 
 #[derive(Debug, Default)]
@@ -243,7 +259,8 @@ pub struct Core {
     beat: Option<Heartbeat>,
     ejected: BTreeMap<ModelId, Strike>,
     cards: [Card; 2],
-    waiting: VecDeque<RequestId>,
+    waiting: Queue,
+    cloud_busy: usize,
     requests: BTreeMap<RequestId, Request>,
     sessions: Sessions,
     ledger: Ledger,
@@ -259,7 +276,30 @@ pub enum Violation {
     Bounds,
 }
 
+enum Admission {
+    Dispatch(Attempt),
+    Wait,
+    Refuse(Refusal),
+}
+
+enum CloudFailure {
+    LocalOnly,
+    SkipModel,
+    EjectModel,
+}
+
+fn cloud_failure(cause: Cause) -> CloudFailure {
+    match cause {
+        Cause::Status(401 | 402 | 403 | 429) => CloudFailure::LocalOnly,
+        Cause::Status(408) | Cause::Connect | Cause::Timeout | Cause::Stream => CloudFailure::EjectModel,
+        Cause::Status(400..=499) => CloudFailure::SkipModel,
+        Cause::Status(_) => CloudFailure::EjectModel,
+    }
+}
+
 impl Core {
+    /// Deterministic reducer: the shell supplies time and events and executes the
+    /// emitted effects. Reuse owned state and output storage, never copy the book.
     pub fn step(&mut self, now: Millis, input: Input, out: &mut Vec<Effect>) {
         match input {
             Input::Books(beat) => {
@@ -278,12 +318,11 @@ impl Core {
                 {
                     req.session = None;
                 }
-                self.wake(now, out);
             }
             Input::Arrive(a) => self.arrive(now, a, out),
             Input::Failed { id, cause } => self.failed(now, id, cause, out),
             Input::Billed { id, seller, usage } => self.billed(now, id, seller, usage, out),
-            Input::Committed { id, seller } => self.committed(id, seller),
+            Input::Committed { id, seller } => self.committed(now, id, seller, out),
             Input::Finished { id, usage } => self.finished(now, id, usage, out),
             Input::Cancelled { id } => self.cancelled(now, id, out),
             Input::Tick => self.tick(now, out),
@@ -305,6 +344,7 @@ impl Core {
             (None, None) => self.refuse(a.id, Refusal::Context, out),
             (None, Some(budget)) => {
                 let request = Request {
+                    root: a.root,
                     session: a.session,
                     lane: a.lane,
                     budget,
@@ -323,67 +363,59 @@ impl Core {
         out.push(Effect::Reject { id, refusal });
     }
 
-    fn next_attempt(&self, now: Millis, req: &Request) -> Option<Attempt> {
+    fn next_attempt<'a>(&'a self, now: Millis, req: &'a Request) -> Option<Choice<'a>> {
         if let Lane::Pinned(gpu) = req.lane {
-            return self.available(now, req, gpu).then_some(Attempt::Local(gpu));
+            return self.available(now, req, gpu).then_some(Choice::Local(gpu));
         }
         let cached = self.sessions.get(req.session.as_ref());
-        match cached.and_then(|a| a.target.as_ref()) {
-            Some(CacheTarget::Pinned(g)) if self.usable(now, req, *g) => {
-                // A full card is not a failed card. Wait for its cache.
-                return self.available(now, req, *g).then_some(Attempt::Local(*g));
-            }
-            Some(CacheTarget::Cloud(model, seller))
-                if req.lane == Lane::Auto
-                    && req.models.len() < MAX_TRIED
-                    && !req.models.contains(model)
-                    && !self.is_ejected(model, now) =>
-            {
-                if let Some((market, route)) = self
+        if req.lane == Lane::Auto && self.cloud_busy < MAX_CLOUD && req.models.len() < MAX_TRIED {
+            if let Some((model, seller)) = cached.and_then(|a| a.cloud.as_ref())
+                && !req.models.contains(model)
+                && !self.is_ejected(model, now)
+                && let Some((market, route)) = self
                     .beat
                     .as_ref()
                     .and_then(|b| b.routes(now).find(|(m, _)| m.model == *model))
-                {
-                    let preferred = seller.as_ref().filter(|s| route.ids().next() != Some(*s));
-                    let selected = preferred
-                        .and_then(|s| market.route(Some(s)))
-                        .map_or_else(|| Arc::clone(route), Arc::new);
-                    return Some(Attempt::Cloud(selected));
-                }
+            {
+                let preferred = seller.as_ref().filter(|s| route.ids().next() != Some(*s));
+                return Some(Choice::Cloud(route, preferred.map(|s| (market, s))));
             }
-            _ => (),
+            if let Some(route) = self.next_route(now, req) {
+                return Some(Choice::Cloud(route, None));
+            }
         }
-        if let Some(route) = self.next_route(now, req) {
-            return Some(Attempt::Cloud(route));
-        }
+        // Unlike an explicit pin, a warm fallback must not idle the other card.
         if let Some(g) = cached.and_then(|a| a.fallback_gpu)
-            && self.usable(now, req, g)
+            && self.available(now, req, g)
         {
-            return self.available(now, req, g).then_some(Attempt::Local(g));
+            return Some(Choice::Local(g));
         }
         Gpu::ALL
             .into_iter()
             .find(|&g| self.available(now, req, g))
-            .map(Attempt::Local)
+            .map(Choice::Local)
+    }
+
+    fn admission(&self, now: Millis, req: &Request) -> Admission {
+        if let Some(choice) = self.next_attempt(now, req) {
+            Admission::Dispatch(choice.dispatch())
+        } else if !self.could_wait(now, req) {
+            Admission::Refuse(Refusal::Exhausted)
+        } else if self.waiting.len() >= MAX_WAITING {
+            Admission::Refuse(Refusal::Busy)
+        } else {
+            Admission::Wait
+        }
     }
 
     fn advance(&mut self, now: Millis, id: RequestId, out: &mut Vec<Effect>) {
-        let Some(req) = self.requests.get(&id) else {
-            return;
-        };
-        match self.next_attempt(now, req) {
-            Some(attempt) => self.launch(id, attempt, out),
-            None if self.could_wait(now, req) && self.waiting.len() < MAX_WAITING => {
-                self.waiting.push_back(id);
-            }
-            None => {
-                let refusal = if self.could_wait(now, req) {
-                    Refusal::Busy
-                } else {
-                    Refusal::Exhausted
-                };
+        let Some(req) = self.requests.get(&id) else { return };
+        match self.admission(now, req) {
+            Admission::Dispatch(attempt) => self.launch(id, attempt, out),
+            Admission::Wait => self.waiting.push(req.root.as_ref(), id),
+            Admission::Refuse(reason) => {
                 self.requests.remove(&id);
-                self.refuse(id, refusal, out);
+                self.refuse(id, reason, out);
             }
         }
     }
@@ -393,8 +425,8 @@ impl Core {
             return;
         };
         match &attempt {
-            Attempt::Cloud(route) => {
-                req.models.push(route.model.clone());
+            Attempt::Cloud(_) => {
+                self.cloud_busy += 1;
                 self.ledger.cloud = self.ledger.cloud.saturating_add(1);
             }
             Attempt::Local(g) => {
@@ -412,15 +444,12 @@ impl Core {
         out.push(Effect::Dispatch { id, dispatch });
     }
 
-    fn next_route(&self, now: Millis, req: &Request) -> Option<Arc<Route>> {
-        if req.lane != Lane::Auto || req.models.len() >= MAX_TRIED {
-            return None;
-        }
+    fn next_route(&self, now: Millis, req: &Request) -> Option<&Arc<Route>> {
         self.beat
             .as_ref()?
             .routes(now)
             .find(|(m, _)| !req.models.contains(&m.model) && !self.is_ejected(&m.model, now))
-            .map(|(_, route)| Arc::clone(route))
+            .map(|(_, route)| route)
     }
 
     fn is_ejected(&self, model: &ModelId, now: Millis) -> bool {
@@ -439,43 +468,39 @@ impl Core {
 
     fn could_wait(&self, now: Millis, req: &Request) -> bool {
         Gpu::ALL.into_iter().any(|g| self.usable(now, req, g))
+            || (req.lane == Lane::Auto
+                && self.cloud_busy == MAX_CLOUD
+                && req.models.len() < MAX_TRIED
+                && self.next_route(now, req).is_some())
     }
 
     fn release(&mut self, gpu: Option<Gpu>) {
         if let Some(g) = gpu {
-            let card = &mut self.cards[g.index()];
-            card.busy = card.busy.saturating_sub(1);
+            self.cards[g.index()].busy -= 1;
+        } else {
+            self.cloud_busy -= 1;
         }
     }
 
     fn wake(&mut self, now: Millis, out: &mut Vec<Effect>) {
-        let mut i = 0;
-        while i < self.waiting.len() {
-            let id = self.waiting[i];
-            let attempt = self
-                .requests
-                .get(&id)
-                .and_then(|r| self.next_attempt(now, r));
-            if let Some(attempt) = attempt {
-                self.waiting.remove(i);
-                self.launch(id, attempt, out);
-            } else {
-                i += 1;
-            }
+        if self.waiting.len() == 0 {
+            return;
         }
-    }
-
-    // Completing or cancelling one local request creates exactly one vacancy.
-    fn refill(&mut self, now: Millis, gpu: Option<Gpu>, out: &mut Vec<Effect>) {
-        let Some(gpu) = gpu else { return };
-        self.release(Some(gpu));
-        if let Some((i, id)) = self.waiting.iter().enumerate().find_map(|(i, &id)| {
-            let req = self.requests.get(&id)?;
-            matches!(self.next_attempt(now, req), Some(Attempt::Local(g)) if g == gpu)
-                .then_some((i, id))
-        }) {
-            self.waiting.remove(i);
-            self.launch(id, Attempt::Local(gpu), out);
+        let cloud = self
+            .beat
+            .as_ref()
+            .is_some_and(|b| b.routes(now).any(|(m, _)| !self.is_ejected(&m.model, now)));
+        while (cloud && self.cloud_busy < MAX_CLOUD)
+            || self
+                .cards
+                .iter()
+                .any(|c| c.busy < Gpu::SLOTS && c.down_until <= now)
+        {
+            let Some(grant) = self.waiting.select(|id| {
+                self.next_attempt(now, self.requests.get(&id)?).map(Choice::dispatch)
+            }) else { break };
+            let (id, attempt) = self.waiting.apply(grant);
+            self.launch(id, attempt, out);
         }
     }
 
@@ -494,7 +519,17 @@ impl Core {
         };
         self.ledger.failovers = self.ledger.failovers.saturating_add(1);
         match attempt {
-            Attempt::Cloud(route) => self.penalize_cloud(now, &route.model, cause),
+            Attempt::Cloud(route) => {
+                self.cloud_busy -= 1;
+                match cloud_failure(cause) {
+                    CloudFailure::LocalOnly => req.lane = Lane::Local,
+                    CloudFailure::SkipModel => req.models.push(route.model.clone()),
+                    CloudFailure::EjectModel => {
+                        req.models.push(route.model.clone());
+                        self.eject(now, &route.model);
+                    }
+                }
+            }
             Attempt::Local(g) => {
                 self.release(Some(g));
                 if matches!(cause, Cause::Connect | Cause::Timeout) {
@@ -533,13 +568,6 @@ impl Core {
             {
                 self.ejected.remove(&m.model);
             }
-        }
-    }
-
-    fn penalize_cloud(&mut self, now: Millis, model: &ModelId, cause: Cause) {
-        match cause {
-            Cause::Status(code) if (400..500).contains(&code) && !matches!(code, 408 | 429) => (),
-            _ => self.eject(now, model),
         }
     }
 
@@ -587,13 +615,20 @@ impl Core {
         );
     }
 
-    fn committed(&mut self, id: RequestId, seller: Option<SellerId>) {
+    fn committed(
+        &mut self,
+        now: Millis,
+        id: RequestId,
+        seller: Option<SellerId>,
+        out: &mut Vec<Effect>,
+    ) {
         let Some(req) = self.requests.get_mut(&id) else {
             return;
         };
         let Phase::Trying(attempt) = &req.phase else {
             return;
         };
+        let mut recovered = false;
         let seller = match attempt {
             Attempt::Cloud(route) => {
                 if self
@@ -602,6 +637,7 @@ impl Core {
                     .is_some_and(|s| s.blame == Blame::Fault)
                 {
                     self.ejected.remove(&route.model);
+                    recovered = true;
                 }
                 seller.filter(|s| route.serves(s))
             }
@@ -609,22 +645,19 @@ impl Core {
         };
         if let Some(session) = req.session.take() {
             self.sessions.touch(session, |a| {
-                a.target = Some(match attempt {
+                match attempt {
                     Attempt::Cloud(route) => {
-                        let previous = match a.target.take() {
-                            Some(CacheTarget::Cloud(old, prior)) if old == route.model => prior,
-                            _ => None,
-                        };
-                        CacheTarget::Cloud(route.model.clone(), seller.clone().or(previous))
+                        let previous = a
+                            .cloud
+                            .take()
+                            .filter(|(old, _)| old == &route.model)
+                            .and_then(|(_, prior)| prior);
+                        a.cloud = Some((route.model.clone(), seller.clone().or(previous)));
                     }
-                    Attempt::Local(g) if matches!(req.lane, Lane::Pinned(_)) => {
-                        CacheTarget::Pinned(*g)
-                    }
-                    Attempt::Local(g) => {
-                        a.fallback_gpu = Some(*g);
-                        return;
-                    }
-                });
+                    // A pin belongs to this request only. A model switch back to
+                    // Auto must not inherit a hard device constraint.
+                    Attempt::Local(g) => a.fallback_gpu = Some(*g),
+                }
             });
         }
         let Phase::Trying(attempt) = std::mem::replace(
@@ -636,6 +669,9 @@ impl Core {
             return;
         };
         req.phase = Phase::Streaming { attempt, seller };
+        if recovered {
+            self.wake(now, out);
+        }
     }
 
     fn finished(
@@ -671,7 +707,8 @@ impl Core {
             }
             _ => (),
         }
-        self.refill(now, gpu, out);
+        self.release(gpu);
+        self.wake(now, out);
     }
 
     fn audit(
@@ -706,27 +743,28 @@ impl Core {
             return;
         };
         if matches!(req.phase, Phase::Waiting { .. }) {
-            self.waiting.retain(|w| *w != id);
+            self.waiting.cancel(req.root.as_ref(), id);
+        } else {
+            self.release(req.phase.gpu());
+            self.wake(now, out);
         }
-        self.refill(now, req.phase.gpu(), out);
     }
 
     fn tick(&mut self, now: Millis, out: &mut Vec<Effect>) {
-        // One bounded pass: rotate survivors back into their original FIFO order.
-        for _ in 0..self.waiting.len() {
-            let Some(id) = self.waiting.pop_front() else {
-                break;
-            };
+        self.waiting.expire(|id| {
             let expired = self.requests.get(&id).is_some_and(|r| {
                 matches!(r.phase, Phase::Waiting { since } if now.since(since) >= WAIT_LIMIT_MS)
             });
             if expired {
                 self.requests.remove(&id);
-                self.refuse(id, Refusal::Waited, out);
-            } else {
-                self.waiting.push_back(id);
+                self.ledger.rejected = self.ledger.rejected.saturating_add(1);
+                out.push(Effect::Reject {
+                    id,
+                    refusal: Refusal::Waited,
+                });
             }
-        }
+            expired
+        });
         self.ejected
             .retain(|_, s| now.since(s.until) <= EJECT_MAX_MS);
         self.wake(now, out);
@@ -757,7 +795,10 @@ impl Core {
         if queued != self.waiting.len() || !listed {
             return Err(Violation::Queue);
         }
+        let local: usize = self.cards.iter().map(|c| usize::from(c.busy)).sum();
         let bounded = self.requests.len() <= MAX_INFLIGHT
+            && self.cloud_busy <= MAX_CLOUD
+            && queued + local + self.cloud_busy == self.requests.len()
             && self.waiting.len() <= MAX_WAITING
             && self.sessions.map.len() <= MAX_SESSIONS
             && self.sessions.order.len() == self.sessions.map.len()
@@ -770,6 +811,7 @@ impl Core {
 
     pub fn status(&self, now: Millis) -> Status {
         let probe = Request {
+            root: None,
             session: None,
             lane: Lane::Auto,
             budget: Tokens::new(0),
@@ -781,7 +823,7 @@ impl Core {
             .scan(probe, |probe, _| {
                 let route = self.next_route(now, probe)?;
                 probe.models.push(route.model.clone());
-                Some(route)
+                Some(Arc::clone(route))
             })
             .collect();
         Status {
@@ -790,6 +832,8 @@ impl Core {
             books_at: self.beat.as_ref().map(|b| b.at),
             cards: self.cards,
             waiting: self.waiting.len(),
+            waiting_roots: self.waiting.roots(),
+            cloud_busy: self.cloud_busy,
             inflight: self.requests.len(),
             ejected: self
                 .ejected
@@ -824,6 +868,8 @@ pub struct Status {
     pub books_at: Option<Millis>,
     pub cards: [Card; 2],
     pub waiting: usize,
+    pub waiting_roots: usize,
+    pub cloud_busy: usize,
     pub inflight: usize,
     pub ejected: Vec<(ModelId, Millis)>,
     pub ledger: Ledger,
@@ -870,6 +916,7 @@ mod tests {
     fn arrive(id: u64, session: &str, lane: Lane) -> Input {
         Input::Arrive(Arrival {
             id: RequestId::new(id),
+            root: None,
             session: SessionId::try_from(session).ok(),
             lane,
             context: Tokens::new(1_000),
@@ -1077,7 +1124,9 @@ mod tests {
         }
         let mut refused = 0;
         for i in 8..(8 + MAX_WAITING as u64 + 3) {
-            refused += run(&mut c, T0, arrive(i, "x", Lane::Local)).len();
+            let mut out = Vec::new();
+            c.step(T0, arrive(i, "x", Lane::Local), &mut out);
+            refused += out.len();
         }
         assert_eq!(refused, 3);
         let expired = run(&mut c, T0.after(WAIT_LIMIT_MS), Input::Tick);
@@ -1185,6 +1234,7 @@ mod tests {
     fn context_payment_and_client_errors_are_handled_without_ejection() {
         let mut c = Core::default();
         let huge = Input::Arrive(Arrival {
+            root: None,
             id: RequestId::new(1),
             session: None,
             lane: Lane::Auto,
@@ -1511,6 +1561,37 @@ mod tests {
     }
 
     #[test]
+    fn full_fallback_spills_to_the_free_card_but_explicit_pins_wait() {
+        let mut c = Core::default();
+        for id in 1..=4 {
+            run(&mut c, T0, arrive(id, "warm", Lane::Auto));
+        }
+        run(
+            &mut c,
+            T0,
+            Input::Committed {
+                id: RequestId::new(1),
+                seller: None,
+            },
+        );
+        assert_eq!(
+            target(&run(&mut c, T0, arrive(5, "warm", Lane::Auto))),
+            ["5:RTX 3090"]
+        );
+        assert!(run(&mut c, T0, arrive(6, "pin", Lane::Pinned(Gpu::Rtx5090))).is_empty());
+        assert_eq!(
+            target(&run(
+                &mut c,
+                T0,
+                Input::Cancelled {
+                    id: RequestId::new(2)
+                }
+            )),
+            ["6:RTX 5090"]
+        );
+    }
+
+    #[test]
     fn fresh_sessions_choose_quality_and_cached_sessions_only_move_when_required() {
         let mut c = Core::default();
         let luna = ("gpt-6-luna", 24.38);
@@ -1645,7 +1726,13 @@ mod tests {
                 target(&run(&mut c, T0, arrive(1, "a", Lane::Auto))),
                 ["1:best"]
             );
-            for expected in ["1:next", "1:third", "1:RTX 5090"] {
+            let key_scoped = matches!(code, 401 | 402 | 403 | 429);
+            let expected: &[&str] = if key_scoped {
+                &["1:RTX 5090"]
+            } else {
+                &["1:next", "1:third", "1:RTX 5090"]
+            };
+            for &expected in expected {
                 let effect = run(
                     &mut c,
                     T0,
@@ -1656,13 +1743,115 @@ mod tests {
                 );
                 assert_eq!(target(&effect), [expected], "{code}");
             }
-            if matches!(code, 401 | 402) {
+            if key_scoped {
                 assert_eq!(
                     target(&run(&mut c, T0, arrive(2, "b", Lane::Auto))),
                     ["2:best"]
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_successful_parallel_reply_wakes_cloud_waiters_immediately() {
+        let mut c = Core::default();
+        run(&mut c, T0, Input::Books(beat(&[("best", 55.0)])));
+        for n in 1..=8 {
+            run(&mut c, T0, arrive(n, "", Lane::Local));
+        }
+        for n in 9..=10 {
+            run(&mut c, T0, arrive(n, "", Lane::Auto));
+        }
+        assert!(
+            run(
+                &mut c,
+                T0,
+                Input::Failed {
+                    id: RequestId::new(9),
+                    cause: Cause::Timeout
+                }
+            )
+            .is_empty()
+        );
+        assert!(run(&mut c, T0, arrive(11, "", Lane::Auto)).is_empty());
+        let woke = run(
+            &mut c,
+            T0,
+            Input::Committed {
+                id: RequestId::new(10),
+                seller: None,
+            },
+        );
+        assert_eq!(target(&woke), ["11:best"]);
+    }
+
+    #[test]
+    fn ten_thousand_workers_share_fifteen_root_turns_and_drain_without_refusal() {
+        let mut c = Core::default();
+        let mut live = std::collections::VecDeque::new();
+        let mut out = Vec::new();
+        for n in 0..10_000 {
+            let root = n / 667;
+            let input = Input::Arrive(Arrival {
+                id: RequestId::new(n),
+                root: SessionId::try_from(format!("root-{root}")).ok(),
+                session: SessionId::try_from(format!("worker-{n}")).ok(),
+                lane: Lane::Auto,
+                context: Tokens::new(1024),
+                requested: Tokens::new(128),
+            });
+            c.step(T0, input, &mut out);
+        }
+        assert_eq!(c.waiting.roots(), 15);
+        assert_eq!(c.cards.map(|g| g.busy), [4, 4]);
+        assert_eq!(out.len(), 8);
+        c.check().unwrap();
+        for effect in out.drain(..) {
+            let Effect::Dispatch { id, .. } = effect else {
+                panic!("worker refused")
+            };
+            live.push_back(id);
+        }
+        let mut done = 0;
+        while let Some(id) = live.pop_front() {
+            c.step(T0, Input::Finished { id, usage: None }, &mut out);
+            if done < 10_000 - 8 {
+                let [Effect::Dispatch { id, .. }] = out.as_slice() else {
+                    panic!("idle slot")
+                };
+                if done < 15 * 600 {
+                    assert_eq!(id.get() / 667, done % 15, "a root took an extra turn");
+                }
+                live.push_back(*id);
+            }
+            out.clear();
+            done += 1;
+        }
+        assert_eq!(done, 10_000);
+        assert_eq!(c.ledger.rejected, 0);
+        assert!(c.requests.is_empty());
+        c.check().unwrap();
+    }
+
+    #[test]
+    fn saturated_cloud_spills_then_refills_from_the_queue() {
+        let mut c = Core::default();
+        run(&mut c, T0, Input::Books(beat(&[("best", 55.0)])));
+        for i in 0..MAX_CLOUD as u64 + 9 {
+            run(&mut c, T0, arrive(i, "", Lane::Auto));
+        }
+        assert_eq!(c.cloud_busy, MAX_CLOUD);
+        assert_eq!(c.cards.map(|g| g.busy), [4, 4]);
+        assert_eq!(c.waiting.len(), 1);
+        let woke = run(
+            &mut c,
+            T0,
+            Input::Cancelled {
+                id: RequestId::new(0),
+            },
+        );
+        assert_eq!(target(&woke), [format!("{}:best", MAX_CLOUD + 8)]);
+        assert_eq!(c.cloud_busy, MAX_CLOUD);
     }
 
     #[test]
@@ -1725,11 +1914,14 @@ mod tests {
             Err(Violation::Slots(..))
         ));
         assert_eq!(
-            broken(|c| c.waiting.push_back(RequestId::new(100))),
+            broken(|c| c.waiting.push(None, RequestId::new(100))),
             Err(Violation::Queue)
         );
         assert_eq!(
-            broken(|c| c.waiting[0] = RequestId::new(0)),
+            broken(|c| {
+                c.waiting.cancel(None, RequestId::new(8));
+                c.waiting.push(None, RequestId::new(0));
+            }),
             Err(Violation::Queue)
         );
         assert_eq!(
@@ -1747,7 +1939,7 @@ mod tests {
                 for i in 0..MAX_WAITING as u64 {
                     let id = RequestId::new(5_000 + i);
                     c.requests.insert(id, w.clone());
-                    c.waiting.push_back(id);
+                    c.waiting.push(None, id);
                 }
             }),
             Err(Violation::Bounds)

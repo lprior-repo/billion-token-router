@@ -68,6 +68,7 @@ fn heartbeat() -> Heartbeat {
 
 fn arrival(id: u64, lane: Lane) -> Input {
     Input::Arrive(Arrival {
+        root: None,
         id: RequestId::new(id),
         session: SessionId::try_from(format!("session-{}", id % 64)).ok(),
         lane,

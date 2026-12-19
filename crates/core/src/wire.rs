@@ -1,7 +1,7 @@
 use crate::{
     book::Route,
     core::{Attempt, Dispatch, Lane, Usage},
-    domain::{Effort, LOCAL_MODEL, Spend, Tokens},
+    domain::{Effort, LOCAL_MODEL, SessionId, Spend, Tokens},
 };
 use memchr::memchr;
 use serde::{Deserialize, de::IgnoredAny};
@@ -12,7 +12,9 @@ pub const PRECOMMIT_LIMIT: usize = 256 * 1024;
 pub const TAIL: usize = 16 * 1024;
 const MAX_FIELDS: usize = 256;
 
-const CONTROLS: [&str; 15] = [
+const CONTROLS: [&str; 17] = [
+    "ai_deals_root",
+    "ai_deals_session",
     "model",
     "provider_url",
     "provider_base_url",
@@ -54,6 +56,8 @@ pub struct Body<'a> {
     shared: Vec<Field<'a>>,
     shared_len: usize,
     kwargs: Vec<u8>,
+    pub root: Option<SessionId>,
+    pub session: Option<SessionId>,
     pub stream: bool,
     pub lane: Lane,
     pub requested: Option<Tokens>,
@@ -122,6 +126,8 @@ impl<'a> Body<'a> {
     ) -> Result<Self, BodyError> {
         let mut body = Body {
             shared: Vec::new(),
+            root: None,
+            session: None,
             shared_len: 0,
             kwargs: Vec::new(),
             stream: false,
@@ -148,6 +154,8 @@ impl<'a> Body<'a> {
 
     fn take(&mut self, key: &str, raw: &str) -> Result<(), BodyError> {
         match key {
+            "ai_deals_root" => self.root = serde_json::from_str(raw).ok(),
+            "ai_deals_session" => self.session = serde_json::from_str(raw).ok(),
             "model" => {
                 let local = serde_json::from_str::<Cow<str>>(raw)
                     .is_ok_and(|m| m == "local" || m.ends_with("/local"));
@@ -464,12 +472,15 @@ mod tests {
     const REQUEST: &[u8] =
         br#"{"model":"ai-deals/auto","messages":[{"role":"user","content":"hi \"there\""}],
         "stream":true,"reasoning_effort":"low","max_completion_tokens":99,"provider":"evil",
+        "ai_deals_root":"root-1","ai_deals_session":"worker-2",
         "stream_options":{"include_usage":false},"tools":[{"type":"function"}],
         "chat_template_kwargs":{"enable_thinking":false,"keep":1}}"#;
 
     #[test]
     fn each_target_gets_only_its_own_controls_and_the_conversation_is_untouched() {
         let body = Body::parse(REQUEST).unwrap();
+        assert_eq!(body.root.as_ref().unwrap().as_str(), "root-1");
+        assert_eq!(body.session.as_ref().unwrap().as_str(), "worker-2");
         assert_eq!(
             (body.stream, body.lane, body.requested),
             (true, Lane::Auto, Some(Tokens::new(99)))

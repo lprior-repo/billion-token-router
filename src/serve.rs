@@ -1,3 +1,4 @@
+mod drain;
 use crate::heartbeat::{self, SpeedCache, now};
 use crate::plan::{self, ERROR_BODY, FULL_BODY, Tuning};
 use ai_deals_core::{
@@ -8,13 +9,14 @@ use ai_deals_core::{
 };
 use axum::{
     Extension, Router,
-    body::Body,
+    body::{Body, HttpBody},
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
 use bytes::{Bytes, BytesMut};
+use drain::Drain;
 use futures_util::{Stream, StreamExt, stream::BoxStream};
 use std::{
     collections::HashMap,
@@ -32,6 +34,9 @@ use tokio::sync::{Semaphore, mpsc};
 pub const ADDR: &str = "127.0.0.1:11400";
 const MAX_STEPS: usize = MAX_TRIED + 4;
 const MAX_UPLOADS: usize = 32;
+// Charge before reading. A chunked upload reserves the whole per-body limit.
+// The queue holds borrowed fields; it must never imply 10,000 x 64 MiB of RAM.
+const UPLOAD_BYTES: usize = 1024 * 1024 * 1024;
 const UPLOAD_WAIT: Duration = Duration::from_secs(30);
 const RELAY_BUFFER: usize = 8;
 
@@ -101,6 +106,7 @@ struct Hub<U> {
     upstream: U,
     http: reqwest::Client,
     next: AtomicU64,
+    drain: Drain,
 }
 
 #[derive(Clone)]
@@ -108,6 +114,7 @@ struct Shell<U> {
     hub: Arc<Hub<U>>,
     tuning: Arc<Tuning>,
     uploads: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
 }
 
 impl<U> Hub<U> {
@@ -150,6 +157,7 @@ impl Ledger {
 struct Lease<U> {
     hub: Arc<Hub<U>>,
     id: RequestId,
+    _active: tokio::sync::watch::Receiver<bool>,
 }
 
 impl<U> Drop for Lease<U> {
@@ -584,6 +592,23 @@ async fn chat<U: Upstream>(
     headers: HeaderMap,
     upload_body: Body,
 ) -> Response {
+    let Some(active) = shell.hub.drain.enter() else {
+        return Drain::unavailable();
+    };
+    let size = upload_body
+        .size_hint()
+        .upper()
+        .unwrap_or(ai_deals_core::wire::MAX_BODY as u64);
+    if size > ai_deals_core::wire::MAX_BODY as u64 {
+        return error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request_error",
+            "ai-deals: request body too large",
+        );
+    }
+    let Ok(_bytes) = shell.bytes.try_acquire_many(size as u32) else {
+        return refused(Refusal::Busy, Tokens::new(0), None);
+    };
     let Some(raw) = upload(&shell.uploads, upload_body).await else {
         return error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -615,6 +640,7 @@ async fn chat<U: Upstream>(
     let lease = Lease {
         hub: Arc::clone(&shell.hub),
         id,
+        _active: active,
     };
     let mut last = None;
     for _ in 0..MAX_STEPS {
@@ -694,8 +720,10 @@ pub fn app<U: Upstream>(
     upstream: U,
     tuning: Tuning,
     books: Option<Heartbeat>,
-) -> (Router, impl Future<Output = ()>) {
+) -> (Router, impl Future<Output = ()>, Drain) {
+    let drain = Drain::new();
     let hub = Arc::new(Hub {
+        drain: drain.clone(),
         ledger: Mutex::new(Ledger {
             core: Core::default(),
             inbox: HashMap::new(),
@@ -721,6 +749,7 @@ pub fn app<U: Upstream>(
         hub,
         tuning,
         uploads: Arc::new(Semaphore::new(MAX_UPLOADS)),
+        bytes: Arc::new(Semaphore::new(UPLOAD_BYTES)),
     };
     let router = Router::new()
         .route("/v1/chat/completions", post(chat::<U>))
@@ -738,7 +767,7 @@ pub fn app<U: Upstream>(
         .route("/status.json", get(status_json::<U>))
         .layer(DefaultBodyLimit::max(ai_deals_core::wire::MAX_BODY))
         .with_state(shell);
-    (router, background)
+    (router, background, drain)
 }
 
 pub fn client() -> anyhow::Result<reqwest::Client> {
@@ -757,17 +786,16 @@ pub fn run(dir: PathBuf, addr: &str) -> anyhow::Result<()> {
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind(addr).await?;
         let http = client()?;
-        let (router, background) = app(dir, http.clone(), ReqwestUpstream(http), Tuning::default(), None);
+        let (router, background, drain) = app(
+            dir,
+            http.clone(),
+            ReqwestUpstream(http),
+            Tuning::default(),
+            None,
+        );
         let background = tokio::spawn(background);
         eprintln!("ai-deals: routing on http://{addr}/v1");
-        let shutdown = async {
-            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => (),
-                _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending().await } } => (),
-            }
-        };
-        let served = axum::serve(listener, router).with_graceful_shutdown(shutdown).await;
+        let served = drain.serve(listener, router).await;
         background.abort();
         Ok(served?)
     })

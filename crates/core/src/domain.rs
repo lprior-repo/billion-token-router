@@ -327,12 +327,6 @@ impl Gpu {
             Self::Rtx3090 => "RTX 3090",
         }
     }
-    pub const fn url(self) -> &'static str {
-        match self {
-            Self::Rtx5090 => "http://127.0.0.1:11000/v1/chat/completions",
-            Self::Rtx3090 => "http://127.0.0.1:11001/v1/chat/completions",
-        }
-    }
     pub const fn effort(self) -> Effort {
         match self {
             Self::Rtx5090 => Effort::Max,

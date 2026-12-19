@@ -152,12 +152,18 @@ fn arrival() -> impl Strategy<Value = Input> {
     (
         rid(),
         of(name()),
-        prop_oneof![Just(Lane::Auto), Just(Lane::Local)],
+        prop_oneof![
+            Just(Lane::Auto),
+            Just(Lane::Local),
+            Just(Lane::Pinned(Gpu::Rtx5090)),
+            Just(Lane::Pinned(Gpu::Rtx3090))
+        ],
         tokens(126_000),
         tokens(8_192),
     )
         .prop_map(|(id, session, lane, context, requested)| {
             Input::Arrive(Arrival {
+                root: session.as_deref().and_then(|s| SessionId::try_from(s).ok()),
                 id,
                 session: session.map(|s| SessionId::try_from(s).unwrap()),
                 lane,
@@ -175,6 +181,23 @@ fn core_input() -> impl Strategy<Value = Input> {
             vec![m],
         ))),
         arrival(),
+        name().prop_map(|s| Input::SessionEnded(SessionId::try_from(s).unwrap())),
+        (
+            rid(),
+            of(seller_id()),
+            any::<u32>(),
+            any::<u32>(),
+            any::<u64>()
+        )
+            .prop_map(|(id, seller, prompt, completion, charged)| Input::Billed {
+                id,
+                seller,
+                usage: Usage {
+                    prompt: Tokens::new(prompt),
+                    completion: Tokens::new(completion),
+                    charged: Some(Spend::new(charged))
+                },
+            }),
         (
             rid(),
             prop_oneof![
@@ -563,7 +586,14 @@ proptest! {
     fn core_survives_random_traffic_without_violations(inputs in collection::vec(core_input(), 10..=60)) {
         let mut core = Core::default();
         let mut now = Millis::new(BASE);
+        let mut pins = BTreeMap::new();
         for input in inputs {
+            if let Input::Arrive(a) = &input && !core.holds(a.id) {
+                pins.remove(&a.id);
+                if let Lane::Pinned(gpu) = a.lane {
+                    pins.insert(a.id, gpu);
+                }
+            }
             now = now.after(1_000);
             let mut effects = Vec::new();
             core.step(now, input, &mut effects);
@@ -573,7 +603,10 @@ proptest! {
             let status = core.status(now);
             for effect in effects {
                 match effect {
-                    Effect::Dispatch { dispatch, .. } => {
+                    Effect::Dispatch { id, dispatch } => {
+                        if let Some(gpu) = pins.get(&id) {
+                            prop_assert_eq!(&dispatch.attempt, &Attempt::Local(*gpu));
+                        }
                         prop_assert!((1..=REPLY).contains(&dispatch.max_tokens.get()));
                         if let Attempt::Cloud(route) = &dispatch.attempt {
                             prop_assert!(route.output <= CAP);
