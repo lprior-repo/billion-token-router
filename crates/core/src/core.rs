@@ -251,6 +251,7 @@ pub struct Ledger {
 
 #[derive(Debug, Default)]
 pub struct Core {
+    no_local: bool,
     beat: Option<Heartbeat>,
     ejected: BTreeMap<ModelId, Millis>,
     recent_failures: VecDeque<CloudFault>,
@@ -295,6 +296,13 @@ fn cloud_failure(cause: Cause) -> CloudFailure {
 }
 
 impl Core {
+    pub fn cloud_only() -> Self {
+        Self {
+            no_local: true,
+            ..Self::default()
+        }
+    }
+
     /// Deterministic reducer: the shell supplies time and events and executes the
     /// emitted effects. Reuse owned state and output storage, never copy the book.
     pub fn step(&mut self, now: Millis, input: Input, out: &mut Vec<Effect>) {
@@ -481,7 +489,8 @@ impl Core {
     }
 
     fn usable(&self, now: Millis, req: &Request, g: Gpu) -> bool {
-        !matches!(req.lane, Lane::Pinned(pin) if pin != g)
+        !self.no_local
+            && !matches!(req.lane, Lane::Pinned(pin) if pin != g)
             && req.gpus & g.bit() == 0
             && self.cards[g.index()].down_until <= now
     }
@@ -515,10 +524,11 @@ impl Core {
             .as_ref()
             .is_some_and(|b| b.routes(now).any(|(m, _)| !self.is_ejected(&m.model, now)));
         while (cloud && self.cloud_busy < MAX_CLOUD)
-            || self
-                .cards
-                .iter()
-                .any(|c| c.busy < Gpu::SLOTS && c.down_until <= now)
+            || (!self.no_local
+                && self
+                    .cards
+                    .iter()
+                    .any(|c| c.busy < Gpu::SLOTS && c.down_until <= now))
         {
             let Some((id, index, attempt)) = self.waiting.select(|id| {
                 self.next_attempt(now, self.requests.get(&id)?)
@@ -821,6 +831,7 @@ impl Core {
             })
             .collect();
         Status {
+            no_local: self.no_local,
             plan,
             local: self.beat.as_ref().map(|b| b.local.to_string()),
             books_at: self.beat.as_ref().map(|b| b.at),
@@ -828,6 +839,7 @@ impl Core {
             waiting: self.waiting.len(),
             waiting_roots: self.waiting.roots(),
             cloud_busy: self.cloud_busy,
+            cloud_limit: MAX_CLOUD,
             inflight: self.requests.len(),
             ejected: self
                 .ejected
@@ -858,6 +870,7 @@ impl Core {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Status {
+    pub no_local: bool,
     pub plan: Vec<Arc<Route>>,
     pub local: Option<String>,
     pub books_at: Option<Millis>,
@@ -865,6 +878,7 @@ pub struct Status {
     pub waiting: usize,
     pub waiting_roots: usize,
     pub cloud_busy: usize,
+    pub cloud_limit: usize,
     pub inflight: usize,
     pub ejected: Vec<(ModelId, Millis)>,
     pub recent_failures: VecDeque<CloudFault>,
@@ -1867,6 +1881,55 @@ mod tests {
         assert_eq!(c.ledger.rejected, 0);
         assert!(c.requests.is_empty());
         c.check().unwrap();
+    }
+
+    #[test]
+    fn cloud_only_queues_for_cloud_capacity_and_never_spills_to_cards() {
+        let mut c = Core::cloud_only();
+        for lane in [
+            Lane::Auto,
+            Lane::Local,
+            Lane::Pinned(Gpu::Rtx5090),
+            Lane::Pinned(Gpu::Rtx3090),
+        ] {
+            assert_eq!(
+                target(&run(&mut c, T0, arrive(1, "", lane))),
+                ["1:Exhausted"]
+            );
+        }
+        run(&mut c, T0, Input::Books(beat(&[("best", 55.0)])));
+        let waiting = MAX_CLOUD as u64;
+        for i in 0..waiting {
+            assert_eq!(
+                target(&run(&mut c, T0, arrive(i, "", Lane::Auto))),
+                [format!("{i}:best")]
+            );
+        }
+        assert!(run(&mut c, T0, arrive(waiting, "", Lane::Auto)).is_empty());
+        assert_eq!(c.status(T0).waiting, 1);
+        let woke = run(
+            &mut c,
+            T0,
+            Input::Cancelled {
+                id: RequestId::new(0),
+            },
+        );
+        assert_eq!(target(&woke), [format!("{waiting}:best")]);
+        for code in [401, 402, 403, 429] {
+            let out = run(
+                &mut c,
+                T0,
+                Input::Failed {
+                    id: RequestId::new(1),
+                    cause: Cause::Status(code),
+                    seller: None,
+                },
+            );
+            assert_eq!(target(&out), ["1:Exhausted"]);
+            run(&mut c, T0, arrive(1, "", Lane::Auto));
+        }
+        assert_eq!(c.ledger.local, 0);
+        assert_eq!(c.cloud_busy, MAX_CLOUD);
     }
 
     #[test]

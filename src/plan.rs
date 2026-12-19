@@ -12,6 +12,7 @@ pub const FULL_BODY: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Tuning {
+    pub no_local: bool,
     pub surplus: String,
     pub cloud_first: Duration,
     pub local_first: Duration,
@@ -23,6 +24,7 @@ pub struct Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Self {
+            no_local: false,
             surplus: crate::SURPLUS.to_owned(),
             cloud_first: Duration::from_secs(120),
             local_first: Duration::from_secs(300),
@@ -187,10 +189,14 @@ pub fn render(s: &Status, at: Millis) -> String {
         "Books: {books} · local Qwen AA {}",
         s.local.as_deref().unwrap_or("?")
     );
+    if s.no_local {
+        let _ = writeln!(out, "Cloud only · local models disabled");
+    }
     if s.plan.is_empty() {
+        let fallback = if s.no_local { "no route" } else { "GPUs" };
         let _ = writeln!(
             out,
-            "Cloud: nothing smarter than local under $0.05/M output → GPUs"
+            "Cloud: nothing smarter than local at or below $0.05/M output → {fallback}"
         );
     }
     for (i, r) in s.plan.iter().enumerate() {
@@ -206,18 +212,20 @@ pub fn render(s: &Status, at: Millis) -> String {
             sellers.join(" → ")
         );
     }
-    for (g, c) in Gpu::ALL.iter().zip(s.cards) {
-        let down = if c.down_until > at {
-            format!(" (down {})", when(c.down_until, at))
-        } else {
-            String::new()
-        };
-        let _ = writeln!(out, "{}: {}/{} busy{down}", g.name(), c.busy, Gpu::SLOTS);
+    if !s.no_local {
+        for (g, c) in Gpu::ALL.iter().zip(s.cards) {
+            let down = if c.down_until > at {
+                format!(" (down {})", when(c.down_until, at))
+            } else {
+                String::new()
+            };
+            let _ = writeln!(out, "{}: {}/{} busy{down}", g.name(), c.busy, Gpu::SLOTS);
+        }
     }
     let _ = writeln!(
         out,
-        "Queue {} across {} roots · in flight {} · cloud busy {} · sessions {}",
-        s.waiting, s.waiting_roots, s.inflight, s.cloud_busy, s.sessions
+        "Queue {} across {} roots · in flight {} · cloud busy {}/{} · sessions {}",
+        s.waiting, s.waiting_roots, s.inflight, s.cloud_busy, s.cloud_limit, s.sessions
     );
     for (m, until) in &s.ejected {
         let _ = writeln!(

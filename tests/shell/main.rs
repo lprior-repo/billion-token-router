@@ -221,6 +221,121 @@ fn failure_after_first_byte_is_not_replayed() {
 }
 
 #[test]
+fn cloud_only_rejects_local_routes_without_sending_their_prompts_to_cloud() {
+    let mut f = fixture(
+        "cloud-only",
+        (11418, 11000, 11001, 18461),
+        GpuMode::Fast,
+        SurplusMode::Normal,
+        true,
+        vec![sol_market()],
+        None,
+    );
+    f.tuning.no_local = true;
+    let router = f.router;
+    let gpu = f.gpu_hits.clone();
+    let sol = f.sol_hits.clone();
+    run_case(f, async move {
+        let models = send_request(router, "GET", "/v1/models", None, None, &[]).await;
+        let list: serde_json::Value = serde_json::from_slice(&models.body).unwrap();
+        assert_eq!(list["data"].as_array().unwrap().len(), 1);
+        assert_eq!(list["data"][0]["id"], "auto");
+        for (path, model, key, status, code) in [
+            (
+                "/v1/chat/completions",
+                "local",
+                "test",
+                StatusCode::BAD_REQUEST,
+                "local_disabled",
+            ),
+            (
+                "/gpu/5090/v1/chat/completions",
+                "auto",
+                "test",
+                StatusCode::BAD_REQUEST,
+                "local_disabled",
+            ),
+            (
+                "/gpu/3090/v1/chat/completions",
+                "auto",
+                "local",
+                StatusCode::BAD_REQUEST,
+                "local_disabled",
+            ),
+            (
+                "/v1/chat/completions",
+                "auto",
+                "local",
+                StatusCode::UNAUTHORIZED,
+                "missing_credentials",
+            ),
+        ] {
+            let hit = send_request(
+                router,
+                "POST",
+                path,
+                Some(key),
+                Some(&chat_body(model, true)),
+                &[],
+            )
+            .await;
+            assert_eq!(hit.status, status);
+            let err: serde_json::Value = serde_json::from_slice(&hit.body).unwrap();
+            assert_eq!(err["error"]["code"], code);
+        }
+        let hit = send_request(
+            router,
+            "POST",
+            "/v1/chat/completions",
+            None,
+            Some(&chat_body("auto", true)),
+            &[],
+        )
+        .await;
+        assert_eq!(hit.route.as_deref(), Some("surplus/gpt-6.2-sol@s1"));
+        let st = status_json_by(router).await;
+        assert_eq!(st["no_local"], true);
+        assert_eq!(sol.load(Ordering::SeqCst), 1);
+        assert_eq!(gpu.load(Ordering::SeqCst), 0);
+        Ok(())
+    });
+}
+
+#[test]
+fn cloud_only_returns_upstream_failure_instead_of_retrying_locally() {
+    let mut f = fixture(
+        "cloud-fail",
+        (11419, 11000, 11001, 18462),
+        GpuMode::Fast,
+        SurplusMode::Sol503GlmHang,
+        true,
+        vec![sol_market()],
+        None,
+    );
+    f.tuning.no_local = true;
+    let router = f.router;
+    let gpu = f.gpu_hits.clone();
+    run_case(f, async move {
+        let hit = send_request(
+            router,
+            "POST",
+            "/v1/chat/completions",
+            None,
+            Some(&chat_body("auto", true)),
+            &[],
+        )
+        .await;
+        assert_eq!(hit.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(String::from_utf8_lossy(&hit.body).contains("capacity"));
+        let st = status_json_by(router).await;
+        assert_u64(&st, "/ledger/cloud", 2);
+        assert_u64(&st, "/waiting", 0);
+        assert_eq!(gpu.load(Ordering::SeqCst), 0);
+        Ok(())
+    });
+}
+
+#[test]
 fn local_lane_bypasses_cloud() {
     let fixture = fixture(
         "lane",
@@ -439,8 +554,17 @@ fn partition_routes_local() {
 
 #[test]
 fn latency_times_out_to_local() {
-    let fixture = fixture(
-        "latency",
+    latency_timeout(false);
+}
+
+#[test]
+fn cloud_only_timeout_returns_unavailable_without_a_gpu_attempt() {
+    latency_timeout(true);
+}
+
+fn latency_timeout(no_local: bool) {
+    let mut fixture = fixture(
+        if no_local { "latency-cloud" } else { "latency" },
         (11410, 11000, 11001, 18453),
         GpuMode::Fast,
         SurplusMode::Normal,
@@ -448,6 +572,7 @@ fn latency_times_out_to_local() {
         vec![sol_market()],
         Some(Duration::from_secs(5)),
     );
+    fixture.tuning.no_local = no_local;
     let router = fixture.router;
     let gpu_hits = fixture.gpu_hits.clone();
     let case = async move {
@@ -460,19 +585,26 @@ fn latency_times_out_to_local() {
             &[],
         )
         .await;
-        assert_eq!(hit.status, StatusCode::OK);
-        assert_eq!(hit.route.as_deref(), Some("local/RTX 5090"));
+        if no_local {
+            assert_eq!(hit.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(String::from_utf8_lossy(&hit.body).contains("cloud_unavailable"));
+        } else {
+            assert_eq!(hit.status, StatusCode::OK);
+            assert_eq!(hit.route.as_deref(), Some("local/RTX 5090"));
+        }
         let st = status_json_by(router).await;
         assert_u64(&st, "/ledger/failovers", 2);
-        assert_u64(&st, "/ledger/local", 1);
+        assert_u64(&st, "/ledger/local", u64::from(!no_local));
         assert_u64(&st, "/ledger/cloud", 2);
-        assert_eq!(gpu_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(gpu_hits.load(Ordering::SeqCst), usize::from(!no_local));
         Ok(())
     };
     let mut builder = turmoil::Builder::new();
     builder.tick_duration(Duration::from_secs(1));
     builder.simulation_duration(Duration::from_secs(1200));
     builder.max_message_latency(Duration::from_secs(10));
+    // Both cloud attempts must exceed the five-second first-response deadline.
+    builder.min_message_latency(Duration::from_secs(6));
     let mut sim = builder.build();
     let router_fixture = fixture.clone();
     sim.host(ROUTER_IP, move || {

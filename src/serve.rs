@@ -623,6 +623,7 @@ async fn chat<U: Upstream>(
     if let Some(Extension(gpu)) = pin {
         arrival.lane = Lane::Pinned(gpu);
     }
+    let local_request = arrival.lane != Lane::Auto;
     let context = arrival.context;
     shell.hub.with(|l| {
         l.inbox.insert(id, tx);
@@ -640,6 +641,27 @@ async fn chat<U: Upstream>(
         };
         let Effect::Dispatch { dispatch, .. } = effect else {
             if let Effect::Reject { refusal, .. } = effect {
+                if shell.tuning.no_local && refusal == Refusal::Exhausted && last.is_none() {
+                    if local_request {
+                        if pin.is_none() && body.lane == Lane::Auto {
+                            return error(
+                                StatusCode::UNAUTHORIZED,
+                                "missing_credentials",
+                                "ai-deals: Auto requires cloud credentials while local models are disabled",
+                            );
+                        }
+                        return error(
+                            StatusCode::BAD_REQUEST,
+                            "local_disabled",
+                            "ai-deals: local models are disabled; use Auto with cloud credentials",
+                        );
+                    }
+                    return error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "cloud_unavailable",
+                        "ai-deals: no eligible cloud route available; local models are disabled",
+                    );
+                }
                 return refused(refusal, context, last);
             }
             continue;
@@ -673,11 +695,12 @@ async fn status_json<U: Upstream>(State(shell): State<Shell<U>>) -> Response {
     axum::Json(shell.hub.with(|l| l.core.status(at))).into_response()
 }
 
-async fn models() -> Response {
-    axum::Json(serde_json::json!({"object":"list","data":[
-        {"id":"auto","object":"model","owned_by":"ai-deals"},
-        {"id":"local","object":"model","owned_by":"ai-deals"}]}))
-    .into_response()
+async fn models<U: Upstream>(State(shell): State<Shell<U>>) -> Response {
+    let mut data = vec![serde_json::json!({"id":"auto","object":"model","owned_by":"ai-deals"})];
+    if !shell.tuning.no_local {
+        data.push(serde_json::json!({"id":"local","object":"model","owned_by":"ai-deals"}));
+    }
+    axum::Json(serde_json::json!({"object":"list","data":data})).into_response()
 }
 
 async fn poll_books<U: Upstream>(hub: &Hub<U>, dir: PathBuf, tuning: &Tuning, seeded: bool) {
@@ -716,7 +739,11 @@ pub fn app<U: Upstream>(
     let hub = Arc::new(Hub {
         drain: drain.clone(),
         ledger: Mutex::new(Ledger {
-            core: Core::default(),
+            core: if tuning.no_local {
+                Core::cloud_only()
+            } else {
+                Core::default()
+            },
             inbox: HashMap::new(),
             effects: Vec::with_capacity(16),
         }),
@@ -753,7 +780,7 @@ pub fn app<U: Upstream>(
             post(chat::<U>).layer(Extension(Gpu::Rtx3090)),
         )
         .route("/v1/session", delete(end_session::<U>))
-        .route("/v1/models", get(models))
+        .route("/v1/models", get(models::<U>))
         .route("/status", get(status::<U>))
         .route("/status.json", get(status_json::<U>))
         .layer(DefaultBodyLimit::max(ai_deals_core::wire::MAX_BODY))
@@ -761,7 +788,7 @@ pub fn app<U: Upstream>(
     (router, background, drain)
 }
 
-pub fn run(dir: PathBuf, addr: &str) -> anyhow::Result<()> {
+pub fn run(dir: PathBuf, addr: &str, no_local: bool) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -772,7 +799,10 @@ pub fn run(dir: PathBuf, addr: &str) -> anyhow::Result<()> {
             dir,
             http.clone(),
             ReqwestUpstream(http),
-            Tuning::default(),
+            Tuning {
+                no_local,
+                ..Tuning::default()
+            },
             None,
         );
         let background = tokio::spawn(background);
