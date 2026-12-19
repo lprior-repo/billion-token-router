@@ -5,15 +5,16 @@ mod markets;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use ai_deals::benchmark;
-use ai_deals::net::{Http, load, save};
+use ai_deals::net::{PAGE_TIMEOUT, SCAN_CONCURRENCY, client, get, load, save};
 use ai_deals::serve;
 use ai_deals::{FLOOR, LUNA, SOURCES, TARGETS, beats_local};
 use ai_deals_core::domain::LOCAL_MODEL;
 use anyhow::{Context, Result, bail, ensure};
 use benchmark::slug;
 use chrono::{Local, Utc};
+use futures_util::{StreamExt, stream};
 use markets::{FEEDS, Price, Quote, SI};
-use rayon::prelude::*;
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -62,7 +63,7 @@ struct Scan {
     quotes: BTreeMap<String, Quote>,
 }
 impl Scan {
-    fn collect(&mut self, http: &Http, previous: &Active) {
+    async fn collect(&mut self, http: &Client, previous: &Active) {
         self.books.extend(HOT.map(String::from));
         self.books.extend(
             previous
@@ -70,11 +71,10 @@ impl Scan {
                 .filter_map(|s| s.strip_prefix("surplus/"))
                 .map(String::from),
         );
-        let feeds: Vec<_> = FEEDS
-            .par_iter()
-            .map(|&(src, url)| (src, markets::fetch(http, src, url)))
-            .collect();
-        for (source, result) in feeds {
+        let mut feeds = stream::iter(FEEDS)
+            .map(|(src, url)| async move { (src, markets::fetch(http, src, url).await) })
+            .buffered(SCAN_CONCURRENCY);
+        while let Some((source, result)) = feeds.next().await {
             match result {
                 Ok(list) => {
                     self.books.extend(list.books);
@@ -94,20 +94,17 @@ impl Scan {
             }
         }
     }
-    fn check_books(&mut self, http: &Http, bench: &benchmark::Benchmarks) {
-        let eligible: Vec<_> = self
-            .books
-            .iter()
-            .filter(|id| bench.qualify(id).is_some())
-            .collect();
-        let results: Vec<_> = eligible
-            .par_iter()
-            .map(|id| {
-                let response = http.get(&format!("{SI}/{id}"))?;
-                markets::book(id, &response, Utc::now().timestamp_millis())
+    async fn check_books(&mut self, http: &Client, bench: &benchmark::Benchmarks) {
+        let eligible = self.books.iter().filter(|id| bench.qualify(id).is_some());
+        let mut results = stream::iter(eligible)
+            .map(|id| async move {
+                let result = get(http, &format!("{SI}/{id}")).await.and_then(|page| {
+                    markets::book(id, str::from_utf8(&page)?, Utc::now().timestamp_millis())
+                });
+                (id, result)
             })
-            .collect();
-        for (id, result) in eligible.into_iter().zip(results) {
+            .buffered(SCAN_CONCURRENCY);
+        while let Some((id, result)) = results.next().await {
             let key = format!("surplus/{id}");
             match result {
                 Ok(quote) => {
@@ -123,10 +120,10 @@ impl Scan {
             }
         }
     }
-    fn run(dir: &Path, previous: &Active) -> Result<Self> {
-        let http = Http::new();
+    async fn run(dir: &Path, previous: &Active) -> Result<Self> {
+        let http = client().timeout(PAGE_TIMEOUT).build()?;
         let mut scan = Scan::default();
-        scan.collect(&http, previous);
+        scan.collect(&http, previous).await;
         let keys = scan
             .books
             .iter()
@@ -136,9 +133,9 @@ impl Scan {
             .chain(TARGETS.iter().map(|m| slug(m)))
             .chain(scan.text.iter().map(|m| slug(m)))
             .collect();
-        let bench = benchmark::lookup(&http, dir, keys, &mut scan.snapshot.errors)?;
+        let bench = benchmark::lookup(&http, dir, keys, &mut scan.snapshot.errors).await?;
         let local = bench.local_score()?;
-        scan.check_books(&http, &bench);
+        scan.check_books(&http, &bench).await;
         for (id, quote) in std::mem::take(&mut scan.quotes) {
             if let Some((provider, model)) = id.split_once('/')
                 && let Some(source) = ai_deals::source(model)
@@ -340,12 +337,9 @@ impl Snapshot {
     }
 }
 fn state_dir() -> Result<PathBuf> {
-    let base = match env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        Some(path) => PathBuf::from(path),
-        None => PathBuf::from(env::var_os("HOME").context("missing home directory")?)
-            .join(".local/state"),
-    };
-    let dir = base.join("ai-deals");
+    let dir = dirs::state_dir()
+        .context("missing state directory")?
+        .join("ai-deals");
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -355,6 +349,11 @@ fn state_dir() -> Result<PathBuf> {
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let dir = state_dir()?;
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    };
     match args.as_slice() {
         [flag] if flag == "--help" || flag == "-h" => {
             println!("{USAGE}");
@@ -362,10 +361,10 @@ fn main() -> Result<()> {
         }
         [flag] if flag == "--serve" => return serve::run(dir, serve::ADDR),
         [flag] if flag == "--route" => {
-            print!(
-                "{}",
-                Http::new().get(&format!("http://{}/status", serve::ADDR))?
-            );
+            let http = client().timeout(PAGE_TIMEOUT).build()?;
+            let page =
+                runtime()?.block_on(get(&http, &format!("http://{}/status", serve::ADDR)))?;
+            print!("{}", str::from_utf8(&page)?);
             return Ok(());
         }
         [flag] if flag == "--status" => {
@@ -386,8 +385,7 @@ fn main() -> Result<()> {
         .open(dir.join("scan.lock"))?;
     lock.lock()?;
     let previous: Active = load(&dir, "notified.json")?;
-    let workers = rayon::ThreadPoolBuilder::new().num_threads(5).build()?;
-    let scan = workers.install(|| Scan::run(&dir, &previous))?;
+    let scan = runtime()?.block_on(Scan::run(&dir, &previous))?;
     scan.snapshot.display();
     if let [flag] = args.as_slice()
         && flag == "--notify"

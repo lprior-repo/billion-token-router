@@ -6,25 +6,28 @@ pub use ai_deals_core::{
     core::Cause,
     domain::{ModelId, Score},
 };
+use axum::{
+    Json, Router,
+    response::{IntoResponse, Response, Sse, sse::Event},
+    routing::{get, post},
+};
 pub use bytes::Bytes;
-pub use futures_util::future::poll_fn;
+use futures_util::{StreamExt, TryStreamExt, stream};
 pub use http_body_util::{BodyExt, Full};
 pub use hyper::{Request, StatusCode, header};
 pub use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
 pub use std::{
     future::Future,
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    task::{Context, Poll},
     time::Duration,
 };
-pub use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub use turmoil::{net::TcpListener, net::TcpStream, partition};
 
 pub const fn addr(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddr {
@@ -115,196 +118,59 @@ pub enum SurplusMode {
     VisibleThenError,
 }
 
-pub fn sse(chunks: &[&str]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for chunk in chunks {
-        out.extend_from_slice(format!("data: {chunk}\n\n").as_bytes());
-    }
-    out
-}
-
-pub const SSE_OK: &[&str] = &[
-    r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+const HI: &str = r#"{"choices":[{"delta":{"content":"hi"}}]}"#;
+const ERROR: &str = r#"{"error":{"message":"boom"}}"#;
+const SSE_OK: &[&str] = &[
+    HI,
     r#"{"usage":{"prompt_tokens":10,"completion_tokens":20,"buyer_cost_micro":1}}"#,
     "[DONE]",
 ];
 
-pub const SSE_HEAD: &str =
-    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
-pub const JSON_HEAD: &str =
-    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
-pub const JSON_503: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
-pub const SSE_HEAD_TRUNC: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nx-si-truncated: true\r\nx-si-request-id: req-42\r\nConnection: close\r\n\r\n";
-
-pub async fn w_all(stream: &mut TcpStream, buf: &[u8]) {
-    let mut off = 0;
-    while off < buf.len() {
-        let n = poll_fn(|cx| Pin::new(&mut *stream).poll_write(cx, &buf[off..]))
-            .await
-            .unwrap_or(0);
-        if n == 0 {
-            break;
-        }
-        off += n;
-    }
-}
-
-pub async fn w_shutdown(stream: &mut TcpStream) {
-    let _ = poll_fn(|cx| Pin::new(&mut *stream).poll_shutdown(cx)).await;
-}
-
-pub async fn respond(stream: &mut TcpStream, head: &str, body: &[u8]) {
-    respond_close(stream, head, body, true).await;
-}
-
-pub async fn respond_close(stream: &mut TcpStream, head: &str, body: &[u8], close: bool) {
-    w_all(stream, head.as_bytes()).await;
-    if !body.is_empty() {
-        w_all(stream, body).await;
-    }
-    if close {
-        w_shutdown(stream).await;
-    }
-}
-
-pub async fn gpu_conn(mut stream: TcpStream, mode: GpuMode, _hits: Arc<AtomicUsize>) {
-    match mode {
-        GpuMode::Fast => {
-            respond(&mut stream, SSE_HEAD, &sse(SSE_OK)).await;
-        }
-        GpuMode::Hold(secs) => {
-            respond_close(&mut stream, SSE_HEAD, &sse(&SSE_OK[..1]), false).await;
+fn sse(events: &'static [&'static str], mode: GpuMode) -> Response {
+    let stream = stream::iter(events.iter().enumerate()).then(move |(i, data)| async move {
+        if i == 1
+            && let GpuMode::Hold(secs) = mode
+        {
             tokio::time::sleep(Duration::from_secs(secs)).await;
-            respond(&mut stream, "", &sse(&SSE_OK[1..])).await;
         }
-    }
+        Ok::<_, std::convert::Infallible>(Event::default().data(data))
+    });
+    Sse::new(stream).into_response()
 }
 
-pub async fn gpu_listener(
-    which: SocketAddr,
-    mode: GpuMode,
-    hits: Arc<AtomicUsize>,
-) -> turmoil::Result {
-    let listener = TcpListener::bind(which).await?;
-    loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            continue;
-        };
+async fn gpu_listener(which: SocketAddr, mode: GpuMode, hits: Arc<AtomicUsize>) -> turmoil::Result {
+    let chat = post(move || async move {
         hits.fetch_add(1, Ordering::SeqCst);
-        let hits = hits.clone();
-        tokio::spawn(gpu_conn(stream, mode, hits));
-    }
+        sse(SSE_OK, mode)
+    });
+    let router = Router::new().route("/v1/chat/completions", chat);
+    axum::serve(TurmoilListener::bind(which).await?, router).await?;
+    Ok(())
 }
 
-fn complete(buf: &[u8]) -> bool {
-    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return false;
-    };
-    let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
-    let len = head
-        .lines()
-        .find_map(|l| l.strip_prefix("content-length:"))
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    buf.len() >= end + 4 + len
-}
-
-pub async fn surplus_conn(
-    mut stream: TcpStream,
-    mode: SurplusMode,
-    sol: Arc<AtomicUsize>,
-    glm: Arc<AtomicUsize>,
-) {
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
-    loop {
-        let mut readbuf = ReadBuf::new(&mut tmp);
-        let n = match poll_fn(|cx| Pin::new(&mut stream).poll_read(cx, &mut readbuf)).await {
-            Ok(()) => readbuf.filled().len(),
-            Err(_) => break,
-        };
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if complete(&buf) {
-            break;
-        }
-    }
-    let text = String::from_utf8_lossy(&buf);
-    let request_line = text.lines().next().unwrap_or("");
-    let path = request_line.split_whitespace().nth(1).unwrap_or("/");
-    if path.contains("/api/markets/") {
-        if mode == SurplusMode::NoBooks {
-            respond(&mut stream, JSON_503, b"{}").await;
-            return;
-        }
-        let body = serde_json::json!({"model":"gpt-6.2-sol","book_as_of":now().get(),"offers":[
-            {"provider_id":"s1","healthy":true,"available":true,"pricing_mode":"per_token",
-             "direct_input_per_1m":200000,"direct_output_per_1m":4000,
-             "effective_input_per_1m":20000,"effective_output_per_1m":400}]});
-        respond(&mut stream, JSON_HEAD, &serde_json::to_vec(&body).unwrap()).await;
-        return;
-    }
-    if path.contains("/api/analytics/") {
-        respond(&mut stream, JSON_HEAD, br#"{"providers":[]}"#).await;
-        return;
-    }
-    assert!(
-        path.contains("/min80/"),
-        "cloud routes gate at min80: {path}"
-    );
-    let is_sol = text.contains("gpt-6.2-sol");
-    if is_sol {
-        sol.fetch_add(1, Ordering::SeqCst);
-    } else {
-        glm.fetch_add(1, Ordering::SeqCst);
-    }
+async fn surplus_chat(mode: SurplusMode, is_sol: bool) -> Response {
     match mode {
-        SurplusMode::Normal => {
-            if is_sol {
-                respond(&mut stream, SSE_HEAD_TRUNC, &sse(SSE_OK)).await;
-            } else {
-                respond(
-                    &mut stream,
-                    JSON_HEAD,
-                    br#"{"choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":10,"completion_tokens":20,"buyer_cost_micro":5}}"#,
-                )
-                .await;
-            }
-        }
+        SurplusMode::Normal if is_sol => (
+            [("x-si-truncated", "true"), ("x-si-request-id", "req-42")],
+            sse(SSE_OK, GpuMode::Fast),
+        )
+            .into_response(),
+        SurplusMode::Normal => Json(json!({
+            "choices":[{"message":{"content":"hi"}}],
+            "usage":{"prompt_tokens":10,"completion_tokens":20,"buyer_cost_micro":5}
+        }))
+        .into_response(),
+        SurplusMode::Sol503GlmHang if is_sol => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":{"message":"capacity"}})),
+        )
+            .into_response(),
         SurplusMode::Sol503GlmHang => {
-            if is_sol {
-                respond(
-                    &mut stream,
-                    JSON_503,
-                    br#"{"error":{"message":"capacity"}}"#,
-                )
-                .await;
-            } else {
-                tokio::time::sleep(Duration::from_secs(200)).await;
-                respond(&mut stream, SSE_HEAD, &sse(SSE_OK)).await;
-            }
+            tokio::time::sleep(Duration::from_secs(200)).await;
+            sse(SSE_OK, GpuMode::Fast)
         }
-        SurplusMode::SseError => {
-            respond(
-                &mut stream,
-                SSE_HEAD,
-                &sse(&[r#"{"error":{"message":"boom"}}"#]),
-            )
-            .await;
-        }
-        SurplusMode::VisibleThenError => {
-            respond(
-                &mut stream,
-                SSE_HEAD,
-                &sse(&[
-                    r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
-                    r#"{"error":{"message":"boom"}}"#,
-                ]),
-            )
-            .await;
-        }
+        SurplusMode::SseError => sse(&[ERROR], GpuMode::Fast),
+        SurplusMode::VisibleThenError => sse(&[HI, ERROR], GpuMode::Fast),
         SurplusMode::NoBooks => unreachable!(),
     }
 }
@@ -315,45 +181,34 @@ pub async fn surplus_listener(
     sol: Arc<AtomicUsize>,
     glm: Arc<AtomicUsize>,
 ) -> turmoil::Result {
-    let listener = TcpListener::bind(addr(0, 0, 0, 0, surplus.port())).await?;
-    loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            continue;
-        };
-        let sol = sol.clone();
-        let glm = glm.clone();
-        tokio::spawn(surplus_conn(stream, mode, sol, glm));
-    }
-}
-
-pub struct TurmoilIo(pub TcpStream);
-
-impl Unpin for TurmoilIo {}
-
-impl AsyncRead for TurmoilIo {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for TurmoilIo {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
-    }
+    let market = get(move || async move {
+        if mode == SurplusMode::NoBooks {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))).into_response();
+        }
+        Json(
+            json!({"model":"gpt-6.2-sol","book_as_of":now().get(),"offers":[
+            {"provider_id":"s1","healthy":true,"available":true,"pricing_mode":"per_token",
+             "direct_input_per_1m":200000,"direct_output_per_1m":4000,
+             "effective_input_per_1m":20000,"effective_output_per_1m":400}]}),
+        )
+        .into_response()
+    });
+    let chat = post(move |Json(body): Json<Value>| async move {
+        let is_sol = body["model"] == "gpt-6.2-sol";
+        let hits = if is_sol { sol } else { glm };
+        hits.fetch_add(1, Ordering::SeqCst);
+        surplus_chat(mode, is_sol).await
+    });
+    let router = Router::new()
+        .route("/api/markets/{model}", market)
+        .route(
+            "/api/analytics/performance/{model}",
+            get(|| async { Json(json!({"providers":[]})) }),
+        )
+        .route("/min80/v1/chat/completions", chat);
+    let listener = TurmoilListener::bind(addr(0, 0, 0, 0, surplus.port())).await?;
+    axum::serve(listener, router).await?;
+    Ok(())
 }
 
 pub struct TurmoilListener(pub TcpListener);
@@ -365,26 +220,20 @@ impl TurmoilListener {
 }
 
 impl axum::serve::Listener for TurmoilListener {
-    type Io = TurmoilIo;
+    type Io = TcpStream;
     type Addr = SocketAddr;
-    #[allow(clippy::manual_async_fn)]
-    fn accept(&mut self) -> impl Future<Output = (Self::Io, Self::Addr)> + Send {
-        async move {
-            loop {
-                match self.0.accept().await {
-                    Ok((stream, addr)) => {
-                        return (TurmoilIo(stream), addr);
-                    }
-                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-                }
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok(connection) => return connection,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
             }
         }
     }
+
     fn local_addr(&self) -> io::Result<Self::Addr> {
-        Ok(self
-            .0
-            .local_addr()
-            .unwrap_or_else(|_| addr(127, 0, 0, 1, 0)))
+        self.0.local_addr()
     }
 }
 
@@ -423,12 +272,10 @@ impl Upstream for HyperUpstream {
         let status = response.status();
         let content_type = response.headers().get(header::CONTENT_TYPE).cloned();
         let (truncated, request_id) = upstream_ids(response.headers());
-        let collected = response
+        let stream = response
             .into_body()
-            .collect()
-            .await
-            .map_err(|_| Cause::Connect)?;
-        let stream = futures_util::stream::once(async move { Ok(collected.to_bytes()) });
+            .into_data_stream()
+            .map_err(io::Error::other);
         Ok(Reply {
             status,
             content_type,
@@ -581,7 +428,7 @@ pub fn fixture(
 pub async fn router_host(fixture: Fixture) -> turmoil::Result {
     let (router, background, _) = app(
         fixture.dir,
-        ai_deals::serve::client().unwrap(),
+        ai_deals::net::client().build().unwrap(),
         HyperUpstream,
         fixture.tuning.clone(),
         fixture.books,

@@ -13,17 +13,16 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "toki
 bigdecimal = { version = "0.4", features = ["serde"] }
 bytes = "1.12.2"
 chrono = "0.4"
+dirs = "7"
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "io"] }
 memchr = "2.8.4"
 mimalloc = "0.1.52"
-rayon = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
 sonic-rs = "0.5.12"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
-ureq = "3.5"
 
 [profile.release]
 lto = "fat"

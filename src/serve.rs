@@ -1,5 +1,6 @@
 mod drain;
 use crate::heartbeat::{self, SpeedCache, now};
+use crate::net::{capped, client};
 use crate::plan::{self, ERROR_BODY, FULL_BODY, Tuning};
 use ai_deals_core::{
     book::Heartbeat,
@@ -15,7 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use drain::Drain;
 use futures_util::{Stream, StreamExt, stream::BoxStream};
 use std::{
@@ -273,21 +274,6 @@ fn streamed_usage(bytes: &[u8]) -> Option<Usage> {
     tail.usage()
 }
 
-async fn capped(
-    mut stream: BoxStream<'static, io::Result<Bytes>>,
-    cap: usize,
-) -> std::result::Result<Bytes, Cause> {
-    let mut body = BytesMut::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| Cause::Stream)?;
-        if body.len() + chunk.len() > cap {
-            return Err(Cause::Stream);
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body.freeze())
-}
-
 async fn attempt<U: Upstream>(
     hub: &Hub<U>,
     body: &Request<'_>,
@@ -349,7 +335,7 @@ async fn whole(reply: Reply, tuning: &Tuning) -> Outcome {
     let bytes =
         match tokio::time::timeout(tuning.local_first, capped(reply.stream, FULL_BODY)).await {
             Ok(Ok(bytes)) => bytes,
-            Ok(Err(c)) => return Outcome::Failed(c, None, None),
+            Ok(Err(_)) => return Outcome::Failed(Cause::Stream, None, None),
             Err(_) => return Outcome::Failed(Cause::Timeout, None, None),
         };
     match classify(reply.status, reply.seller.clone(), false, bytes, None) {
@@ -770,22 +756,13 @@ pub fn app<U: Upstream>(
     (router, background, drain)
 }
 
-pub fn client() -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .tcp_nodelay(true)
-        .connect_timeout(Duration::from_secs(5))
-        .pool_idle_timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(64)
-        .build()?)
-}
-
 pub fn run(dir: PathBuf, addr: &str) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind(addr).await?;
-        let http = client()?;
+        let http = client().build()?;
         let (router, background, drain) = app(
             dir,
             http.clone(),

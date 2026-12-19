@@ -1,44 +1,25 @@
 use crate::benchmark::{Benchmarks, wanted_targets};
-use crate::{TARGETS, valid};
+use crate::{
+    TARGETS,
+    net::{MAX_PAGE, get},
+    valid,
+};
 use ai_deals_core::{
     book::{Heartbeat, Market, Speeds, speeds},
     domain::{CAP, Millis, ModelId, Score},
 };
 use anyhow::{Context, Result, ensure};
-use bytes::{Bytes, BytesMut};
-use futures_util::{StreamExt, future::join_all};
+use futures_util::future::join_all;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    time::Duration,
 };
 
-const MAX_PAGE: usize = 12_000_000;
-const PAGE_TIMEOUT: Duration = Duration::from_secs(10);
 const SPEED_TTL_MS: i64 = 300_000;
 
 pub fn now() -> Millis {
     Millis::new(chrono::Utc::now().timestamp_millis())
-}
-
-pub async fn get(http: &reqwest::Client, url: &str) -> Result<Bytes> {
-    let send = http.get(url).header("User-Agent", "ai-deals/2.0").send();
-    let response = tokio::time::timeout(PAGE_TIMEOUT, send)
-        .await??
-        .error_for_status()?;
-    let mut body = BytesMut::new();
-    let mut stream = response.bytes_stream();
-    let read = async {
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            ensure!(body.len() + chunk.len() <= MAX_PAGE, "oversized page");
-            body.extend_from_slice(&chunk);
-        }
-        Ok(())
-    };
-    tokio::time::timeout(PAGE_TIMEOUT, read).await??;
-    Ok(body.freeze())
 }
 
 pub fn affordable(json: &[u8]) -> Result<BTreeSet<String>> {

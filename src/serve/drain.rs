@@ -78,10 +78,11 @@ mod tests {
 
     #[tokio::test]
     async fn active_chat_keeps_listener_available_for_retry_responses() {
+        let client = crate::net::client().build().unwrap();
         let (router, _, drain) = super::super::app(
             std::path::PathBuf::new(),
-            super::super::client().unwrap(),
-            super::super::ReqwestUpstream(super::super::client().unwrap()),
+            client.clone(),
+            super::super::ReqwestUpstream(client.clone()),
             crate::plan::Tuning::default(),
             None,
         );
@@ -91,7 +92,6 @@ mod tests {
         let signal = drain.0.clone();
         let task = tokio::spawn(drain.serve(listener, router));
         signal.send_replace(true);
-        let client = super::super::client().unwrap();
         for path in ["v1", "gpu/5090/v1", "gpu/3090/v1"] {
             let reply = client
                 .post(format!("http://{addr}/{path}/chat/completions"))

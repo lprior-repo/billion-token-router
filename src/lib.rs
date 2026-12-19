@@ -1,13 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod net;
-pub use net::{Http, load, save};
-
-impl Default for Http {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+pub use net::{load, save};
 
 #[path = "benchmark.rs"]
 pub mod benchmark;

@@ -1,7 +1,12 @@
-use crate::{Http, load, save};
+use crate::{
+    load,
+    net::{SCAN_CONCURRENCY, get},
+    save,
+};
 use anyhow::{Context, Result, ensure};
 use chrono::Utc;
-use rayon::prelude::*;
+use futures_util::{StreamExt, stream};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -279,11 +284,14 @@ fn merge_scores(
     (changed, errors)
 }
 
-fn refresh(http: &Http, now: f64) -> Result<Benchmarks> {
-    let scores = scores(&http.get(&format!("{AA}/leaderboards/models"))?, None)?;
+async fn refresh(http: &Client, now: f64) -> Result<Benchmarks> {
+    let scores = scores(
+        str::from_utf8(&get(http, &format!("{AA}/leaderboards/models")).await?)?,
+        None,
+    )?;
     ensure!(!scores.is_empty(), "empty intelligence leaderboard");
-    let map = http.get(&format!("{AA}/sitemap.xml"))?;
-    let releases: BTreeSet<_> = map
+    let map = get(http, &format!("{AA}/sitemap.xml")).await?;
+    let releases: BTreeSet<_> = str::from_utf8(&map)?
         .split("<loc>https://artificialanalysis.ai/models/")
         .skip(1)
         .filter_map(|row| row.split_once("</loc>"))
@@ -298,8 +306,8 @@ fn refresh(http: &Http, now: f64) -> Result<Benchmarks> {
     })
 }
 
-pub fn lookup(
-    http: &Http,
+pub async fn lookup(
+    http: &Client,
     dir: &Path,
     wanted: BTreeSet<String>,
     errors: &mut Vec<String>,
@@ -308,7 +316,7 @@ pub fn lookup(
     let now = Utc::now().timestamp_millis() as f64 / 1000.0;
     let mut changed = false;
     if stale(now, cache.updated) {
-        match refresh(http, now) {
+        match refresh(http, now).await {
             Ok(fresh) => {
                 cache = fresh;
                 changed = true;
@@ -320,14 +328,16 @@ pub fn lookup(
         }
     }
     let missing = missing_keys(&cache, wanted);
-    let results: Vec<_> = missing
-        .par_iter()
-        .map(|key| {
-            http.get(&format!("{AA}/models/{key}"))
-                .and_then(|page| scores(&page, Some(key)))
-                .map(|mut data| data.remove(key.as_str()).flatten())
+    let results = stream::iter(&missing)
+        .map(|key| async move {
+            let page = get(http, &format!("{AA}/models/{key}")).await?;
+            Ok(scores(str::from_utf8(&page)?, Some(key))?
+                .remove(key.as_str())
+                .flatten())
         })
-        .collect();
+        .buffered(SCAN_CONCURRENCY)
+        .collect()
+        .await;
     let (merged, failed) = merge_scores(&mut cache, missing, results);
     changed |= merged;
     changed |= backfill(&mut cache);

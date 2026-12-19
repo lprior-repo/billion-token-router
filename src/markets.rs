@@ -1,8 +1,8 @@
-use crate::{
-    Http,
-    benchmark::{chunks, table},
-};
 use ai_deals::{FREE_GLM, MART, MART_INPUT_MICRO, MART_OUTPUT_MICRO, valid};
+use ai_deals::{
+    benchmark::{chunks, table},
+    net::get,
+};
 use anyhow::{Context, Result, ensure};
 use bigdecimal::BigDecimal;
 use chrono::{DateTime, Utc};
@@ -329,23 +329,23 @@ fn harbor(page: &str, out: &mut Listings, now: DateTime<Utc>) -> Result<()> {
     }
     Ok(())
 }
-pub fn fetch(http: &Http, source: &str, url: &str) -> Result<Listings> {
-    let page = http.get(url)?;
+pub async fn fetch(http: &reqwest::Client, source: &str, url: &str) -> Result<Listings> {
+    let page = get(http, url).await?;
     let now = Utc::now();
     let mut out = Listings::default();
     match source {
-        "deals-hub" => hub(&page, &mut out)?,
-        "deals-harbor" => harbor(&page, &mut out, now)?,
+        "deals-hub" => hub(str::from_utf8(&page)?, &mut out)?,
+        "deals-harbor" => harbor(str::from_utf8(&page)?, &mut out, now)?,
         "deals-pool" => pooled(
-            &serde_json::from_str(&page)?,
+            &serde_json::from_slice(&page)?,
             &mut out,
             now.timestamp_millis(),
         )?,
-        "surplus" => surplus(&serde_json::from_str(&page)?, &mut out)?,
+        "surplus" => surplus(&serde_json::from_slice(&page)?, &mut out)?,
         "deals-nim" => {
-            let data: Value = serde_json::from_str(&page)?;
+            let data: Value = serde_json::from_slice(&page)?;
             if rows(&data, "data")?.iter().any(|m| m["id"] == KIMI)
-                && http.get(KIMI_PAGE)?.contains(">Free Endpoint</")
+                && str::from_utf8(&get(http, KIMI_PAGE).await?)?.contains(">Free Endpoint</")
             {
                 out.add(
                     KIMI,
@@ -357,7 +357,7 @@ pub fn fetch(http: &Http, source: &str, url: &str) -> Result<Listings> {
             }
         }
         "openrouter" | "deals-mart" => catalog(
-            &serde_json::from_str(&page)?,
+            &serde_json::from_slice(&page)?,
             source == "deals-mart",
             &mut out,
             now,
