@@ -56,9 +56,65 @@ test('a switched, forked or reset worker remains eligible for cloud and releases
   }
   expect((await request('reset', state)).key).toBe('test-cloud');
   expect((await request('reset', state, 'local')).key).toBe('local');
-  expect((await request('unknown', new Map())).key).toBe('local');
+  expect(await request('unknown', new Map())).toEqual({
+    key:'test-cloud', headers:{'x-ai-deals-session':'unknown'},
+  });
   await emit('session_shutdown', ctx);
   expect(released).toEqual(['original','new','fork','reset']);
+});
+
+test('thread workers use their own auth identity without inheriting host context or cache', async () => {
+  const {emit, request, released} = host();
+  const ctx = worker('host-root', 'host');
+  ctx.getContextUsage = () => ({tokens:200000});
+  ctx.modelRegistry.getApiKeyForProvider = async (provider, id) => `${provider}:${id}`;
+  await emit('session_start', ctx);
+  const jobs = Array.from({length:20}, (_, i) => `thread-${i}`);
+  const results = await Promise.all(jobs.map(id => request(id, undefined)));
+  for (const [i, result] of results.entries()) {
+    expect(result).toEqual({
+      key:`surplus:${jobs[i]}`, headers:{'x-ai-deals-session':jobs[i]},
+    });
+  }
+  expect(await request('side', undefined, 'auto', 'untracked')).toEqual({
+    key:'surplus:side', headers:{},
+  });
+  expect(released).toEqual([]);
+  await emit('session_shutdown', ctx);
+  expect(released).toEqual(['host']);
+  await expect(request('late')).rejects.toThrow('No unambiguous OMP registry');
+});
+
+test('an untracked parent does not hide the worker registry or borrow another login', async () => {
+  const {emit, request} = host();
+  const main = worker('main-root', 'main');
+  const child = worker('worker-root', 'child');
+  child.modelRegistry.getApiKeyForProvider = async () => 'child-cloud';
+  await emit('session_start', main);
+  await emit('session_start', child);
+  expect(await request('child', new Map(), 'auto', 'untracked')).toEqual({
+    key:'child-cloud', headers:{},
+  });
+  child.modelRegistry.getApiKeyForProvider = async () => undefined;
+  await expect(request('child', new Map())).rejects.toThrow('missing Surplus credentials');
+  expect((await request('child', new Map(), 'local')).key).toBe('local');
+  await emit('session_shutdown', child);
+  await emit('session_shutdown', main);
+});
+
+test('only an unambiguous shared registry can serve an untracked worker', async () => {
+  const {emit, request} = host();
+  const first = worker('one', 'first');
+  const second = worker('two', 'second');
+  await emit('session_start', first);
+  await emit('session_start', second);
+  await expect(request('untracked')).rejects.toThrow('No unambiguous OMP registry');
+  second.modelRegistry = first.modelRegistry;
+  expect(await request('untracked')).toEqual({
+    key:'test-cloud', headers:{'x-ai-deals-session':'untracked'},
+  });
+  await emit('session_shutdown', first);
+  await emit('session_shutdown', second);
 });
 
 test('a completion probe sharing provider state cannot reset the parent cache', async () => {

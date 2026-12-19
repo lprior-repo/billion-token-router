@@ -48,6 +48,15 @@ function track(ctx: ExtensionContext, id: string) {
   }
 }
 
+function sharedRegistry() {
+  let shared: ExtensionContext['modelRegistry'] | undefined;
+  for (const ctx of sessions.values()) {
+    if (shared && shared !== ctx.modelRegistry) return;
+    shared = ctx.modelRegistry;
+  }
+  return shared;
+}
+
 export default function deals(pi: ExtensionAPI) {
   const opened = (_event: unknown, ctx: ExtensionContext) => track(ctx, ctx.sessionManager.getSessionId());
   pi.on('session_start', opened);
@@ -113,14 +122,21 @@ export default function deals(pi: ExtensionAPI) {
       const model: Model<'openai-completions'> = {
         ...selected, api:'openai-completions', baseUrl:`${daemon}/v1`, headers:{...selected.headers, ...headers},
       };
-      const registry = owner?.modelRegistry;
-      if (!registry || selected.id === 'local') {
+      if (selected.id === 'local') {
         return streamSimple(model, context, {...request, apiKey:'local'});
       }
+      const registry = owner?.modelRegistry
+        ?? (sessionId && parentSessionId ? sessions.get(sessionId)?.modelRegistry : undefined)
+        ?? sharedRegistry();
       const out = createAssistantMessageEventStream();
+      if (!registry) {
+        out.fail(new Error('No unambiguous OMP registry for this request'));
+        return out;
+      }
       void registry.getApiKeyForProvider('surplus', sessionId, {signal})
         .then(async apiKey => {
-          for await (const event of streamSimple(model, context, {...request, apiKey:apiKey ?? 'local'})) out.push(event);
+          if (!apiKey) throw new Error('ai-deals: missing Surplus credentials for Auto');
+          for await (const event of streamSimple(model, context, {...request, apiKey})) out.push(event);
         })
         .catch(error => out.fail(error instanceof Error ? error : new Error(String(error))));
       return out;
