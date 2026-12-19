@@ -90,9 +90,11 @@ export default function deals(pi: ExtensionAPI) {
       cost:{input:0, output:0, cacheRead:0, cacheWrite:0},
     })),
     streamSimple(selected, context, options = {}) {
-      const {sessionId, signal, providerSessionState} = options;
-      let owner = sessionId ? sessions.get(sessionId) : undefined;
-      if (sessionId && providerSessionState) {
+      const {sessionId, signal, providerSessionState, parentSessionId} = options;
+      // Side turns share the parent's state map but not its conversation.
+      // Give them its scheduling turn, never its cache or lifecycle.
+      let owner = parentSessionId ? sessions.get(parentSessionId) : sessionId ? sessions.get(sessionId) : undefined;
+      if (!parentSessionId && sessionId && providerSessionState) {
         // An in-place reset rotates the provider id but keeps the session's state map.
         if (owner) {
           providerOwners.set(providerSessionState, owner.sessionManager);
@@ -103,8 +105,9 @@ export default function deals(pi: ExtensionAPI) {
           if (owner && owner.sessionManager === manager) void track(owner, sessionId);
         }
       }
-      const used = owner?.getContextUsage()?.tokens;
-      const headers = dealsHeaders(sessionId, used);
+      const headers = parentSessionId
+        ? dealsHeaders(undefined, undefined)
+        : dealsHeaders(sessionId, owner?.getContextUsage()?.tokens);
       if (owner) headers['x-ai-deals-root'] = rootId(owner);
       const request = {...options, maxHttpAttempts:1, streamFirstEventTimeoutMs:1_200_000};
       const model: Model<'openai-completions'> = {

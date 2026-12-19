@@ -29,8 +29,8 @@ function host() {
     return new Response(null, {status:204});
   });
   return {released, emit: (event, ctx, payload) => hooks.get(event)({payload}, ctx),
-    request: (sessionId, providerSessionState, id='auto') =>
-      provider.streamSimple({id}, {}, {sessionId, providerSessionState}).result};
+    request: (sessionId, providerSessionState, id='auto', parentSessionId) =>
+      provider.streamSimple({id}, {}, {sessionId, providerSessionState, parentSessionId}).result};
 }
 
 function worker(root, id) {
@@ -59,6 +59,22 @@ test('a switched, forked or reset worker remains eligible for cloud and releases
   expect((await request('unknown', new Map())).key).toBe('local');
   await emit('session_shutdown', ctx);
   expect(released).toEqual(['original','new','fork','reset']);
+});
+
+test('a completion probe sharing provider state cannot reset the parent cache', async () => {
+  const {emit, request, released} = host();
+  const ctx = worker('root-3', 'parent');
+  const state = new Map();
+  await emit('session_start', ctx);
+  await request('parent', state);
+  const probe = await request('parent:side:42', state, 'auto', 'parent');
+  expect(probe.headers).toEqual({'x-ai-deals-root':'root-3'});
+  ctx.model = {baseUrl:'http://127.0.0.1:11400/gpu/3090/v1'};
+  expect((await emit('before_provider_request', ctx, {})).ai_deals_session).toBe('parent');
+  expect((await request('parent', state)).key).toBe('test-cloud');
+  expect(released).toEqual([]);
+  await emit('session_shutdown', ctx);
+  expect(released).toEqual(['parent']);
 });
 
 test('GPU pins and Auto share a root across descendants but never leak IDs to another endpoint', async () => {
