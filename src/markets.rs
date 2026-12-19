@@ -75,6 +75,7 @@ pub struct Quote {
 #[derive(Default)]
 pub struct Listings {
     pub books: BTreeSet<String>,
+    pub text: BTreeSet<String>,
     pub offers: Vec<(String, Quote)>,
 }
 fn valid_id(id: &str) -> bool {
@@ -116,6 +117,7 @@ fn surplus(data: &Value, out: &mut Listings) -> Result<()> {
         if !row["media_unit"].is_null() {
             continue;
         }
+        out.text.insert(id.into());
         let providers = row["providers"].as_array().into_iter().flatten();
         if std::iter::once(row).chain(providers).any(|r| {
             r["best_output_per_1m"]

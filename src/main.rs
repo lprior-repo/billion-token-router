@@ -58,6 +58,7 @@ struct Scan {
     snapshot: Snapshot,
     failed: BTreeSet<String>,
     books: BTreeSet<String>,
+    text: BTreeSet<String>,
     quotes: BTreeMap<String, Quote>,
 }
 impl Scan {
@@ -77,6 +78,7 @@ impl Scan {
             match result {
                 Ok(list) => {
                     self.books.extend(list.books);
+                    self.text.extend(list.text);
                     self.quotes.extend(
                         list.offers
                             .into_iter()
@@ -132,6 +134,7 @@ impl Scan {
             .chain(scan.quotes.values().map(|q| slug(&q.identity)))
             .chain([slug(LOCAL_MODEL), slug(LUNA)])
             .chain(TARGETS.iter().map(|m| slug(m)))
+            .chain(scan.text.iter().map(|m| slug(m)))
             .collect();
         let bench = benchmark::lookup(&http, dir, keys, &mut scan.snapshot.errors)?;
         let local = bench.local_score()?;

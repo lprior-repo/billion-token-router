@@ -165,8 +165,12 @@ fn scores(page: &str, only: Option<&str>) -> Result<BTreeMap<String, Option<Scor
     Ok(out)
 }
 
-pub fn wanted_targets(scores: &Benchmarks, local: DomainScore) -> Vec<(ModelId, DomainScore)> {
-    crate::TARGETS
+pub fn wanted_targets<'a>(
+    scores: &Benchmarks,
+    local: DomainScore,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Vec<(ModelId, DomainScore)> {
+    candidates
         .into_iter()
         .filter_map(|id| {
             let s = scores
@@ -354,14 +358,24 @@ mod tests {
             entry(60.0, "max", "GPT-6 Luna (High)", "OpenAI"),
         );
         let local = DomainScore::try_from(24.0)?;
-        let targets = wanted_targets(&b, local);
+        let targets = wanted_targets(&b, local, crate::TARGETS);
         assert_eq!(
             targets,
             vec![(ModelId::try_from("glm-5.4")?, DomainScore::try_from(37.2)?)],
             "LUNA worker name rule and default effort must filter"
         );
         let equal = DomainScore::try_from(37.2)?;
-        assert!(wanted_targets(&b, equal).is_empty());
+        assert!(wanted_targets(&b, equal, crate::TARGETS).is_empty());
+        let opus = "claude-opus-5";
+        b.scores.insert(
+            slug(opus),
+            entry(44.2, "Max", "Claude Opus 5 (Max)", "Anthropic"),
+        );
+        assert_eq!(
+            wanted_targets(&b, local, [opus]),
+            vec![(ModelId::try_from(opus)?, DomainScore::try_from(44.2)?)],
+            "a catalog model outside the pinned list is still a target"
+        );
         Ok(())
     }
 
