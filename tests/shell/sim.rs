@@ -114,6 +114,7 @@ pub enum SurplusMode {
     Normal,
     NoBooks,
     Sol503GlmHang,
+    Recover,
     SseError,
     VisibleThenError,
 }
@@ -169,6 +170,7 @@ async fn surplus_chat(mode: SurplusMode, is_sol: bool) -> Response {
             tokio::time::sleep(Duration::from_secs(200)).await;
             sse(SSE_OK, GpuMode::Fast)
         }
+        SurplusMode::Recover => sse(SSE_OK, GpuMode::Fast),
         SurplusMode::SseError => sse(&[ERROR], GpuMode::Fast),
         SurplusMode::VisibleThenError => sse(&[HI, ERROR], GpuMode::Fast),
         SurplusMode::NoBooks => unreachable!(),
@@ -196,7 +198,18 @@ pub async fn surplus_listener(
     let chat = post(move |Json(body): Json<Value>| async move {
         let is_sol = body["model"] == "gpt-6.2-sol";
         let hits = if is_sol { sol } else { glm };
-        hits.fetch_add(1, Ordering::SeqCst);
+        let prior = hits.fetch_add(1, Ordering::SeqCst);
+        if mode == SurplusMode::Recover {
+            assert_eq!(body["provider"], json!(["s1"]));
+            assert_eq!(body["provider_order"], json!(["s1"]));
+            if prior == 0 {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [("x-si-provider-family", "s1")],
+                )
+                    .into_response();
+            }
+        }
         surplus_chat(mode, is_sol).await
     });
     let router = Router::new()
@@ -272,6 +285,7 @@ impl Upstream for HyperUpstream {
         let status = response.status();
         let content_type = response.headers().get(header::CONTENT_TYPE).cloned();
         let (truncated, request_id) = upstream_ids(response.headers());
+        let seller = ai_deals::plan::seller(response.headers());
         let stream = response
             .into_body()
             .into_data_stream()
@@ -279,7 +293,7 @@ impl Upstream for HyperUpstream {
         Ok(Reply {
             status,
             content_type,
-            seller: None,
+            seller,
             truncated,
             request_id,
             stream: Box::pin(stream),

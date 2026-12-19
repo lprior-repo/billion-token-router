@@ -185,7 +185,12 @@ type Bill = (Option<SellerId>, Usage);
 
 enum Outcome {
     Committed(Committed),
-    Failed(Cause, Option<(StatusCode, Bytes)>, Option<Bill>),
+    Failed(
+        Cause,
+        Option<(StatusCode, Bytes)>,
+        Option<Bill>,
+        Option<SellerId>,
+    ),
 }
 
 enum Decision {
@@ -291,10 +296,10 @@ async fn attempt<U: Upstream>(
     {
         Ok(Ok(reply)) => reply,
         Ok(Err(cause)) => {
-            return Outcome::Failed(cause, None, None);
+            return Outcome::Failed(cause, None, None, None);
         }
         Err(_) => {
-            return Outcome::Failed(Cause::Timeout, None, None);
+            return Outcome::Failed(Cause::Timeout, None, None, None);
         }
     };
     if !reply.status.is_success() {
@@ -321,7 +326,7 @@ async fn attempt<U: Upstream>(
                 cause,
                 detail,
                 bill,
-            } => Outcome::Failed(cause, detail, bill),
+            } => Outcome::Failed(cause, detail, bill, reply.seller),
         };
     }
     if body.stream {
@@ -335,8 +340,8 @@ async fn whole(reply: Reply, tuning: &Tuning) -> Outcome {
     let bytes =
         match tokio::time::timeout(tuning.local_first, capped(reply.stream, FULL_BODY)).await {
             Ok(Ok(bytes)) => bytes,
-            Ok(Err(_)) => return Outcome::Failed(Cause::Stream, None, None),
-            Err(_) => return Outcome::Failed(Cause::Timeout, None, None),
+            Ok(Err(_)) => return Outcome::Failed(Cause::Stream, None, None, reply.seller),
+            Err(_) => return Outcome::Failed(Cause::Timeout, None, None, reply.seller),
         };
     match classify(reply.status, reply.seller.clone(), false, bytes, None) {
         Decision::Commit(bytes) => Outcome::Committed(Committed {
@@ -352,7 +357,7 @@ async fn whole(reply: Reply, tuning: &Tuning) -> Outcome {
             cause,
             detail,
             bill,
-        } => Outcome::Failed(cause, detail, bill),
+        } => Outcome::Failed(cause, detail, bill, reply.seller),
     }
 }
 
@@ -372,8 +377,8 @@ async fn precommit(reply: Reply, dispatch: &Dispatch, tuning: &Tuning) -> Outcom
     let scanned = tokio::time::timeout(plan::first_wait(dispatch, tuning), scan).await;
     let verdict = match scanned {
         Ok(Ok(v)) => Some(v),
-        Ok(Err(c)) => return Outcome::Failed(c, None, None),
-        Err(_) => return Outcome::Failed(Cause::Timeout, None, None),
+        Ok(Err(c)) => return Outcome::Failed(c, None, None, reply.seller),
+        Err(_) => return Outcome::Failed(Cause::Timeout, None, None, reply.seller),
     };
     match classify(
         reply.status,
@@ -395,7 +400,7 @@ async fn precommit(reply: Reply, dispatch: &Dispatch, tuning: &Tuning) -> Outcom
             cause,
             detail,
             bill,
-        } => Outcome::Failed(cause, detail, bill),
+        } => Outcome::Failed(cause, detail, bill, reply.seller),
     }
 }
 
@@ -641,12 +646,12 @@ async fn chat<U: Upstream>(
         };
         match attempt(&shell.hub, &body, &dispatch, &headers, &shell.tuning).await {
             Outcome::Committed(up) => return respond(lease, &dispatch, up, &shell.tuning),
-            Outcome::Failed(cause, detail, bill) => {
+            Outcome::Failed(cause, detail, bill, seller) => {
                 last = detail.or(last);
                 if let Some((seller, usage)) = bill {
                     shell.hub.apply(Input::Billed { id, seller, usage });
                 }
-                shell.hub.apply(Input::Failed { id, cause });
+                shell.hub.apply(Input::Failed { id, cause, seller });
             }
         }
     }

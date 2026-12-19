@@ -238,6 +238,7 @@ fuzz_target!(|data| {
                     now,
                     Input::Failed {
                         id: RequestId::new(slot as u64 + 1),
+                        seller: None,
                         cause,
                     },
                     &mut out,
@@ -373,12 +374,11 @@ fuzz_target!(|data| {
                             route.output.get(),
                             CAP.get()
                         );
+                        let prior = tried[slot].iter().filter(|m| **m == route.model).count();
                         assert!(
-                            !tried[slot].contains(&route.model),
-                            "model {} retried for request {}",
-                            route.model,
-                            id.get()
+                            prior == 0 || (prior == 1 && tried[slot].last() == Some(&route.model))
                         );
+                        assert!(tried[slot].len() < ai_deals_core::core::MAX_TRIED);
                         tried[slot].push(route.model.clone());
                         assert!(!status.ejected.iter().any(|(m, _)| *m == route.model));
                         assert!(route.floor.get() >= 80);

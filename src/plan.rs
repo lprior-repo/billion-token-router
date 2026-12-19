@@ -220,7 +220,36 @@ pub fn render(s: &Status, at: Millis) -> String {
         s.waiting, s.waiting_roots, s.inflight, s.cloud_busy, s.sessions
     );
     for (m, until) in &s.ejected {
-        let _ = writeln!(out, "Ejected {m} for {}", when(*until, at));
+        let _ = writeln!(
+            out,
+            "Overcharge: {m} paused for at most {}",
+            when(*until, at)
+        );
+    }
+    for fault in s.recent_failures.iter().rev() {
+        let _ = write!(
+            out,
+            "Cloud failure {} ago · {} · ",
+            when(at, fault.at),
+            fault.model
+        );
+        match fault.cause {
+            Cause::Status(status) => {
+                let _ = write!(out, "HTTP {status}");
+            }
+            cause => {
+                let _ = write!(out, "{cause:?}");
+            }
+        }
+        match (&fault.seller, &fault.first_choice) {
+            (Some(seller), _) => {
+                let _ = writeln!(out, " · seller {seller}");
+            }
+            (None, Some(first)) => {
+                let _ = writeln!(out, " · seller unknown (first choice {first})");
+            }
+            (None, None) => out.push('\n'),
+        }
     }
     let l = s.ledger;
     let _ = writeln!(
