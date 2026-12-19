@@ -41,15 +41,6 @@ pub fn reply_budget(used: f64, window: f64, requested: f64) -> u32 {
     room.min(REPLY).min(requested as u32)
 }
 
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
-pub fn tier(agent: &str, mode: &str) -> bool {
-    match mode {
-        "bulk" => true,
-        "auto" => matches!(agent, "task" | "scout" | "sonic"),
-        _ => false,
-    }
-}
-
 // A failed transport may be replaced only before visible output. Aborts never penalize a seller.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,20 +81,19 @@ impl From<&Sale> for Pin {
 #[derive(Clone, Copy, PartialEq)]
 enum Lane {
     Auto,
-    Bulk,
     Local,
 }
 impl Lane {
     fn parse(selector: &str) -> Self {
         match selector {
             "auto" => Self::Auto,
-            "bulk" => Self::Bulk,
             _ => Self::Local,
         }
     }
 }
 
-// The only transition after spawn is from a continuous seller lease to local.
+// An auto worker keeps its seller while the lease holds. When the lease ends it moves to the
+// next-smartest offer under the price ceiling, or to local when none qualifies.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct Assignment {
     lane: Lane,
@@ -169,41 +159,58 @@ impl Router {
         self.beat = serde_json::from_slice(bytes).ok();
     }
 
+    fn winner(&self, ms: i64) -> Option<Pin> {
+        let beat = self.beat.as_ref()?;
+        beat.winner(ms, |s| {
+            self.allowed(s)
+                && self
+                    .rejected
+                    .get(&s.model)
+                    .is_none_or(|(seller, issued)| seller != &s.provider_id || *issued < beat.at_ms)
+        })
+        .map(Pin::from)
+    }
+
     pub fn spawn(&self, selector: &str, now: f64) -> Assignment {
         let lane = Lane::parse(selector);
-        let pin = match (&self.beat, millis(now)) {
-            (Some(beat), Some(ms)) if lane != Lane::Local => beat
-                .winner(lane == Lane::Bulk, ms, |s| {
-                    self.allowed(s)
-                        && self.rejected.get(&s.model).is_none_or(|(seller, issued)| {
-                            seller != &s.provider_id || *issued < beat.at_ms
-                        })
-                })
-                .map(Pin::from),
+        let pin = match millis(now) {
+            Some(ms) if lane != Lane::Local => self.winner(ms),
             _ => None,
         };
         Assignment { lane, pin }
     }
 
+    /// Route for the worker's next request as JSON, or None for local.
+    /// A pin the lease no longer supports is replaced before the request is sent.
     pub fn current(&self, worker: &mut Assignment, now: f64) -> Option<String> {
-        let pin = worker.pin.as_ref()?;
+        if worker.lane == Lane::Local {
+            return None;
+        }
         let Some((beat, ms)) = self.beat.as_ref().zip(millis(now)) else {
             worker.pin = None;
             return None;
         };
-        let sale = beat.offers().find(|s| {
-            s.model == pin.id
-                && s.provider_id == pin.seller
-                && s.since_ms == pin.since
-                && self.allowed(s)
-                && beat.local_score.is_some_and(|local| {
-                    s.eligible(worker.lane == Lane::Bulk, beat.at_ms, ms, local)
-                })
-        });
+        let held = |pin: &Pin| {
+            beat.offers().find(|s| {
+                s.model == pin.id
+                    && s.provider_id == pin.seller
+                    && s.since_ms == pin.since
+                    && self.allowed(s)
+                    && beat
+                        .local_score
+                        .is_some_and(|local| s.eligible(beat.at_ms, ms, local))
+            })
+        };
+        let mut sale = worker.pin.as_ref().and_then(held);
+        if sale.is_none() {
+            worker.pin = self.winner(ms);
+            sale = worker.pin.as_ref().and_then(held);
+        }
         let Some(sale) = sale else {
             worker.pin = None;
             return None;
         };
+        let pin = worker.pin.as_ref()?;
         if let Some(s) = source(&sale.model) {
             let effort = if s.model == NIM { "default" } else { "max" };
             return Some(
@@ -213,16 +220,10 @@ impl Router {
                 .to_string(),
             );
         }
-        let (_, floor) = TARGETS.iter().find(|(id, _)| *id == sale.model)?;
-        let provider = if *floor == 99 {
-            "surplus-cheap"
-        } else {
-            "surplus"
-        };
         Some(
-            json!({"provider":provider,"id":pin.id,"seller":pin.seller,"effort":"max",
-            "issued":beat.at_ms,"price":sale.output_micro,"since":pin.since,
-            "url":format!("https://api.surplusintelligence.ai/min{floor}/v1")})
+            json!({"provider":"surplus","id":pin.id,"seller":pin.seller,"effort":"max",
+            "issued":beat.at_ms,"price":sale.output_micro,"since":pin.since,"floor":sale.floor,
+            "url":format!("https://api.surplusintelligence.ai/min{}/v1", sale.floor)})
             .to_string(),
         )
     }
@@ -232,7 +233,7 @@ impl Router {
             return;
         };
         if let Some(ms) = millis(issued)
-            && (source(&pin.id).is_some() || TARGETS.iter().any(|(id, _)| *id == pin.id))
+            && (source(&pin.id).is_some() || TARGETS.contains(&pin.id.as_str()))
             && self.rejected.get(&pin.id).is_none_or(|(_, old)| *old <= ms)
         {
             self.rejected.insert(pin.id, (pin.seller, ms));

@@ -3,7 +3,7 @@
 mod worker;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-pub use worker::{Assignment, Failure, Router, configuration, failure, reply_budget, tier};
+pub use worker::{Assignment, Failure, Router, configuration, failure, reply_budget};
 
 pub const FLOOR: f64 = 35.0;
 pub const LOCAL_MODEL: &str = "qwen4-35b-a3b";
@@ -59,18 +59,42 @@ pub fn source(id: &str) -> Option<&'static Source> {
 }
 pub const OCTOBER: &str = "deepseek-v4.1-flash-1017";
 pub const LUNA: &str = "gpt-6-luna";
-pub const MAX_OUTPUT: u64 = 50_000;
+// Hard ceiling in micro-dollars per million output tokens: $0.01/M.
+pub const MAX_OUTPUT: u64 = 10_000;
 pub const TTL_MS: i64 = 90_000;
+// Surplus minNN routes. Each offer is routed through the tightest floor its own discount
+// satisfies, so a seller that slips from 99% to 98% stays usable instead of dropping out.
+pub const MIN_FLOOR: u8 = 90;
+pub const MAX_FLOOR: u8 = 99;
 // Only configured OMP worker routes, never a model supplied by a marketplace.
-pub const TARGETS: [(&str, u64); 7] = [
-    (LUNA, 99),
-    (OCTOBER, 90),
-    ("deepseek-v4.1-flash-1214", 90),
-    ("glm-5.4", 90),
-    ("gpt-6.2-sol", 99),
-    ("gpt-6.1-sol", 99),
-    ("gpt-6-sol", 99),
+pub const TARGETS: [&str; 7] = [
+    LUNA,
+    OCTOBER,
+    "deepseek-v4.1-flash-1214",
+    "glm-5.4",
+    "gpt-6.2-sol",
+    "gpt-6.1-sol",
+    "gpt-6-sol",
 ];
+
+/// Highest minNN floor an offer satisfies, from its combined list-vs-ask discount.
+/// Integer percent, rounded down, so the floor never overstates the discount.
+pub fn floor_for(list: u128, ask: u128) -> Option<u8> {
+    if list == 0 || ask > list {
+        return None;
+    }
+    let percent = (list - ask) * 100 / list;
+    let floor = u8::try_from(percent.min(u128::from(MAX_FLOOR))).ok()?;
+    (floor >= MIN_FLOOR).then_some(floor)
+}
+
+fn rank(a: &Sale, b: &Sale) -> std::cmp::Ordering {
+    // Intelligence first; among equals the cheaper offer, then a stable seller order.
+    a.score
+        .total_cmp(&b.score)
+        .then_with(|| b.output_micro.cmp(&a.output_micro))
+        .then_with(|| b.provider_id.cmp(&a.provider_id))
+}
 
 pub fn valid(s: &str) -> bool {
     !s.is_empty()
@@ -92,14 +116,13 @@ pub struct Sale {
     pub book_ms: i64,
     #[serde(default)]
     pub since_ms: i64,
+    /// minNN floor for Surplus targets; zero for supplemental sources.
+    #[serde(default)]
+    pub floor: u8,
 }
 
 impl Sale {
-    fn quality(&self) -> bool {
-        !matches!(self.model.as_str(), OCTOBER | LUNA | MART | FREE_GLM) && self.score >= FLOOR
-    }
-
-    fn eligible(&self, bulk: bool, issued: i64, now: i64, local: f64) -> bool {
+    fn eligible(&self, issued: i64, now: i64, local: f64) -> bool {
         self.since_ms > 0
             && self.since_ms <= issued
             && self.book_ms <= issued
@@ -118,10 +141,11 @@ impl Sale {
                                 0
                             }
                 }
-                None => TARGETS.iter().any(|(id, _)| *id == self.model),
+                None => {
+                    TARGETS.contains(&self.model.as_str())
+                        && (MIN_FLOOR..=MAX_FLOOR).contains(&self.floor)
+                }
             }
-            && (self.quality()
-                || (bulk && matches!(self.model.as_str(), LUNA | OCTOBER | MART | FREE_GLM)))
     }
 }
 
@@ -132,53 +156,30 @@ pub struct Heartbeat {
     pub local_score: Option<f64>,
     pub sale: Option<Sale>,
     #[serde(default)]
-    pub bulk: Option<Sale>,
-    #[serde(default)]
     pub retained: Vec<Sale>,
 }
 
 impl Heartbeat {
     fn offers(&self) -> impl Iterator<Item = &Sale> {
-        self.sale.iter().chain(&self.bulk).chain(&self.retained)
+        self.sale.iter().chain(&self.retained)
     }
 
-    pub fn winner(&self, bulk: bool, now: i64, allowed: impl Fn(&Sale) -> bool) -> Option<&Sale> {
+    /// The smartest eligible offer under the price ceiling; the cheaper one breaks ties.
+    pub fn winner(&self, now: i64, allowed: impl Fn(&Sale) -> bool) -> Option<&Sale> {
         let local = self.local_score?;
-        let primary = if bulk && self.bulk.as_ref().is_some_and(|s| fresh(s.book_ms, now)) {
-            self.bulk
-                .as_ref()
-                .filter(|s| s.eligible(true, self.at_ms, now, local))
-        } else {
-            self.sale
-                .as_ref()
-                .filter(|s| s.eligible(false, self.at_ms, now, local))
-        };
-        let extra = self
-            .retained
-            .iter()
-            .filter(|s| source(&s.model).is_some() && s.eligible(bulk, self.at_ms, now, local));
-        primary
-            .into_iter()
-            .chain(extra)
-            .filter(|s| allowed(s))
-            .max_by(|a, b| {
-                let price = b.output_micro.cmp(&a.output_micro);
-                let quality = a.score.total_cmp(&b.score);
-                if bulk {
-                    price.then(quality)
-                } else {
-                    quality.then(price)
-                }
-            })
+        self.offers()
+            .filter(|s| s.eligible(self.at_ms, now, local) && allowed(s))
+            .max_by(|a, b| rank(a, b))
     }
 
     pub fn renewals(&self, offers: &mut [Sale], at_ms: i64) {
         // An interruption ends a pin even if its worker slept through the entire gap.
+        // A floor change is not an interruption: identity is model and seller only.
         let prior: BTreeMap<_, _> = self
             .offers()
             .filter(|s| {
                 self.local_score
-                    .is_some_and(|local| s.eligible(true, self.at_ms, at_ms, local))
+                    .is_some_and(|local| s.eligible(self.at_ms, at_ms, local))
             })
             .map(|s| ((s.model.as_str(), s.provider_id.as_str()), s.since_ms))
             .collect();
@@ -191,41 +192,20 @@ impl Heartbeat {
     }
 
     pub fn choose(mut offers: Vec<Sale>, at_ms: i64, local: f64) -> Self {
-        offers.retain(|s| s.eligible(true, at_ms, at_ms, local));
-        // Timers never need credentials. A worker chooses optional sources in its own process.
-        let quality = offers
+        offers.retain(|s| s.eligible(at_ms, at_ms, local));
+        // Timers never need credentials. A worker chooses optional sources in its own process,
+        // so the headline sale is always a Surplus offer; everything else stays retained.
+        let best = offers
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.quality() && source(&s.model).is_none())
-            .max_by(|(_, a), (_, b)| {
-                a.score
-                    .total_cmp(&b.score)
-                    .then_with(|| b.output_micro.cmp(&a.output_micro))
-            })
+            .filter(|(_, s)| source(&s.model).is_none())
+            .max_by(|(_, a), (_, b)| rank(a, b))
             .map(|(i, _)| i);
-        let sale = quality.map(|i| offers.swap_remove(i));
-        // No override when the quality winner is also cheapest.
-        let cheapest = offers
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| {
-                source(&s.model).is_none()
-                    && sale
-                        .as_ref()
-                        .is_none_or(|q| s.output_micro < q.output_micro)
-            })
-            .min_by(|(_, a), (_, b)| {
-                a.output_micro
-                    .cmp(&b.output_micro)
-                    .then_with(|| b.score.total_cmp(&a.score))
-            })
-            .map(|(i, _)| i);
-        let bulk = cheapest.map(|i| offers.swap_remove(i));
+        let sale = best.map(|i| offers.swap_remove(i));
         Self {
             at_ms,
             local_score: Some(local),
             sale,
-            bulk,
             retained: offers,
         }
     }

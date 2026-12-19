@@ -3,13 +3,13 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { AssistantMessageEvent } from '@oh-my-pi/pi-ai';
 
-import { initSync, Assignment as Worker, Router, configuration, failure, Failure, reply_budget, tier } from './generated/policy.js';
+import { initSync, Assignment as Worker, Router, configuration, failure, Failure, reply_budget } from './generated/policy.js';
 
 initSync({module:readFileSync(new URL('./generated/policy_bg.wasm', import.meta.url))});
 const router = Router.create();
 export type Target = { provider: string; id: string; effort: 'high' | 'max' | 'default'; url: string; key?: string };
 export type Pin = { id: string; seller: string; since: number };
-export type Sale = Target & Pin & { issued: number; price: number };
+export type Sale = Target & Pin & { issued: number; price: number; floor?: number };
 const config: {
   local:Target[]; contextWindow:number; replyLimit:number;
   sources:{provider:string;key:string}[]; martMaxPrice:{prompt:number;completion:number};
@@ -32,8 +32,6 @@ function refresh(path: string) {
   last = data;
 }
 
-export { tier as isBulk };
-
 export function pinnedPayload(body: object, sale: Sale) {
   if (!('model' in body) || body.model !== sale.id) throw new Error('Unexpected worker model');
   switch (sale.provider) {
@@ -43,15 +41,15 @@ export function pinnedPayload(body: object, sale: Sale) {
       return {...body, reasoning:{effort:sale.effort}, provider:{max_price:{prompt:0,completion:0},allow_fallbacks:false}};
     case 'deals-nim': return body;
     case 'deals-hub': return {...body, reasoning_effort:sale.effort};
-    case 'surplus': case 'surplus-cheap':
+    case 'surplus':
       return {...body, reasoning_effort:sale.effort, provider:sale.seller, si_route:{objective:'price'}};
     default: throw new Error('Unexpected worker provider');
   }
 }
 
-export function lease(path = file, now = Date.now(), bulk = false): Sale | undefined {
+export function lease(path = file, now = Date.now()): Sale | undefined {
   refresh(path);
-  const worker = router.spawn(bulk ? 'bulk' : 'auto', now);
+  const worker = router.spawn('auto', now);
   try {
     const json = router.current(worker,now);
     return json ? JSON.parse(json) : undefined;
@@ -61,25 +59,33 @@ export function lease(path = file, now = Date.now(), bulk = false): Sale | undef
 // OMP owns session persistence. Rust owns all lease and rejection transitions.
 export class Assignment {
   private readonly worker: Worker;
+  private persisted: string | undefined;
 
   constructor(readonly selector: string, initial: unknown, private readonly save: (pin: Pin | null) => void,
     restored = false) {
     this.worker = Worker.restore(selector,JSON.stringify(initial) ?? 'null');
-    if (!restored) save(JSON.parse(this.worker.saved() ?? 'null'));
+    this.persisted = this.worker.saved();
+    if (!restored) save(JSON.parse(this.persisted ?? 'null'));
+  }
+
+  // Rust may re-pin the worker when its lease ends; persist whatever pin it now holds.
+  private sync() {
+    const pin = this.worker.saved();
+    if (pin === this.persisted) return;
+    this.persisted = pin;
+    this.save(JSON.parse(pin ?? 'null'));
   }
 
   current(path = file, now = Date.now()): Sale | undefined {
-    if (this.worker.local()) return;
     refresh(path);
     const json = router.current(this.worker,now);
-    if (json) return JSON.parse(json);
-    this.save(null);
+    this.sync();
+    return json ? JSON.parse(json) : undefined;
   }
 
   reject(sale: Sale) {
-    if (this.worker.local()) return;
     router.reject(this.worker,sale.issued);
-    this.save(null);
+    this.sync();
   }
 }
 

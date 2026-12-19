@@ -29,7 +29,7 @@ const HOT: [&str; 7] = [
     "gpt-6-sol",
     "minimax-m4",
 ];
-const USAGE: &str = "ai-deals [--status | --notify | --heartbeat | --route | --check PROVIDER/MODEL | --use PROVIDER/MODEL]\nDefault: live scan (AA ≥ 35, at most $0.05/M output). --status: last scheduled scan.\n--heartbeat renews OMP routes. --route shows quality-first and bulk selections.\n--check verifies live eligibility and local OMP registration. --use starts OMP after checking.\n--notify updates the snapshot and alerts on entry, return or a further 25% drop.";
+const USAGE: &str = "ai-deals [--status | --notify | --heartbeat | --route | --check PROVIDER/MODEL | --use PROVIDER/MODEL]\nDefault: live scan (AA ≥ 35, at most $0.05/M output). --status: last scheduled scan.\n--heartbeat renews OMP routes. --route shows the current $0.01/M route and its minNN floor.\n--check verifies live eligibility and local OMP registration. --use starts OMP after checking.\n--notify updates the snapshot and alerts on entry, return or a further 25% drop.";
 type Active = BTreeMap<String, Price>;
 
 struct Http(ureq::Agent);
