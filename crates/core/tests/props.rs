@@ -206,9 +206,10 @@ fn core_input() -> impl Strategy<Value = Input> {
                 Just(Cause::Status(429)),
                 Just(Cause::Status(500)),
                 Just(Cause::Stream),
-            ]
+            ],
+            of(seller_id())
         )
-            .prop_map(|(id, cause)| Input::Failed { id, cause }),
+            .prop_map(|(id, cause, seller)| Input::Failed { id, cause, seller }),
         (rid(), of(seller_id())).prop_map(|(id, seller)| Input::Committed { id, seller }),
         (rid(), of((any::<u32>(), any::<u32>(), of(any::<u64>())))).prop_map(|(id, u)| {
             Input::Finished {

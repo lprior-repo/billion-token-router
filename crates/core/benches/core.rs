@@ -179,6 +179,7 @@ fn core_benches(c: &mut Criterion) {
                 Input::Failed {
                     id: rid,
                     cause: ai_deals_core::core::Cause::Status(400),
+                    seller: None,
                 },
                 &mut out,
             );

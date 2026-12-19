@@ -86,15 +86,63 @@ fn cloud_503_then_timeout_then_local() {
         assert_eq!(hit.status, StatusCode::OK);
         assert_eq!(hit.route.as_deref(), Some("local/RTX 5090"));
         let st = status_json_by(router).await;
-        assert_u64(&st, "/ledger/failovers", 2);
+        assert_u64(&st, "/ledger/failovers", 4);
         assert_u64(&st, "/ledger/local", 1);
-        assert_u64(&st, "/ledger/cloud", 2);
-        assert_eq!(sol.load(Ordering::SeqCst), 1);
-        assert_eq!(glm.load(Ordering::SeqCst), 1);
+        assert_u64(&st, "/ledger/cloud", 4);
+        assert_eq!(sol.load(Ordering::SeqCst), 2);
+        assert_eq!(glm.load(Ordering::SeqCst), 2);
+        assert_eq!(st["ejected"], serde_json::json!([]));
+        assert_eq!(st["recent_failures"][0]["cause"]["Status"], 503);
+        assert_eq!(st["recent_failures"][3]["cause"], "Timeout");
+        let text = send_request(router, "GET", "/status", None, None, &[]).await;
+        assert!(
+            String::from_utf8_lossy(&text.body)
+                .contains("gpt-6.2-sol · HTTP 503 · seller unknown (first choice s1)")
+        );
         assert_eq!(gpu_hits.load(Ordering::SeqCst), 1);
         Ok(())
     };
     run_case(fixture, case);
+}
+
+#[test]
+fn retry_keeps_the_cap_and_can_recover_on_the_same_seller() {
+    let fixture = fixture(
+        "retry",
+        (11412, 11000, 11001, 18455),
+        GpuMode::Fast,
+        SurplusMode::Recover,
+        true,
+        vec![market(
+            "gpt-6.2-sol",
+            53.8,
+            &[
+                offer("s1", 200_000, 500_000, 20_000, 50_000),
+                offer("expensive", 200_000, 500_000, 20_000, 50_001),
+            ],
+        )],
+        None,
+    );
+    let router = fixture.router;
+    run_case(fixture, async move {
+        let hit = send_request(
+            router,
+            "POST",
+            "/v1/chat/completions",
+            None,
+            Some(&chat_body("gpt-6.2-sol", true)),
+            &[],
+        )
+        .await;
+        assert_eq!(hit.route.as_deref(), Some("surplus/gpt-6.2-sol@s1"));
+        assert!(String::from_utf8_lossy(&hit.body).contains("hi"));
+        let st = status_json_by(router).await;
+        assert_u64(&st, "/ledger/cloud", 2);
+        assert_u64(&st, "/ledger/local", 0);
+        assert_eq!(st["recent_failures"][0]["seller"], "s1");
+        assert_eq!(st["ejected"], serde_json::json!([]));
+        Ok(())
+    });
 }
 
 #[test]
@@ -125,9 +173,9 @@ fn sse_error_falls_local() {
         assert_eq!(hit.route.as_deref(), Some("local/RTX 5090"));
         assert!(String::from_utf8_lossy(&hit.body).contains("hi"));
         let st = status_json_by(router).await;
-        assert_u64(&st, "/ledger/failovers", 1);
+        assert_u64(&st, "/ledger/failovers", 2);
         assert_u64(&st, "/ledger/local", 1);
-        assert_eq!(glm.load(Ordering::SeqCst), 1);
+        assert_eq!(glm.load(Ordering::SeqCst), 2);
         assert_eq!(gpu_hits.load(Ordering::SeqCst), 1);
         Ok(())
     };
@@ -380,9 +428,9 @@ fn partition_routes_local() {
         assert_eq!(hit.status, StatusCode::OK);
         assert_eq!(hit.route.as_deref(), Some("local/RTX 5090"));
         let st = status_json_by(router).await;
-        assert_u64(&st, "/ledger/failovers", 2);
+        assert_u64(&st, "/ledger/failovers", 4);
         assert_u64(&st, "/ledger/local", 1);
-        assert_u64(&st, "/ledger/cloud", 3);
+        assert_u64(&st, "/ledger/cloud", 5);
         assert_eq!(gpu_hits.load(Ordering::SeqCst), 1);
         Ok(())
     };
@@ -415,9 +463,9 @@ fn latency_times_out_to_local() {
         assert_eq!(hit.status, StatusCode::OK);
         assert_eq!(hit.route.as_deref(), Some("local/RTX 5090"));
         let st = status_json_by(router).await;
-        assert_u64(&st, "/ledger/failovers", 1);
+        assert_u64(&st, "/ledger/failovers", 2);
         assert_u64(&st, "/ledger/local", 1);
-        assert_u64(&st, "/ledger/cloud", 1);
+        assert_u64(&st, "/ledger/cloud", 2);
         assert_eq!(gpu_hits.load(Ordering::SeqCst), 1);
         Ok(())
     };

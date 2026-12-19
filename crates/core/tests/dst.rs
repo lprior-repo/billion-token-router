@@ -402,10 +402,12 @@ impl World {
         assert!(
             route.output <= CAP && !route.sellers.is_empty() && route.sellers.len() <= MAX_SELLERS
         );
+        let prior = l.tried.iter().filter(|m| **m == route.model).count();
         assert!(
-            !l.tried.contains(&route.model),
-            "model retried for one request"
+            prior == 0 || (prior == 1 && l.tried.last() == Some(&route.model)),
+            "only one immediate retry is allowed per model"
         );
+        assert!(l.tried.len() < ai_deals_core::core::MAX_TRIED);
         let beat = self.beat.as_ref().expect("cloud without books");
         assert!(
             route.score > beat.local,
@@ -444,6 +446,7 @@ impl World {
             .filter(|a| a.model.as_ref() == Some(&route.model))
             .and_then(|a| a.seller.as_ref())
             && route.serves(a)
+            && prior == 0
         {
             assert_eq!(&route.sellers[0].id, a, "session seller not first");
         }
@@ -668,6 +671,7 @@ impl World {
         self.step(Input::Failed {
             id,
             cause: failure.cause,
+            seller: None,
         });
     }
 
@@ -861,6 +865,7 @@ impl World {
         let input = match self.rng.below(4) {
             0 => Input::Failed {
                 id,
+                seller: None,
                 cause: Cause::Stream,
             },
             1 => Input::Committed { id, seller: None },
@@ -960,6 +965,7 @@ impl World {
                 if self.current(id, attempt).is_some() {
                     self.step(Input::Failed {
                         id,
+                        seller: None,
                         cause: Cause::Stream,
                     });
                     assert!(

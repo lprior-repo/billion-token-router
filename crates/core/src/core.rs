@@ -6,7 +6,7 @@ use crate::{
 use queue::{Class, Queue};
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     hash::{BuildHasherDefault, DefaultHasher},
     sync::Arc,
 };
@@ -20,7 +20,7 @@ pub const MAX_SESSIONS: usize = MAX_INFLIGHT;
 pub const MAX_TRIED: usize = 16;
 pub const MAX_PENALTIES: usize = 1_024;
 pub const WAIT_LIMIT_MS: i64 = 600_000;
-pub const EJECT_BASE_MS: i64 = 30_000;
+const RECENT_FAILURES: usize = 8;
 pub const EJECT_MAX_MS: i64 = 600_000;
 pub const GPU_DOWN_MS: i64 = 30_000;
 pub const WINDOW: u32 = 131_072;
@@ -52,7 +52,7 @@ pub struct Arrival {
     pub requested: Tokens,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Cause {
     Connect,
     Timeout,
@@ -75,6 +75,7 @@ pub enum Input {
     Failed {
         id: RequestId,
         cause: Cause,
+        seller: Option<SellerId>,
     },
     Billed {
         id: RequestId,
@@ -186,6 +187,7 @@ struct Request {
     lane: Lane,
     budget: Tokens,
     models: Vec<ModelId>,
+    retry_after: Option<SellerId>,
     gpus: u8,
     phase: Phase,
 }
@@ -227,18 +229,13 @@ impl Sessions {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-enum Blame {
-    #[default]
-    Fault,
-    Overcharge,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct Strike {
-    count: u8,
-    until: Millis,
-    blame: Blame,
+#[derive(Debug, Clone, Serialize)]
+pub struct CloudFault {
+    pub at: Millis,
+    pub model: ModelId,
+    pub cause: Cause,
+    pub seller: Option<SellerId>,
+    pub first_choice: Option<SellerId>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -255,7 +252,8 @@ pub struct Ledger {
 #[derive(Debug, Default)]
 pub struct Core {
     beat: Option<Heartbeat>,
-    ejected: BTreeMap<ModelId, Strike>,
+    ejected: BTreeMap<ModelId, Millis>,
+    recent_failures: VecDeque<CloudFault>,
     cards: [Card; 2],
     waiting: Queue,
     cloud_busy: usize,
@@ -289,17 +287,16 @@ enum Admission {
 enum CloudFailure {
     LocalOnly,
     SkipModel,
-    EjectModel,
+    Retry,
 }
 
 fn cloud_failure(cause: Cause) -> CloudFailure {
     match cause {
         Cause::Status(401 | 402 | 403 | 429) => CloudFailure::LocalOnly,
-        Cause::Status(408) | Cause::Connect | Cause::Timeout | Cause::Stream => {
-            CloudFailure::EjectModel
+        Cause::Status(408 | 500..=599) | Cause::Connect | Cause::Timeout | Cause::Stream => {
+            CloudFailure::Retry
         }
-        Cause::Status(400..=499) => CloudFailure::SkipModel,
-        Cause::Status(_) => CloudFailure::EjectModel,
+        Cause::Status(_) => CloudFailure::SkipModel,
     }
 }
 
@@ -324,9 +321,9 @@ impl Core {
                 }
             }
             Input::Arrive(a) => self.arrive(now, a, out),
-            Input::Failed { id, cause } => self.failed(now, id, cause, out),
+            Input::Failed { id, cause, seller } => self.failed(now, id, cause, seller, out),
             Input::Billed { id, seller, usage } => self.billed(now, id, seller, usage, out),
-            Input::Committed { id, seller } => self.committed(now, id, seller, out),
+            Input::Committed { id, seller } => self.committed(id, seller),
             Input::Finished { id, usage } => self.finished(now, id, usage, out),
             Input::Cancelled { id } => self.cancelled(now, id, out),
             Input::Tick => self.tick(now, out),
@@ -353,6 +350,7 @@ impl Core {
                     lane: a.lane,
                     budget,
                     models: Vec::new(),
+                    retry_after: None,
                     gpus: 0,
                     phase: Phase::Waiting { since: now },
                 };
@@ -373,6 +371,9 @@ impl Core {
         }
         let cached = req.session.as_ref().and_then(|id| self.sessions.0.peek(id));
         if req.lane == Lane::Auto && self.cloud_busy < MAX_CLOUD && req.models.len() < MAX_TRIED {
+            if let Some(retry) = self.retry(now, req) {
+                return Some(retry);
+            }
             if let Some((model, seller)) = cached.and_then(|a| a.cloud.as_ref())
                 && !req.models.contains(model)
                 && !self.is_ejected(model, now)
@@ -398,6 +399,28 @@ impl Core {
             .into_iter()
             .find(|&g| self.available(now, req, g))
             .map(Choice::Local)
+    }
+
+    // A failed attempt changes preference for this request only. Rebuild from
+    // the current book so a new price or an overcharge can veto the retry.
+    fn retry<'a>(&'a self, now: Millis, req: &Request) -> Option<Choice<'a>> {
+        let previous = req.retry_after.as_ref()?;
+        let model = req.models.last()?;
+        if self.is_ejected(model, now) {
+            return None;
+        }
+        let (market, route) = self
+            .beat
+            .as_ref()?
+            .routes(now)
+            .find(|(m, _)| m.model == *model)?;
+        let preferred = market
+            .sellers
+            .iter()
+            .find(|s| s.id != *previous)
+            .filter(|s| route.ids().next() != Some(&s.id))
+            .map(|s| (market, &s.id));
+        Some(Choice::Cloud(route, preferred))
     }
 
     fn admission(&self, now: Millis, req: &Request) -> Admission {
@@ -436,6 +459,7 @@ impl Core {
         let Some(req) = self.requests.get_mut(&id) else {
             return;
         };
+        req.retry_after = None;
         match &attempt {
             Attempt::Cloud(_) => {
                 self.cloud_busy += 1;
@@ -465,7 +489,7 @@ impl Core {
     }
 
     fn is_ejected(&self, model: &ModelId, now: Millis) -> bool {
-        self.ejected.get(model).is_some_and(|s| now < s.until)
+        self.ejected.get(model).is_some_and(|&until| now < until)
     }
 
     fn usable(&self, now: Millis, req: &Request, g: Gpu) -> bool {
@@ -483,7 +507,7 @@ impl Core {
             || (req.lane == Lane::Auto
                 && self.cloud_busy == MAX_CLOUD
                 && req.models.len() < MAX_TRIED
-                && self.next_route(now, req).is_some())
+                && (self.retry(now, req).is_some() || self.next_route(now, req).is_some()))
     }
 
     fn release(&mut self, gpu: Option<Gpu>) {
@@ -561,14 +585,18 @@ impl Core {
                 _ => None,
             });
         let cards = self.cards.iter().map(|c| c.down_until);
-        let strikes = self
-            .ejected
-            .values()
-            .flat_map(|s| [s.until, s.until.after(EJECT_MAX_MS + 1)]);
-        waits.chain(cards).chain(strikes)
+        let bans = self.ejected.values().copied();
+        waits.chain(cards).chain(bans)
     }
 
-    fn failed(&mut self, now: Millis, id: RequestId, cause: Cause, out: &mut Vec<Effect>) {
+    fn failed(
+        &mut self,
+        now: Millis,
+        id: RequestId,
+        cause: Cause,
+        seller: Option<SellerId>,
+        out: &mut Vec<Effect>,
+    ) {
         let Some(req) = self
             .requests
             .get_mut(&id)
@@ -585,14 +613,26 @@ impl Core {
         match attempt {
             Attempt::Cloud(route) => {
                 self.cloud_busy -= 1;
+                let first = route.ids().next();
+                let seller = seller.filter(|s| route.serves(s));
                 match cloud_failure(cause) {
                     CloudFailure::LocalOnly => req.lane = Lane::Local,
-                    CloudFailure::SkipModel => req.models.push(route.model.clone()),
-                    CloudFailure::EjectModel => {
-                        req.models.push(route.model.clone());
-                        self.eject(now, &route.model);
+                    CloudFailure::Retry if !req.models.contains(&route.model) => {
+                        req.retry_after = seller.as_ref().or(first).cloned();
                     }
+                    CloudFailure::Retry | CloudFailure::SkipModel => (),
                 }
+                req.models.push(route.model.clone());
+                if self.recent_failures.len() == RECENT_FAILURES {
+                    self.recent_failures.pop_front();
+                }
+                self.recent_failures.push_back(CloudFault {
+                    at: now,
+                    model: route.model.clone(),
+                    cause,
+                    seller,
+                    first_choice: first.cloned(),
+                });
             }
             Attempt::Local(g) => {
                 self.release(Some(g));
@@ -624,40 +664,15 @@ impl Core {
     }
 
     fn forgive(&mut self, beat: &Heartbeat) {
-        let fresh = |until: Millis, length: i64| beat.at.since(until) > -length;
-        for m in beat.markets() {
+        for market in beat.markets() {
             if self
                 .ejected
-                .get(&m.model)
-                .is_some_and(|s| s.blame == Blame::Overcharge && fresh(s.until, EJECT_MAX_MS))
+                .get(&market.model)
+                .is_some_and(|&until| beat.at.since(until) > -EJECT_MAX_MS)
             {
-                self.ejected.remove(&m.model);
+                self.ejected.remove(&market.model);
             }
         }
-    }
-
-    fn eject(&mut self, now: Millis, model: &ModelId) {
-        if !self.ejected.contains_key(model) && self.ejected.len() >= MAX_PENALTIES {
-            return;
-        }
-        let strike = self.ejected.entry(model.clone()).or_default();
-        if strike.blame == Blame::Overcharge && now < strike.until {
-            return;
-        }
-        let count = if now.since(strike.until) > EJECT_MAX_MS {
-            1
-        } else {
-            strike.count.saturating_add(1).min(16)
-        };
-        let wait = EJECT_BASE_MS
-            .saturating_mul(1 << (count - 1))
-            .min(EJECT_MAX_MS);
-        *strike = Strike {
-            count,
-            until: now.after(wait),
-            blame: Blame::Fault,
-        };
-        self.arm(now.after(wait));
     }
 
     fn fine(&mut self, now: Millis, model: &ModelId) {
@@ -665,49 +680,25 @@ impl Core {
             let soonest = self
                 .ejected
                 .iter()
-                .min_by_key(|(_, s)| (s.blame, s.until))
+                .min_by_key(|(_, until)| **until)
                 .map(|(m, _)| m.clone());
             if let Some(m) = soonest {
                 self.ejected.remove(&m);
             }
         }
-        self.ejected.insert(
-            model.clone(),
-            Strike {
-                count: 16,
-                until: now.after(EJECT_MAX_MS),
-                blame: Blame::Overcharge,
-            },
-        );
+        self.ejected.insert(model.clone(), now.after(EJECT_MAX_MS));
         self.arm(now.after(EJECT_MAX_MS));
     }
 
-    fn committed(
-        &mut self,
-        now: Millis,
-        id: RequestId,
-        seller: Option<SellerId>,
-        out: &mut Vec<Effect>,
-    ) {
+    fn committed(&mut self, id: RequestId, seller: Option<SellerId>) {
         let Some(req) = self.requests.get_mut(&id) else {
             return;
         };
         let Phase::Trying(attempt) = &req.phase else {
             return;
         };
-        let mut recovered = false;
         let seller = match attempt {
-            Attempt::Cloud(route) => {
-                if self
-                    .ejected
-                    .get(&route.model)
-                    .is_some_and(|s| s.blame == Blame::Fault)
-                {
-                    self.ejected.remove(&route.model);
-                    recovered = true;
-                }
-                seller.filter(|s| route.serves(s))
-            }
+            Attempt::Cloud(route) => seller.filter(|s| route.serves(s)),
             Attempt::Local(_) => None,
         };
         if let Some(session) = req.session.take() {
@@ -736,9 +727,6 @@ impl Core {
             return;
         };
         req.phase = Phase::Streaming { attempt, seller };
-        if recovered {
-            self.wake(now, out);
-        }
     }
 
     fn finished(
@@ -832,8 +820,7 @@ impl Core {
             }
             expired
         });
-        self.ejected
-            .retain(|_, s| now.since(s.until) <= EJECT_MAX_MS);
+        self.ejected.retain(|_, until| now < *until);
         self.wake(now, out);
         self.alarm = self.deadlines().filter(|&d| d > now).min();
         self.ticked = now;
@@ -891,6 +878,7 @@ impl Core {
             lane: Lane::Auto,
             budget: Tokens::new(0),
             models: Vec::new(),
+            retry_after: None,
             gpus: 0,
             phase: Phase::Waiting { since: now },
         };
@@ -913,9 +901,10 @@ impl Core {
             ejected: self
                 .ejected
                 .iter()
-                .filter(|(_, s)| now < s.until)
-                .map(|(m, s)| (m.clone(), s.until))
+                .filter(|(_, until)| now < **until)
+                .map(|(m, &until)| (m.clone(), until))
                 .collect(),
+            recent_failures: self.recent_failures.clone(),
             ledger: self.ledger,
             sessions: self.sessions.0.len(),
         }
@@ -947,6 +936,7 @@ pub struct Status {
     pub cloud_busy: usize,
     pub inflight: usize,
     pub ejected: Vec<(ModelId, Millis)>,
+    pub recent_failures: VecDeque<CloudFault>,
     pub ledger: Ledger,
     pub sessions: usize,
 }
@@ -1033,7 +1023,7 @@ mod tests {
     }
 
     #[test]
-    fn failover_walks_the_plan_then_the_gpus_and_never_repeats_a_model() {
+    fn transient_failures_retry_once_then_walk_the_plan_without_global_ejection() {
         let mut c = Core::default();
         run(
             &mut c,
@@ -1046,10 +1036,32 @@ mod tests {
         );
         let fail = |cause| Input::Failed {
             id: RequestId::new(1),
+            seller: None,
             cause,
         };
+        let retry = run(&mut c, T0, fail(Cause::Status(503)));
+        let Effect::Dispatch {
+            dispatch:
+                Dispatch {
+                    attempt: Attempt::Cloud(route),
+                    ..
+                },
+            ..
+        } = &retry[0]
+        else {
+            panic!()
+        };
+        assert_eq!(route.model.as_str(), "gpt-6.2-sol");
+        assert_eq!(
+            route.ids().map(SellerId::as_str).collect::<Vec<_>>(),
+            ["s2", "s1"]
+        );
         assert_eq!(
             target(&run(&mut c, T0, fail(Cause::Status(503)))),
+            ["1:glm-5.4"]
+        );
+        assert_eq!(
+            target(&run(&mut c, T0, fail(Cause::Timeout))),
             ["1:glm-5.4"]
         );
         assert_eq!(
@@ -1067,8 +1079,8 @@ mod tests {
         assert!(!c.holds(RequestId::new(1)));
         assert_eq!(
             target(&run(&mut c, T0, arrive(2, "s", Lane::Auto))),
-            ["2:RTX 3090"],
-            "both models ejected, 5090 down"
+            ["2:gpt-6.2-sol"],
+            "new requests probe the best model immediately"
         );
     }
 
@@ -1092,6 +1104,7 @@ mod tests {
                 T0,
                 Input::Failed {
                     id: RequestId::new(1),
+                    seller: None,
                     cause: Cause::Stream
                 }
             )
@@ -1260,8 +1273,6 @@ mod tests {
             c.is_ejected(&kimi, T0.after(EJECT_MAX_MS - 1)),
             "a later success must not clear a fine"
         );
-        c.eject(T0, &kimi);
-        assert!(c.is_ejected(&kimi, T0.after(EJECT_MAX_MS - 1)));
         let next = run(&mut c, T0, arrive(2, "a", Lane::Auto));
         let Effect::Dispatch {
             dispatch:
@@ -1329,6 +1340,7 @@ mod tests {
             Input::Failed {
                 id: RequestId::new(2),
                 cause: Cause::Status(400),
+                seller: None,
             },
         );
         assert_eq!(target(&out), ["2:glm-5.4"]);
@@ -1338,6 +1350,7 @@ mod tests {
             Input::Failed {
                 id: RequestId::new(2),
                 cause: Cause::Status(402),
+                seller: None,
             },
         );
         assert_eq!(target(&out), ["2:RTX 5090"]);
@@ -1348,60 +1361,69 @@ mod tests {
     }
 
     #[test]
-    fn ejection_backs_off_and_resets_on_success() {
+    fn retry_cannot_reuse_a_quote_that_crossed_the_cap() {
         let mut c = Core::default();
-        let m = ModelId::try_from("glm-5.4").unwrap();
-        c.eject(T0, &m);
-        assert!(
-            c.is_ejected(&m, T0.after(EJECT_BASE_MS - 1))
-                && !c.is_ejected(&m, T0.after(EJECT_BASE_MS))
+        run(&mut c, T0, Input::Books(beat(&[("best", 55.0)])));
+        run(&mut c, T0, arrive(1, "s", Lane::Auto));
+        let now = T0.after(1);
+        let market = Market::new(
+            ModelId::try_from("best").unwrap(),
+            Score::try_from(55.0).unwrap(),
+            now,
+            &[offer("s1", 50_000), offer("s2", 50_001)],
+            &Speeds::new(),
+            now,
+        )
+        .unwrap();
+        run(
+            &mut c,
+            now,
+            Input::Books(Heartbeat::new(
+                now,
+                Score::try_from(24.0).unwrap(),
+                vec![market],
+            )),
         );
-        c.eject(T0, &m);
-        assert!(c.is_ejected(&m, T0.after(2 * EJECT_BASE_MS - 1)));
-        (0..30).for_each(|_| c.eject(T0, &m));
-        assert!(!c.is_ejected(&m, T0.after(EJECT_MAX_MS)));
-        c.eject(T0.after(3 * EJECT_MAX_MS), &m);
-        assert!(!c.is_ejected(&m, T0.after(3 * EJECT_MAX_MS + EJECT_BASE_MS)));
-        let n = ModelId::try_from("kimi-k3").unwrap();
-        c.eject(T0, &n);
-        let edge = T0.after(EJECT_BASE_MS + EJECT_MAX_MS);
-        c.eject(edge, &n);
-        assert!(
-            c.is_ejected(&n, edge.after(2 * EJECT_BASE_MS - 1)),
-            "a fault exactly at the reset horizon still escalates"
+        let fail = || Input::Failed {
+            id: RequestId::new(1),
+            cause: Cause::Status(503),
+            seller: None,
+        };
+        let retry = run(&mut c, now, fail());
+        let Effect::Dispatch {
+            dispatch:
+                Dispatch {
+                    attempt: Attempt::Cloud(route),
+                    ..
+                },
+            ..
+        } = &retry[0]
+        else {
+            panic!()
+        };
+        assert_eq!(route.output, CAP);
+        assert_eq!(
+            route.ids().map(SellerId::as_str).collect::<Vec<_>>(),
+            ["s1"]
         );
+        assert_eq!(target(&run(&mut c, now, fail())), ["1:RTX 5090"]);
+        assert!(c.status(now).ejected.is_empty());
     }
 
     #[test]
-    fn penalty_tables_stay_bounded_without_losing_known_models() {
+    fn overcharge_table_is_bounded_and_expires() {
         let mut c = Core::default();
-        let names: Vec<ModelId> = (0..MAX_PENALTIES)
-            .map(|i| ModelId::try_from(format!("m{i}").as_str()).unwrap())
-            .collect();
-        for (i, m) in names.iter().enumerate() {
-            c.eject(T0.after(i as i64), m);
+        for i in 0..=MAX_PENALTIES {
+            c.fine(
+                T0.after(i as i64),
+                &ModelId::try_from(format!("m{i}")).unwrap(),
+            );
         }
-        let late = ModelId::try_from("late").unwrap();
-        c.eject(T0, &late);
-        assert!(!c.is_ejected(&late, T0));
-        c.eject(T0, &names[0]);
-        assert!(c.is_ejected(&names[0], T0.after(2 * EJECT_BASE_MS - 1)));
-        c.fine(T0, &names[0]);
-        assert!(
-            c.is_ejected(&names[1], T0),
-            "fining a listed model evicts nobody"
-        );
-        c.fine(T0, &late);
-        assert!(c.is_ejected(&late, T0.after(EJECT_MAX_MS - 1)));
-        assert!(!c.is_ejected(&names[1], T0), "the soonest fault makes room");
         c.check().unwrap();
-        c.eject(T0.after(EJECT_MAX_MS - 1), &late);
-        assert!(!c.is_ejected(&late, T0.after(EJECT_MAX_MS)));
-        c.eject(T0.after(EJECT_MAX_MS), &late);
-        assert!(
-            c.is_ejected(&late, T0.after(EJECT_MAX_MS + EJECT_BASE_MS)),
-            "a fault after the fine lapses escalates from it"
-        );
+        assert!(!c.is_ejected(&ModelId::try_from("m0").unwrap(), T0));
+        let m = ModelId::try_from("m1").unwrap();
+        assert!(c.is_ejected(&m, T0.after(EJECT_MAX_MS)));
+        assert!(!c.is_ejected(&m, T0.after(EJECT_MAX_MS + 1)));
     }
 
     #[test]
@@ -1459,6 +1481,7 @@ mod tests {
             Input::Failed {
                 id: RequestId::new(1),
                 cause: Cause::Stream,
+                seller: None,
             },
         );
         assert_eq!(target(&out), ["1:glm-5.4"]);
@@ -1578,6 +1601,7 @@ mod tests {
         let mut c = Core::default();
         let local = |i: u64| arrive(i, &format!("s{i}"), Lane::Local);
         let connect = |i: u64| Input::Failed {
+            seller: None,
             id: RequestId::new(i),
             cause: Cause::Connect,
         };
@@ -1789,7 +1813,7 @@ mod tests {
     }
 
     #[test]
-    fn precommit_errors_advance_without_repeating_or_pausing_other_chats() {
+    fn only_transient_errors_retry_and_no_fault_pauses_other_chats() {
         for code in [401, 402, 403, 404, 408, 429, 500, 503] {
             let mut c = Core::default();
             run(
@@ -1804,6 +1828,15 @@ mod tests {
             let key_scoped = matches!(code, 401 | 402 | 403 | 429);
             let expected: &[&str] = if key_scoped {
                 &["1:RTX 5090"]
+            } else if matches!(code, 408 | 500 | 503) {
+                &[
+                    "1:best",
+                    "1:next",
+                    "1:next",
+                    "1:third",
+                    "1:third",
+                    "1:RTX 5090",
+                ]
             } else {
                 &["1:next", "1:third", "1:RTX 5090"]
             };
@@ -1814,50 +1847,47 @@ mod tests {
                     Input::Failed {
                         id: RequestId::new(1),
                         cause: Cause::Status(code),
+                        seller: None,
                     },
                 );
                 assert_eq!(target(&effect), [expected], "{code}");
             }
-            if key_scoped {
-                assert_eq!(
-                    target(&run(&mut c, T0, arrive(2, "b", Lane::Auto))),
-                    ["2:best"]
-                );
-            }
+            assert_eq!(
+                target(&run(&mut c, T0, arrive(2, "b", Lane::Auto))),
+                ["2:best"]
+            );
+            assert!(c.status(T0).ejected.is_empty());
         }
     }
 
     #[test]
-    fn a_successful_parallel_reply_wakes_cloud_waiters_immediately() {
+    fn repeated_outages_keep_probing_without_growing_fault_history() {
         let mut c = Core::default();
         run(&mut c, T0, Input::Books(beat(&[("best", 55.0)])));
-        for n in 1..=8 {
-            run(&mut c, T0, arrive(n, "", Lane::Local));
+        for i in 1..=20 {
+            let id = RequestId::new(i);
+            assert_eq!(
+                target(&run(&mut c, T0, arrive(i, "", Lane::Auto))),
+                [format!("{i}:best")]
+            );
+            let failure = || Input::Failed {
+                id,
+                cause: Cause::Timeout,
+                seller: SellerId::try_from("s2").ok(),
+            };
+            assert_eq!(target(&run(&mut c, T0, failure())), [format!("{i}:best")]);
+            assert_eq!(
+                target(&run(&mut c, T0, failure())),
+                [format!("{i}:RTX 5090")]
+            );
+            run(&mut c, T0, Input::Cancelled { id });
         }
-        for n in 9..=10 {
-            run(&mut c, T0, arrive(n, "", Lane::Auto));
-        }
-        assert!(
-            run(
-                &mut c,
-                T0,
-                Input::Failed {
-                    id: RequestId::new(9),
-                    cause: Cause::Timeout
-                }
-            )
-            .is_empty()
-        );
-        assert!(run(&mut c, T0, arrive(11, "", Lane::Auto)).is_empty());
-        let woke = run(
-            &mut c,
-            T0,
-            Input::Committed {
-                id: RequestId::new(10),
-                seller: None,
-            },
-        );
-        assert_eq!(target(&woke), ["11:best"]);
+        let status = c.status(T0);
+        assert!(status.ejected.is_empty());
+        assert_eq!(status.recent_failures.len(), RECENT_FAILURES);
+        let fault = status.recent_failures.back().unwrap();
+        assert_eq!(fault.seller.as_ref().unwrap().as_str(), "s2");
+        assert_eq!(fault.first_choice.as_ref().unwrap().as_str(), "s1");
     }
 
     #[test]
@@ -2027,7 +2057,7 @@ mod tests {
             broken(|c| {
                 for i in 0..=MAX_PENALTIES {
                     let m = ModelId::try_from(format!("e{i}").as_str()).unwrap();
-                    c.ejected.insert(m, Strike::default());
+                    c.ejected.insert(m, T0);
                 }
             }),
             Err(Violation::Bounds)
@@ -2091,6 +2121,7 @@ mod tests {
             Input::Failed {
                 id: RequestId::new(0),
                 cause: Cause::Timeout,
+                seller: None,
             },
         );
         let back = failed_at.after(GPU_DOWN_MS);

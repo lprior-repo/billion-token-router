@@ -195,7 +195,12 @@ type Bill = (Option<SellerId>, Usage);
 
 enum Outcome {
     Committed(Committed),
-    Failed(Cause, Option<(StatusCode, Bytes)>, Option<Bill>),
+    Failed(
+        Cause,
+        Option<(StatusCode, Bytes)>,
+        Option<Bill>,
+        Option<SellerId>,
+    ),
 }
 
 fn attributed(attempt: &Attempt, seller: Option<SellerId>) -> Option<SellerId> {
@@ -218,7 +223,8 @@ fn failed(failure: Failure, seller: Option<SellerId>) -> Outcome {
     let detail = failure
         .detail
         .and_then(|(status, body)| Some((StatusCode::from_u16(status).ok()?, Bytes::from(body))));
-    Outcome::Failed(failure.cause, detail, failure.bill.map(|u| (seller, u)))
+    let bill = failure.bill.map(|u| (seller.clone(), u));
+    Outcome::Failed(failure.cause, detail, bill, seller)
 }
 
 // The shell only moves bytes and keeps the timer the exchange names.
@@ -247,7 +253,7 @@ async fn attempt<U: Upstream>(
         Err(event) => {
             return match exchange.feed(event) {
                 Step::Fail(failure) => failed(failure, None),
-                _ => Outcome::Failed(Cause::Stream, None, None),
+                _ => Outcome::Failed(Cause::Stream, None, None, None),
             };
         }
     };
@@ -260,7 +266,7 @@ async fn attempt<U: Upstream>(
     let mut armed = None;
     loop {
         let Some(timer) = exchange.timer() else {
-            return Outcome::Failed(Cause::Stream, None, None);
+            return Outcome::Failed(Cause::Stream, None, None, None);
         };
         if armed != Some(timer) {
             let deadline = tokio::time::Instant::now() + wait(timer.clock, dispatch, tuning);
@@ -293,7 +299,9 @@ async fn attempt<U: Upstream>(
                 });
             }
             Step::Fail(failure) => return failed(failure, reply.seller),
-            Step::Relay | Step::Finish(_) => return Outcome::Failed(Cause::Stream, None, None),
+            Step::Relay | Step::Finish(_) => {
+                return Outcome::Failed(Cause::Stream, None, None, None);
+            }
         }
     }
 }
@@ -545,12 +553,12 @@ async fn chat<U: Upstream>(
         };
         match attempt(&shell.hub, &body, &dispatch, &headers, &shell.tuning).await {
             Outcome::Committed(up) => return respond(lease, &dispatch, up, &shell.tuning),
-            Outcome::Failed(cause, detail, bill) => {
+            Outcome::Failed(cause, detail, bill, seller) => {
                 last = detail.or(last);
                 if let Some((seller, usage)) = bill {
                     shell.hub.apply(Input::Billed { id, seller, usage });
                 }
-                shell.hub.apply(Input::Failed { id, cause });
+                shell.hub.apply(Input::Failed { id, cause, seller });
             }
         }
     }
