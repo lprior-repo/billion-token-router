@@ -457,15 +457,7 @@ impl World {
         };
         let first = order.into_iter().find(|&x| self.usable(l, x));
         assert_eq!(first, Some(g), "gpu preference ignored");
-        if l.lane == Lane::Auto
-            && self.pristine
-            && l.tried.is_empty()
-            && l.session
-                .as_ref()
-                .and_then(|s| self.affinity.get(s))
-                .and_then(|a| a.gpu)
-                .is_none()
-        {
+        if l.lane == Lane::Auto && self.pristine && l.tried.is_empty() {
             assert!(
                 self.beat
                     .as_ref()
@@ -649,19 +641,13 @@ impl World {
             let a = self.affinity.entry(s).or_default();
             match d.attempt {
                 Attempt::Cloud(r) => {
-                    a.gpu = None;
                     if a.model.as_ref() != Some(&r.model) {
                         a.seller = None;
                     }
                     a.model = Some(r.model.clone());
                     a.seller = kept.or(a.seller.take());
                 }
-                Attempt::Local(g) => {
-                    *a = Affinity {
-                        gpu: Some(g),
-                        ..Default::default()
-                    }
-                }
+                Attempt::Local(g) => a.gpu = Some(g),
             }
         }
         self.step(Input::Committed { id, seller });

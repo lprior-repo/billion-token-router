@@ -171,13 +171,15 @@ pub struct Card {
 #[derive(Debug, Clone, Default)]
 struct Affinity {
     target: Option<CacheTarget>,
+    // A temporary local answer must not displace a session's cloud cache.
+    fallback_gpu: Option<Gpu>,
     stamp: u64,
 }
 
 #[derive(Debug, Clone)]
 enum CacheTarget {
     Cloud(ModelId, Option<SellerId>),
-    Local(Gpu),
+    Pinned(Gpu),
 }
 
 #[derive(Debug, Default)]
@@ -325,12 +327,9 @@ impl Core {
         if let Lane::Pinned(gpu) = req.lane {
             return self.available(now, req, gpu).then_some(Attempt::Local(gpu));
         }
-        let cached = self
-            .sessions
-            .get(req.session.as_ref())
-            .and_then(|a| a.target.as_ref());
-        match cached {
-            Some(CacheTarget::Local(g)) if self.usable(now, req, *g) => {
+        let cached = self.sessions.get(req.session.as_ref());
+        match cached.and_then(|a| a.target.as_ref()) {
+            Some(CacheTarget::Pinned(g)) if self.usable(now, req, *g) => {
                 // A full card is not a failed card. Wait for its cache.
                 return self.available(now, req, *g).then_some(Attempt::Local(*g));
             }
@@ -347,19 +346,25 @@ impl Core {
                 {
                     let preferred = seller.as_ref().filter(|s| route.ids().next() != Some(*s));
                     let selected = preferred
-                        .and_then(|s| market.route(|_| false, Some(s)))
+                        .and_then(|s| market.route(Some(s)))
                         .map_or_else(|| Arc::clone(route), Arc::new);
                     return Some(Attempt::Cloud(selected));
                 }
             }
             _ => (),
         }
-        self.next_route(now, req).map(Attempt::Cloud).or_else(|| {
-            Gpu::ALL
-                .into_iter()
-                .find(|&g| self.available(now, req, g))
-                .map(Attempt::Local)
-        })
+        if let Some(route) = self.next_route(now, req) {
+            return Some(Attempt::Cloud(route));
+        }
+        if let Some(g) = cached.and_then(|a| a.fallback_gpu)
+            && self.usable(now, req, g)
+        {
+            return self.available(now, req, g).then_some(Attempt::Local(g));
+        }
+        Gpu::ALL
+            .into_iter()
+            .find(|&g| self.available(now, req, g))
+            .map(Attempt::Local)
     }
 
     fn advance(&mut self, now: Millis, id: RequestId, out: &mut Vec<Effect>) {
@@ -612,7 +617,13 @@ impl Core {
                         };
                         CacheTarget::Cloud(route.model.clone(), seller.clone().or(previous))
                     }
-                    Attempt::Local(g) => CacheTarget::Local(*g),
+                    Attempt::Local(g) if matches!(req.lane, Lane::Pinned(_)) => {
+                        CacheTarget::Pinned(*g)
+                    }
+                    Attempt::Local(g) => {
+                        a.fallback_gpu = Some(*g);
+                        return;
+                    }
                 });
             });
         }
@@ -1464,6 +1475,42 @@ mod tests {
     }
 
     #[test]
+    fn auto_recovers_from_local_without_losing_cloud_or_gpu_affinity() {
+        let mut c = Core::default();
+        for i in 1..=4 {
+            run(&mut c, T0, arrive(i, "", Lane::Local));
+        }
+        let flash = ("deepseek-v4.1-flash-1017", 31.22);
+        let fable = ("claude-fable-5.2", 61.62);
+        let mut turn = |n, models: &[(&str, f64)], expected: &str| {
+            run(&mut c, T0, Input::Books(beat(models)));
+            let id = RequestId::new(n);
+            assert_eq!(
+                target(&run(&mut c, T0, arrive(n, "cache", Lane::Auto))),
+                [format!("{n}:{expected}")]
+            );
+            run(&mut c, T0, Input::Committed { id, seller: None });
+            run(&mut c, T0, Input::Finished { id, usage: None });
+        };
+        turn(5, &[], "RTX 3090");
+        turn(6, &[flash], flash.0);
+        turn(7, &[], "RTX 3090");
+        turn(8, &[flash, fable], flash.0);
+        run(
+            &mut c,
+            T0,
+            Input::Cancelled {
+                id: RequestId::new(1),
+            },
+        );
+        run(&mut c, T0, Input::Books(beat(&[])));
+        assert_eq!(
+            target(&run(&mut c, T0, arrive(9, "cache", Lane::Auto))),
+            ["9:RTX 3090"]
+        );
+    }
+
+    #[test]
     fn fresh_sessions_choose_quality_and_cached_sessions_only_move_when_required() {
         let mut c = Core::default();
         let luna = ("gpt-6-luna", 24.38);
@@ -1748,8 +1795,7 @@ mod tests {
     fn sessions_forget_the_least_recent_first() {
         let mut s = Sessions::default();
         let id = |i: usize| SessionId::try_from(format!("s{i}")).unwrap();
-        (0..MAX_SESSIONS)
-            .for_each(|i| s.touch(id(i), |a| a.target = Some(CacheTarget::Local(Gpu::Rtx3090))));
+        (0..MAX_SESSIONS).for_each(|i| s.touch(id(i), |a| a.fallback_gpu = Some(Gpu::Rtx3090)));
         s.touch(id(0), |_| ());
         s.touch(id(MAX_SESSIONS), |_| ());
         assert_eq!(s.map.len(), MAX_SESSIONS);

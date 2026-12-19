@@ -226,7 +226,7 @@ fn book_benches(c: &mut Criterion) {
     let affinity = SellerId::try_from("seller-3").unwrap();
     g.throughput(Throughput::Elements(1));
     g.bench_function("route", |b| {
-        b.iter(|| black_box(market.route(|_| false, Some(&affinity))))
+        b.iter(|| black_box(market.route(Some(&affinity))))
     });
     g.finish();
 }
@@ -234,12 +234,7 @@ fn book_benches(c: &mut Criterion) {
 fn wire_benches(c: &mut Criterion) {
     let body = chat_body(300);
     let beat = heartbeat();
-    let route = beat
-        .candidates(NOW)
-        .next()
-        .unwrap()
-        .route(|_| false, None)
-        .unwrap();
+    let route = beat.candidates(NOW).next().unwrap().route(None).unwrap();
     let dispatch = ai_deals_core::core::Dispatch {
         attempt: ai_deals_core::core::Attempt::Cloud(route.into()),
         max_tokens: Tokens::new(16_384),

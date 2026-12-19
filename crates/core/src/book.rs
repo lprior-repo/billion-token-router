@@ -282,11 +282,7 @@ impl Market {
             })
     }
 
-    pub fn route(
-        &self,
-        blocked: impl Fn(&SellerId) -> bool,
-        affinity: Option<&SellerId>,
-    ) -> Option<Route> {
+    pub fn route(&self, affinity: Option<&SellerId>) -> Option<Route> {
         // A single gateway discount must exclude every expensive ask while
         // still admitting at least one in-budget ask from each selected seller.
         let preferred = affinity.and_then(|id| self.sellers.iter().find(|s| s.id == *id));
@@ -295,9 +291,6 @@ impl Market {
         let mut ceiling = Floor::MAX;
         let mut chosen: ArrayVec<&Seller, MAX_SELLERS> = ArrayVec::new();
         for seller in preferred.into_iter().chain(others) {
-            if blocked(&seller.id) {
-                continue;
-            }
             let Some(required) = seller.required_floor() else {
                 continue;
             };
@@ -409,7 +402,7 @@ impl Heartbeat {
             .iter()
             .enumerate()
             .filter_map(|(i, m)| {
-                let route = m.route(|_| false, None)?;
+                let route = m.route(None)?;
                 Some((i, Arc::new(route)))
             })
             .collect();
@@ -554,14 +547,14 @@ mod tests {
                 &[offer("ih", 2_000, 10_000), offer("ih", risk, 50_001)],
                 &Speeds::new(),
             );
-            let r = m.route(|_| false, None).unwrap();
+            let r = m.route(None).unwrap();
             assert_eq!((r.floor.get(), r.output), (expected, Micro::new(10_000)));
         }
         let m = market(
             &[offer("ih", 12_000, 50_000), offer("ih", 11_000, 50_001)],
             &Speeds::new(),
         );
-        assert!(m.route(|_| false, None).is_none());
+        assert!(m.route(None).is_none());
     }
 
     #[test]
@@ -571,12 +564,12 @@ mod tests {
             &Speeds::new(),
         );
         assert_eq!(m.sellers[0].exposure, Exposure::Upto(30));
-        assert_eq!(m.route(|_| false, None).unwrap().floor, Floor::ROUTE);
+        assert_eq!(m.route(None).unwrap().floor, Floor::ROUTE);
         let m = market(
             &[offer("ih", 210, 1_050), offer("ih", 20_000, 160_000)],
             &Speeds::new(),
         );
-        assert_eq!(m.route(|_| false, None).unwrap().floor.get(), 81);
+        assert_eq!(m.route(None).unwrap().floor.get(), 81);
         let m = market(
             &[offer("ih", 210, 1_050), offer("ih", 20_001, 160_000)],
             &Speeds::new(),
@@ -629,7 +622,7 @@ mod tests {
             &[offer("a", 100, 1_000), offer("b", 300, 1_000)],
             &Speeds::new(),
         )
-        .route(|_| false, None)
+        .route(None)
         .unwrap();
         assert_eq!(r.input_of(Some(&seller("b"))), Micro::new(300));
         assert_eq!(r.input_of(Some(&seller("a"))), Micro::new(100));
@@ -652,17 +645,12 @@ mod tests {
             ],
             &speeds,
         );
-        assert_eq!(
-            ids(&m.route(|_| false, None).unwrap()),
-            ["fast", "slow", "cheap"]
-        );
-        let r = m
-            .route(|s| s.as_str() == "fast", Some(&seller("cheap")))
-            .unwrap();
-        assert_eq!(ids(&r), ["cheap", "slow"]);
+        assert_eq!(ids(&m.route(None).unwrap()), ["fast", "slow", "cheap"]);
+        let r = m.route(Some(&seller("cheap"))).unwrap();
+        assert_eq!(ids(&r), ["cheap", "fast", "slow"]);
         assert_eq!(
             (r.max_input(), r.output),
-            (Micro::new(100), Micro::new(100))
+            (Micro::new(100), Micro::new(900))
         );
     }
 
@@ -677,9 +665,9 @@ mod tests {
             ],
             &Speeds::new(),
         );
-        let r = m.route(|_| false, None).unwrap();
+        let r = m.route(None).unwrap();
         assert_eq!((ids(&r), r.floor.get()), (vec!["a"], 98));
-        let cached = m.route(|_| false, Some(&seller("c"))).unwrap();
+        let cached = m.route(Some(&seller("c"))).unwrap();
         assert_eq!((ids(&cached), cached.floor.get()), (vec!["c", "b"], 80));
     }
 
@@ -690,7 +678,7 @@ mod tests {
             .collect();
         assert_eq!(
             market(&offers, &Speeds::new())
-                .route(|_| false, None)
+                .route(None)
                 .unwrap()
                 .sellers
                 .len(),

@@ -27,7 +27,7 @@ fuzz_target!(|data| {
                 CAP.get()
             );
         }
-        if let Some(open) = market.route(|_| false, None) {
+        if let Some(open) = market.route(None) {
             assert!(
                 open.output <= CAP,
                 "route output {} exceeds CAP {}",
@@ -47,22 +47,18 @@ fuzz_target!(|data| {
             }
             if let Some(first) = market.sellers.first() {
                 let pinned = market
-                    .route(|_| false, Some(&first.id))
+                    .route(Some(&first.id))
                     .expect("affinity route missing");
                 assert!(pinned.output <= CAP);
                 assert_eq!(pinned.sellers.len(), open.sellers.len());
                 assert_eq!(pinned.sellers[0].id, first.id, "affinity seller must lead");
             }
         } else {
-            assert!(market.sellers.is_empty() || market.route(|_| true, None).is_none());
+            assert!(market.sellers.is_empty());
         }
-        assert!(
-            market.route(|_| true, None).is_none(),
-            "fully blocked market must not route"
-        );
         let beat = Heartbeat::new(now, Score::try_from(1.0).unwrap(), vec![market.clone()]);
         for candidate in beat.candidates(now) {
-            if let Some(route) = candidate.route(|_| false, None) {
+            if let Some(route) = candidate.route(None) {
                 assert!(route.output <= CAP);
             }
         }

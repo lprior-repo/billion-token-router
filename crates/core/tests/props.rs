@@ -426,17 +426,12 @@ proptest! {
     }
 
     #[test]
-    fn route_respects_cap_floor_exposure_blocks_and_affinity(
+    fn route_respects_cap_floor_exposure_and_affinity(
         market in market(),
-        blocked in collection::vec(name(), 0..4),
         affinity in of(name()),
     ) {
-        let blocked: BTreeMap<SellerId, ()> = blocked
-            .iter()
-            .filter_map(|s| SellerId::try_from(s.as_str()).ok().map(|id| (id, ())))
-            .collect();
         let affinity_id = affinity.as_ref().and_then(|s| SellerId::try_from(s.as_str()).ok());
-        let route = market.route(|id| blocked.contains_key(id), affinity_id.as_ref());
+        let route = market.route(affinity_id.as_ref());
         let Some(route) = route else { return Ok(()) };
         prop_assert!(!route.sellers.is_empty());
         prop_assert!(route.sellers.len() <= MAX_SELLERS);
@@ -447,7 +442,6 @@ proptest! {
         let mut chosen: Vec<&Seller> = Vec::new();
         for pick in &route.sellers {
             let id = &pick.id;
-            prop_assert!(!blocked.contains_key(id));
             prop_assert!(unique.insert(id.clone()));
             let seller = market.sellers.iter().find(|s| &s.id == id).unwrap();
             chosen.push(seller);
