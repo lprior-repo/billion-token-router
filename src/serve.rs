@@ -282,7 +282,7 @@ async fn capped(
 
 async fn attempt<U: Upstream>(
     hub: &Hub<U>,
-    body: &Request,
+    body: &Request<'_>,
     dispatch: &Dispatch,
     headers: &HeaderMap,
     tuning: &Tuning,
@@ -608,7 +608,6 @@ async fn chat<U: Upstream>(
         arrival.lane = Lane::Pinned(gpu);
     }
     let context = arrival.context;
-    drop(raw);
     shell.hub.with(|l| {
         l.inbox.insert(id, tx);
         l.step(now(), Input::Arrive(arrival));

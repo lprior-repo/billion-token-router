@@ -5,7 +5,7 @@ use crate::{
 };
 use memchr::memchr;
 use serde::{Deserialize, de::IgnoredAny};
-use std::{borrow::Cow, fmt::Write as _};
+use std::{borrow::Cow, io::Write as _};
 
 pub const MAX_BODY: usize = 64 * 1024 * 1024;
 pub const PRECOMMIT_LIMIT: usize = 256 * 1024;
@@ -43,9 +43,16 @@ pub enum BodyError {
     Escape(usize),
 }
 
-#[derive(Debug, Clone)]
-pub struct Body {
-    shared: Vec<u8>,
+#[derive(Debug)]
+struct Field<'a> {
+    key: Cow<'a, str>,
+    raw: Cow<'a, str>,
+}
+
+#[derive(Debug)]
+pub struct Body<'a> {
+    shared: Vec<Field<'a>>,
+    shared_len: usize,
     kwargs: Vec<u8>,
     pub stream: bool,
     pub lane: Lane,
@@ -96,15 +103,26 @@ pub fn mend_escapes(json: &[u8]) -> Result<Cow<'_, [u8]>, BodyError> {
     Ok(mended.map_or(Cow::Borrowed(json), Cow::Owned))
 }
 
-impl Body {
-    pub fn parse(json: &[u8]) -> Result<Self, BodyError> {
+impl<'a> Body<'a> {
+    pub fn parse(json: &'a [u8]) -> Result<Self, BodyError> {
         if json.len() > MAX_BODY {
             return Err(BodyError::Oversized);
         }
-        let json = mend_escapes(json)?;
-        let json = json.as_ref();
+        // Borrow the conversation until dispatch. Only repaired input has a
+        // temporary backing buffer whose retained fields must be owned.
+        match mend_escapes(json)? {
+            Cow::Borrowed(bytes) => Self::fields(bytes, |s| s),
+            Cow::Owned(bytes) => Self::fields(&bytes, |s| Cow::Owned(s.into_owned())),
+        }
+    }
+
+    fn fields<'src>(
+        json: &'src [u8],
+        retain: impl Fn(Cow<'src, str>) -> Cow<'a, str>,
+    ) -> Result<Self, BodyError> {
         let mut body = Body {
-            shared: Vec::with_capacity(json.len()),
+            shared: Vec::new(),
+            shared_len: 0,
             kwargs: Vec::new(),
             stream: false,
             lane: Lane::Auto,
@@ -117,6 +135,13 @@ impl Body {
             }
             let (key, value) = field.map_err(|e| BodyError::Json(e.to_string()))?;
             body.take(&key, value.as_raw_str())?;
+            if !CONTROLS.contains(&key.as_ref()) {
+                body.shared_len += key.len() + value.as_raw_str().len() + 4;
+                body.shared.push(Field {
+                    key: retain(key),
+                    raw: retain(value.as_raw_cow()),
+                });
+            }
         }
         Ok(body)
     }
@@ -149,20 +174,13 @@ impl Body {
             }
             _ => (),
         }
-        if !CONTROLS.contains(&key) {
-            self.shared.push(b',');
-            write_str(&mut self.shared, key);
-            self.shared.push(b':');
-            self.shared.extend_from_slice(raw.as_bytes());
-        }
         Ok(())
     }
 
     pub fn render(&self, dispatch: &Dispatch, out: &mut Vec<u8>) {
         out.clear();
-        out.reserve(self.shared.len() + 512);
-        out.extend_from_slice(b"{\"max_tokens\":");
-        push_display(out, dispatch.max_tokens.get());
+        out.reserve(self.shared_len + self.kwargs.len() + 512);
+        let _ = write!(out, "{{\"max_tokens\":{}", dispatch.max_tokens.get());
         if self.stream {
             out.extend_from_slice(br#","stream_options":{"include_usage":true}"#);
         }
@@ -170,7 +188,12 @@ impl Body {
             Attempt::Cloud(route) => self.cloud(route, out),
             Attempt::Local(gpu) => self.local(gpu.effort(), out),
         }
-        out.extend_from_slice(&self.shared);
+        for field in &self.shared {
+            out.push(b',');
+            write_str(out, &field.key);
+            out.push(b':');
+            out.extend_from_slice(field.raw.as_bytes());
+        }
         out.push(b'}');
     }
 
@@ -221,13 +244,6 @@ impl Body {
 fn write_str(out: &mut Vec<u8>, s: &str) {
     if serde_json::to_writer(&mut *out, s).is_err() {
         out.extend_from_slice(b"\"\"");
-    }
-}
-
-fn push_display(out: &mut Vec<u8>, n: u32) {
-    let mut s = String::with_capacity(10);
-    if write!(s, "{n}").is_ok() {
-        out.extend_from_slice(s.as_bytes());
     }
 }
 
@@ -433,7 +449,7 @@ mod tests {
         }
     }
 
-    fn render(body: &Body, attempt: Attempt) -> serde_json::Value {
+    fn render(body: &Body<'_>, attempt: Attempt) -> serde_json::Value {
         let mut out = Vec::new();
         body.render(
             &Dispatch {
@@ -520,6 +536,22 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn repaired_fields_survive_redispatch_without_rewriting_json_numbers() {
+        let body = Body::parse(br#"{"m\u0065ssages":["\ud800"],"score":1.50}"#).unwrap();
+        let mut out = Vec::new();
+        for attempt in [Attempt::Cloud(route().into()), Attempt::Local(Gpu::Rtx5090)] {
+            body.render(
+                &Dispatch {
+                    attempt,
+                    max_tokens: Tokens::new(8),
+                },
+                &mut out,
+            );
+            assert!(out.ends_with(br#","messages":["\ufffd"],"score":1.50}"#));
+        }
     }
 
     #[test]

@@ -47,7 +47,7 @@ pub(crate) fn session(headers: &HeaderMap) -> Option<SessionId> {
     SessionId::try_from(header_str(headers, "x-ai-deals-session")?).ok()
 }
 
-pub fn arrival(id: RequestId, headers: &HeaderMap, body: &Request, len: usize) -> Arrival {
+pub fn arrival(id: RequestId, headers: &HeaderMap, body: &Request<'_>, len: usize) -> Arrival {
     let context = header_str(headers, "x-ai-deals-context")
         .and_then(|v| v.trim().parse::<u32>().ok())
         .map_or_else(|| estimate_context(len), Tokens::new);
