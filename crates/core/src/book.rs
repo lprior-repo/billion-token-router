@@ -456,7 +456,7 @@ mod tests {
         let mut dead = offer("c", 0, 0);
         dead.healthy = false;
         let m = market(
-            &[offer("a", 0, 10_000), offer("b", 0, 10_001), dead],
+            &[offer("a", 0, 50_000), offer("b", 0, 50_001), dead],
             &Speeds::new(),
         );
         assert_eq!(
@@ -474,21 +474,21 @@ mod tests {
         assert_eq!(m.sellers[0].exposure, Exposure::Upto(30));
         assert_eq!(m.route(|_| false, None).unwrap().floor, Floor::MAX);
         let m = market(
-            &[offer("ih", 210, 1_050), offer("ih", 900, 12_000)],
+            &[offer("ih", 210, 1_050), offer("ih", 900, 60_000)],
             &Speeds::new(),
         );
         assert!(
             m.sellers.is_empty(),
             "a 99%-off-input pricey ask is admitted at min99"
         );
-        let mut sick = offer("ih", 900, 12_000);
+        let mut sick = offer("ih", 900, 60_000);
         sick.healthy = false;
         assert!(
             market(&[offer("ih", 210, 1_050), sick], &Speeds::new())
                 .sellers
                 .is_empty()
         );
-        let mut unknown = offer("ih", 900, 12_000);
+        let mut unknown = offer("ih", 900, 60_000);
         unknown.direct_input_per_1m = None;
         assert!(
             market(&[offer("ih", 210, 1_050), unknown], &Speeds::new())
@@ -563,7 +563,7 @@ mod tests {
             &[
                 offer("a", 500, 2_000),
                 offer("b", 2_500, 3_000),
-                offer("a", 3_000, 20_000),
+                offer("a", 3_000, 60_000),
                 offer("c", 4_000, 4_000),
             ],
             &Speeds::new(),

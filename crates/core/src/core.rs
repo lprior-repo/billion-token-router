@@ -1024,7 +1024,7 @@ mod tests {
         let usage = Usage {
             prompt: Tokens::new(1_000_000),
             completion: Tokens::new(1_000_000),
-            charged: Some(Spend::new(10_102)),
+            charged: Some(Spend::new(50_102)),
         };
         let out = run(
             &mut c,
@@ -1064,7 +1064,7 @@ mod tests {
         assert_eq!(r.model.as_str(), "glm-5.4");
         assert_eq!(r.ids().map(SellerId::as_str).collect::<Vec<_>>(), ["s2"]);
         let fine = Usage {
-            charged: Some(Spend::new(10_101)),
+            charged: Some(Spend::new(50_101)),
             ..usage
         };
         run(

@@ -174,7 +174,7 @@ pub fn render(s: &Status, at: Millis) -> String {
     if s.plan.is_empty() {
         let _ = writeln!(
             out,
-            "Cloud: nothing smarter than local under $0.01/M output → GPUs"
+            "Cloud: nothing smarter than local under $0.05/M output → GPUs"
         );
     }
     for (i, r) in s.plan.iter().enumerate() {
