@@ -346,19 +346,18 @@ fuzz_target!(|data| {
                         );
                         tried[slot].push(route.model.clone());
                         assert!(!status.ejected.iter().any(|(m, _)| *m == route.model));
-                        assert!(
-                            route
-                                .ids()
-                                .all(|s| !status.blocked.iter().any(|(b, _)| b == s))
-                        );
+                        assert!(route.floor.get() >= 80);
                     }
                     assert!(dispatch.max_tokens.get() >= 1);
                 }
-                Effect::Overcharge { model, seller, .. } => {
+                Effect::Overcharge {
+                    model,
+                    charged,
+                    limit,
+                    ..
+                } => {
                     assert!(status.ejected.iter().any(|(m, _)| m == model));
-                    if let Some(seller) = seller {
-                        assert!(status.blocked.iter().any(|(b, _)| b == seller));
-                    }
+                    assert!(charged > limit);
                 }
                 Effect::Reject { .. } => {}
             }

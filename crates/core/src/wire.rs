@@ -459,7 +459,7 @@ mod tests {
             (true, Lane::Auto, Some(Tokens::new(99)))
         );
         assert_eq!(
-            render(&body, Attempt::Cloud(route())),
+            render(&body, Attempt::Cloud(route().into())),
             serde_json::json!({"model":"glm-5.4","messages":[{"role":"user","content":"hi \"there\""}],
                 "stream":true,"stream_options":{"include_usage":true},"max_tokens":500,
                 "reasoning_effort":"max","provider":["a","b"],"provider_order":["a","b"],

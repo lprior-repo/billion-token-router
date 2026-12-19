@@ -83,12 +83,11 @@ impl SpeedCache {
             .collect()
     }
 
-    fn cached(&self, model: &str, at: Millis) -> Speeds {
+    fn cached(&self, model: &str, at: Millis) -> Option<&Speeds> {
         self.0
             .get(model)
             .filter(|(t, _)| at.since(*t) < SPEED_TTL_MS * 3)
-            .map(|(_, s)| s.clone())
-            .unwrap_or_default()
+            .map(|(_, s)| s)
     }
 
     async fn refresh(
@@ -117,11 +116,11 @@ async fn market(
     http: &reqwest::Client,
     model: ModelId,
     score: Score,
-    speeds: Speeds,
+    speeds: &Speeds,
     base: &str,
 ) -> Result<Market> {
     let page = get(http, &format!("{base}/api/markets/{model}")).await?;
-    Ok(Market::parse(model, score, &page, &speeds, now())?)
+    Ok(Market::parse(model, score, &page, speeds, now())?)
 }
 
 pub async fn poll(
@@ -155,11 +154,11 @@ pub async fn poll(
     let wanted = wanted_targets(&scores, local, models.iter().copied());
     let models = wanted.iter().map(|(m, _)| m.as_str()).collect();
     cache.refresh(http, at, base, &models).await;
+    let empty = Speeds::new();
     let books = join_all(wanted.into_iter().map(|(model, score)| {
-        let speeds = cache.cached(model.as_str(), at);
+        let speeds = cache.cached(model.as_str(), at).map_or(&empty, |s| s);
         let name = model.clone();
-        let base = base.to_owned();
-        async move { (name, market(http, model, score, speeds, &base).await) }
+        async move { (name, market(http, model, score, speeds, base).await) }
     }))
     .await;
     let markets = books
@@ -196,11 +195,11 @@ mod tests {
         );
         assert_eq!(
             cache.cached("glm-5.4", Millis::new(base.get() + SPEED_TTL_MS * 3 - 1)),
-            speeds
+            Some(&speeds)
         );
         assert_eq!(
             cache.cached("glm-5.4", Millis::new(base.get() + SPEED_TTL_MS * 3)),
-            Speeds::default()
+            None
         );
     }
 

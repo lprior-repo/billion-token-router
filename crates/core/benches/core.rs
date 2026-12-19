@@ -241,7 +241,7 @@ fn wire_benches(c: &mut Criterion) {
         .route(|_| false, None)
         .unwrap();
     let dispatch = ai_deals_core::core::Dispatch {
-        attempt: ai_deals_core::core::Attempt::Cloud(route),
+        attempt: ai_deals_core::core::Attempt::Cloud(route.into()),
         max_tokens: Tokens::new(16_384),
     };
     let mut g = c.benchmark_group("wire");

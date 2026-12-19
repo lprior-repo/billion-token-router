@@ -7,12 +7,10 @@
 use ai_deals_core::{
     book::{Heartbeat, MAX_SELLERS, Market, Offer, Speeds, TTL_MS},
     core::{
-        Arrival, Attempt, BLOCK_MS, CLOUD_OFF_MS, Cause, Core, Dispatch, EJECT_MAX_MS, Effect,
-        GPU_DOWN_MS, Input, Lane, REPLY, Refusal, Usage, WAIT_LIMIT_MS, reply_budget,
+        Arrival, Attempt, Cause, Core, Dispatch, EJECT_MAX_MS, Effect, GPU_DOWN_MS, Input, Lane,
+        REPLY, Refusal, Usage, WAIT_LIMIT_MS, reply_budget,
     },
-    domain::{
-        AUDIT_CAP, CAP, Gpu, Millis, ModelId, RequestId, SellerId, SessionId, Spend, Tokens, Tps,
-    },
+    domain::{CAP, Gpu, Millis, ModelId, RequestId, SellerId, SessionId, Spend, Tokens, Tps},
 };
 use rand::{Rng as _, RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -131,6 +129,7 @@ struct Live {
 #[derive(Debug, Default, Clone)]
 struct Affinity {
     gpu: Option<Gpu>,
+    model: Option<ModelId>,
     seller: Option<SellerId>,
 }
 
@@ -147,7 +146,6 @@ struct World {
     beat: Option<Heartbeat>,
     busy: [u8; 2],
     down: [Millis; 2],
-    blocked: BTreeMap<SellerId, Millis>,
     fined: BTreeMap<ModelId, Millis>,
     affinity: BTreeMap<SessionId, Affinity>,
     pristine: bool,
@@ -190,7 +188,6 @@ impl World {
             beat: None,
             busy: [0; 2],
             down: [Millis::new(0); 2],
-            blocked: BTreeMap::new(),
             fined: BTreeMap::new(),
             affinity: BTreeMap::new(),
             pristine: true,
@@ -290,15 +287,6 @@ impl World {
                 .is_some_and(|&u| beat.at.since(u) > -EJECT_MAX_MS)
             {
                 self.fined.remove(&m.model);
-            }
-            for s in &m.sellers {
-                if self
-                    .blocked
-                    .get(&s.id)
-                    .is_some_and(|&u| beat.at.since(u) > -BLOCK_MS)
-                {
-                    self.blocked.remove(&s.id);
-                }
             }
         }
         self.beat = Some(beat.clone());
@@ -428,27 +416,30 @@ impl World {
                 !seller.exposure.admits(route.floor),
                 "floor admits an over-cap ask"
             );
-            assert!(
-                self.blocked.get(s).is_none_or(|&u| self.now >= u),
-                "blocked seller routed"
-            );
         }
         if let Some(a) = l
             .session
             .as_ref()
             .and_then(|s| self.affinity.get(s))
+            .filter(|a| a.model.as_ref() == Some(&route.model))
             .and_then(|a| a.seller.as_ref())
             && route.serves(a)
         {
             assert_eq!(&route.sellers[0].id, a, "session seller not first");
         }
         if self.pristine && l.tried.is_empty() {
-            let best = beat
+            let cached = l
+                .session
+                .as_ref()
+                .and_then(|s| self.affinity.get(s))
+                .and_then(|a| a.model.as_ref());
+            let expected = beat
                 .candidates(self.now)
+                .find(|m| Some(&m.model) == cached)
                 .map(|m| m.score)
-                .max()
+                .or_else(|| beat.candidates(self.now).map(|m| m.score).max())
                 .expect("fresh market");
-            assert_eq!(route.score, best, "not the smartest market");
+            assert_eq!(route.score, expected, "wrong session market");
         }
         assert!(d.max_tokens.get() <= REPLY);
     }
@@ -466,7 +457,15 @@ impl World {
         };
         let first = order.into_iter().find(|&x| self.usable(l, x));
         assert_eq!(first, Some(g), "gpu preference ignored");
-        if l.lane == Lane::Auto && self.pristine && l.tried.is_empty() {
+        if l.lane == Lane::Auto
+            && self.pristine
+            && l.tried.is_empty()
+            && l.session
+                .as_ref()
+                .and_then(|s| self.affinity.get(s))
+                .and_then(|a| a.gpu)
+                .is_none()
+        {
             assert!(
                 self.beat
                     .as_ref()
@@ -533,16 +532,13 @@ impl World {
             }
             Effect::Overcharge {
                 model,
-                seller,
+                seller: _,
                 charged,
                 limit,
             } => {
                 assert!(charged > limit);
                 self.stats.overcharges += 1;
                 self.pristine = false;
-                if let Some(s) = seller {
-                    self.blocked.insert(s.clone(), self.now.after(BLOCK_MS));
-                }
                 self.fined
                     .insert(model.clone(), self.now.after(EJECT_MAX_MS));
             }
@@ -652,8 +648,20 @@ impl World {
         if let Some(s) = session {
             let a = self.affinity.entry(s).or_default();
             match d.attempt {
-                Attempt::Cloud(_) => a.seller = kept.or(a.seller.take()),
-                Attempt::Local(g) => a.gpu = Some(g),
+                Attempt::Cloud(r) => {
+                    a.gpu = None;
+                    if a.model.as_ref() != Some(&r.model) {
+                        a.seller = None;
+                    }
+                    a.model = Some(r.model.clone());
+                    a.seller = kept.or(a.seller.take());
+                }
+                Attempt::Local(g) => {
+                    *a = Affinity {
+                        gpu: Some(g),
+                        ..Default::default()
+                    }
+                }
             }
         }
         self.step(Input::Committed { id, seller });
@@ -671,9 +679,8 @@ impl World {
                 let prompt = l.context;
                 let completion =
                     Tokens::new(self.rng.below(u64::from(d.max_tokens.get()) + 1) as u32);
-                let limit = Spend::of(prompt, r.input_of(served.as_ref()))
-                    .plus(Spend::of(completion, AUDIT_CAP))
-                    .plus(Spend::new(1));
+                let limit =
+                    Spend::of(prompt, r.input_of(served.as_ref())).plus(Spend::of(completion, CAP));
                 let charged = if self.faults && self.rng.chance(self.swarm.overcharge) {
                     limit.plus(Spend::new(1 + self.rng.below(1_000)))
                 } else {
@@ -693,8 +700,7 @@ impl World {
                 Attempt::Cloud(r) => {
                     let u = usage.unwrap();
                     c > Spend::of(u.prompt, r.input_of(served.as_ref()))
-                        .plus(Spend::of(u.completion, AUDIT_CAP))
-                        .plus(Spend::new(1))
+                        .plus(Spend::of(u.completion, CAP))
                 }
                 Attempt::Local(_) => false,
             });
@@ -845,7 +851,7 @@ impl World {
         self.faults = false;
         let deadline = self
             .now
-            .after(WAIT_LIMIT_MS + CLOUD_OFF_MS + TTL_MS + MARATHON_MS as i64 + 120_000);
+            .after(WAIT_LIMIT_MS + TTL_MS + MARATHON_MS as i64 + 120_000);
         while !self.live.is_empty() && self.now < deadline {
             assert!(self.pop());
         }

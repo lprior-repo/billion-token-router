@@ -43,7 +43,8 @@ fn cloud_sse_success() {
         let st = status_json_by(router).await;
         assert_u64(&st, "/ledger/cloud", 1);
         assert_u64(&st, "/ledger/failovers", 0);
-        assert_u64(&st, "/ledger/spend", 5);
+        assert_u64(&st, "/ledger/spend", 1);
+        assert_u64(&st, "/ledger/overcharges", 0);
         assert_eq!(sol.load(Ordering::SeqCst), 1);
         assert_eq!(gpu_hits.load(Ordering::SeqCst), 0);
         Ok(())
@@ -205,6 +206,47 @@ fn local_lane_bypasses_cloud() {
         Ok(())
     };
     run_case(fixture, case);
+}
+
+#[test]
+fn gpu_pins_share_the_router_and_session_end_releases_affinity() {
+    let fixture = fixture(
+        "pins",
+        (11417, 11000, 11001, 18460),
+        GpuMode::Fast,
+        SurplusMode::Normal,
+        true,
+        vec![sol_market()],
+        None,
+    );
+    let router = fixture.router;
+    run_case(fixture, async move {
+        let headers = [("x-ai-deals-session", "chat")];
+        let body = chat_body("auto", true);
+        for (path, expected) in [
+            ("/gpu/5090/v1/chat/completions", "local/RTX 5090"),
+            ("/gpu/3090/v1/chat/completions", "local/RTX 3090"),
+            ("/v1/chat/completions", "local/RTX 3090"),
+        ] {
+            let hit = send_request(router, "POST", path, None, Some(&body), &headers).await;
+            assert_eq!(hit.route.as_deref(), Some(expected));
+        }
+        assert_u64(&status_json_by(router).await, "/sessions", 1);
+        let end = send_request(router, "DELETE", "/v1/session", None, None, &headers).await;
+        assert_eq!(end.status, StatusCode::NO_CONTENT);
+        assert_u64(&status_json_by(router).await, "/sessions", 0);
+        let hit = send_request(
+            router,
+            "POST",
+            "/v1/chat/completions",
+            None,
+            Some(&body),
+            &headers,
+        )
+        .await;
+        assert_eq!(hit.route.as_deref(), Some("surplus/gpt-6.2-sol@s1"));
+        Ok(())
+    });
 }
 
 #[test]
@@ -497,6 +539,8 @@ fn non_stream_json_committed_with_spend() {
         let st = status_json_by(router).await;
         assert_u64(&st, "/ledger/cloud", 1);
         assert_u64(&st, "/ledger/spend", 5);
+        assert_u64(&st, "/ledger/overcharges", 1);
+        assert!(st["plan"].as_array().unwrap().is_empty());
         assert_eq!(glm.load(Ordering::SeqCst), 1);
         Ok(())
     };

@@ -5,7 +5,7 @@ use ai_deals_core::{
 };
 use axum::http::{HeaderMap, StatusCode, header};
 use serde_json::{Value, json};
-use std::{fmt::Write as _, time::Duration};
+use std::{borrow::Cow, fmt::Write as _, time::Duration};
 
 pub const ERROR_BODY: usize = 64 * 1024;
 pub const FULL_BODY: usize = 64 * 1024 * 1024;
@@ -37,11 +37,14 @@ pub fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name)?.to_str().ok()
 }
 
-pub fn bearer(headers: &HeaderMap) -> Option<String> {
+fn bearer(headers: &HeaderMap) -> Option<&str> {
     header_str(headers, header::AUTHORIZATION.as_str())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::to_owned)
-        .filter(|k| !k.is_empty() && k != "local")
+        .filter(|k| !k.is_empty() && *k != "local")
+}
+
+pub(crate) fn session(headers: &HeaderMap) -> Option<SessionId> {
+    SessionId::try_from(header_str(headers, "x-ai-deals-session")?).ok()
 }
 
 pub fn arrival(id: RequestId, headers: &HeaderMap, body: &Request, len: usize) -> Arrival {
@@ -50,8 +53,7 @@ pub fn arrival(id: RequestId, headers: &HeaderMap, body: &Request, len: usize) -
         .map_or_else(|| estimate_context(len), Tokens::new);
     Arrival {
         id,
-        session: header_str(headers, "x-ai-deals-session")
-            .and_then(|s| SessionId::try_from(s).ok()),
+        session: session(headers),
         lane: if bearer(headers).is_some() {
             body.lane
         } else {
@@ -62,24 +64,23 @@ pub fn arrival(id: RequestId, headers: &HeaderMap, body: &Request, len: usize) -
     }
 }
 
-pub struct Outbound {
-    pub url: String,
+pub struct Outbound<'a> {
+    pub url: Cow<'static, str>,
     pub body: Vec<u8>,
-    pub bearer: Option<String>,
+    pub bearer: Option<&'a str>,
 }
 
-pub fn outbound(dispatch: &Dispatch, headers: &HeaderMap, tuning: &Tuning) -> Outbound {
-    let key = bearer(headers);
+pub fn outbound<'a>(dispatch: &Dispatch, headers: &'a HeaderMap, tuning: &Tuning) -> Outbound<'a> {
     let (url, bearer) = match &dispatch.attempt {
         Attempt::Cloud(route) => (
-            format!(
+            Cow::Owned(format!(
                 "{}/min{}/v1/chat/completions",
                 tuning.surplus,
                 route.floor.get()
-            ),
-            key,
+            )),
+            bearer(headers),
         ),
-        Attempt::Local(gpu) => (gpu.url().to_owned(), None),
+        Attempt::Local(gpu) => (Cow::Borrowed(gpu.url()), None),
     };
     Outbound {
         url,
@@ -208,16 +209,6 @@ pub fn render(s: &Status, at: Millis) -> String {
     );
     for (m, until) in &s.ejected {
         let _ = writeln!(out, "Ejected {m} for {}", when(*until, at));
-    }
-    for (seller, until) in &s.blocked {
-        let _ = writeln!(
-            out,
-            "Blocked seller {seller} for {} (overcharge)",
-            when(*until, at)
-        );
-    }
-    if let Some(off) = s.cloud_off_until {
-        let _ = writeln!(out, "Cloud paused {} (auth or balance)", when(off, at));
     }
     let l = s.ledger;
     let _ = writeln!(

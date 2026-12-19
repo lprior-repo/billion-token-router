@@ -111,8 +111,6 @@ impl Micro {
 }
 
 pub const CAP: Micro = Micro(50_000);
-pub const SLACK: Micro = Micro(55_000);
-pub const AUDIT_CAP: Micro = Micro(150_000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
 pub struct Spend(u64);
@@ -200,11 +198,18 @@ impl Exposure {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-pub struct Score(u16);
+#[serde(into = "u16")]
+pub struct Score(u64);
 
 impl Score {
     pub const fn tenths(self) -> u16 {
-        self.0
+        (f64::from_bits(self.0) * 10.0) as u16
+    }
+}
+
+impl From<Score> for u16 {
+    fn from(value: Score) -> Self {
+        value.tenths()
     }
 }
 
@@ -214,15 +219,14 @@ impl TryFrom<f64> for Score {
         if !v.is_finite() || !(0.0..=100.0).contains(&v) {
             return Err(Invalid::Score);
         }
-        u16::try_from((v * 10.0).floor() as i64)
-            .map(Self)
-            .map_err(|_| Invalid::Score)
+        // Nonnegative finite floats sort by their bits. Normalize negative zero.
+        Ok(Self(v.abs().to_bits()))
     }
 }
 
 impl fmt::Display for Score {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}", self.0 / 10, self.0 % 10)
+        write!(f, "{}.{}", self.tenths() / 10, self.tenths() % 10)
     }
 }
 
@@ -391,7 +395,9 @@ mod tests {
     }
 
     #[test]
-    fn scores_and_speeds_compare_in_tenths() {
+    fn scores_rank_before_display_rounding() {
+        assert!(Score::try_from(37.69).unwrap() > Score::try_from(37.61).unwrap());
+        assert_eq!(Score::try_from(-0.0), Score::try_from(0.0));
         assert_eq!(Score::try_from(37.67).unwrap().tenths(), 376);
         assert!(Score::try_from(f64::NAN).is_err() && Score::try_from(100.1).is_err());
         assert_eq!(Tps::measured(598.8, 442_331).map(Tps::tenths), Some(5_988));

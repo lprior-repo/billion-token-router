@@ -2,17 +2,17 @@ use crate::heartbeat::{self, SpeedCache, now};
 use crate::plan::{self, ERROR_BODY, FULL_BODY, Tuning};
 use ai_deals_core::{
     book::Heartbeat,
-    core::{Attempt, Cause, Core, Dispatch, Effect, Input, MAX_TRIED, Refusal, Usage},
-    domain::{Millis, RequestId, SellerId, Tokens},
+    core::{Attempt, Cause, Core, Dispatch, Effect, Input, Lane, MAX_TRIED, Refusal, Usage},
+    domain::{Gpu, Millis, RequestId, SellerId, Tokens},
     wire::{Body as Request, Precommit, Tail, Verdict, usage},
 };
 use axum::{
-    Router,
+    Extension, Router,
     body::Body,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt, stream::BoxStream};
@@ -57,7 +57,7 @@ pub fn upstream_ids(headers: &HeaderMap) -> (Option<HeaderValue>, Option<HeaderV
 pub trait Upstream: Clone + Send + Sync + 'static {
     fn send(
         &self,
-        outbound: &plan::Outbound,
+        outbound: plan::Outbound<'_>,
     ) -> impl Future<Output = std::result::Result<Reply, Cause>> + Send;
 }
 
@@ -65,13 +65,13 @@ pub trait Upstream: Clone + Send + Sync + 'static {
 pub struct ReqwestUpstream(pub reqwest::Client);
 
 impl Upstream for ReqwestUpstream {
-    async fn send(&self, outbound: &plan::Outbound) -> std::result::Result<Reply, Cause> {
+    async fn send(&self, outbound: plan::Outbound<'_>) -> std::result::Result<Reply, Cause> {
         let mut request = self
             .0
-            .post(&outbound.url)
+            .post(outbound.url.as_ref())
             .header(header::CONTENT_TYPE, "application/json")
-            .body(outbound.body.clone());
-        if let Some(key) = &outbound.bearer {
+            .body(outbound.body);
+        if let Some(key) = outbound.bearer {
             request = request.bearer_auth(key);
         }
         let response = request.send().await.map_err(|e| plan::cause(&e))?;
@@ -106,7 +106,7 @@ struct Hub<U> {
 #[derive(Clone)]
 struct Shell<U> {
     hub: Arc<Hub<U>>,
-    tuning: Tuning,
+    tuning: Arc<Tuning>,
     uploads: Arc<Semaphore>,
 }
 
@@ -124,11 +124,11 @@ impl Ledger {
     fn step(&mut self, at: Millis, input: Input) {
         self.core.step(at, input, &mut self.effects);
         for effect in self.effects.drain(..) {
-            match &effect {
+            match effect {
                 Effect::Dispatch { id, .. } | Effect::Reject { id, .. } => {
-                    #[allow(clippy::result_large_err)]
-                    let delivered = self.inbox.get(id).map(|tx| tx.try_send(effect.clone()));
-                    if let Some(Err(e)) = delivered {
+                    if let Some(tx) = self.inbox.get(&id)
+                        && let Err(e) = tx.try_send(effect)
+                    {
                         eprintln!("ai-deals: dropped effect for {}: {e}", id.get());
                     }
                 }
@@ -138,7 +138,7 @@ impl Ledger {
                     charged,
                     limit,
                 } => eprintln!(
-                    "ai-deals: OVERCHARGE {model} via {seller:?}: charged {} > limit {} micro-dollars; blocked",
+                    "ai-deals: OVERCHARGE {model} via {seller:?}: charged {} > limit {} micro-dollars; rotating model",
                     charged.get(),
                     limit.get()
                 ),
@@ -291,7 +291,7 @@ async fn attempt<U: Upstream>(
     body.render(dispatch, &mut outbound.body);
     let reply = match tokio::time::timeout(
         plan::first_wait(dispatch, tuning),
-        hub.upstream.send(&outbound),
+        hub.upstream.send(outbound),
     )
     .await
     {
@@ -473,7 +473,13 @@ impl<U: Upstream> Relay<U> {
         let (tx, rx) = mpsc::channel(RELAY_BUFFER);
         tokio::spawn(async move {
             let mut upstream = std::pin::pin!(futures_util::stream::unfold(self, Relay::next));
-            while let Some(item) = upstream.next().await {
+            loop {
+                let item = tokio::select! {
+                    biased;
+                    _ = tx.closed() => break,
+                    item = upstream.next() => item,
+                };
+                let Some(item) = item else { break };
                 if tx.send_timeout(item, idle).await.is_err() {
                     break;
                 }
@@ -492,12 +498,9 @@ fn respond<U: Upstream>(
     tuning: &Tuning,
 ) -> Response {
     let id = lease.id;
-    let seller = attributed(&dispatch.attempt, up.seller.clone());
-    lease.hub.apply(Input::Committed {
-        id,
-        seller: seller.clone(),
-    });
+    let seller = attributed(&dispatch.attempt, up.seller);
     let route = plan::route_label(dispatch, seller.as_ref());
+    lease.hub.apply(Input::Committed { id, seller });
     let cloud = matches!(dispatch.attempt, Attempt::Cloud(_));
     let body = match up.rest {
         Some(rest) => Body::from_stream(
@@ -567,8 +570,17 @@ async fn upload(shell_uploads: &Semaphore, body: Body) -> Option<Bytes> {
     .ok()
 }
 
+async fn end_session<U: Upstream>(State(shell): State<Shell<U>>, headers: HeaderMap) -> StatusCode {
+    let Some(session) = plan::session(&headers) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    shell.hub.apply(Input::SessionEnded(session));
+    StatusCode::NO_CONTENT
+}
+
 async fn chat<U: Upstream>(
     State(shell): State<Shell<U>>,
+    pin: Option<Extension<Gpu>>,
     headers: HeaderMap,
     upload_body: Body,
 ) -> Response {
@@ -591,7 +603,10 @@ async fn chat<U: Upstream>(
     };
     let id = RequestId::new(shell.hub.next.fetch_add(1, Ordering::Relaxed));
     let (tx, mut rx) = mpsc::channel(4);
-    let arrival = plan::arrival(id, &headers, &body, raw.len());
+    let mut arrival = plan::arrival(id, &headers, &body, raw.len());
+    if let Some(Extension(gpu)) = pin {
+        arrival.lane = Lane::Pinned(gpu);
+    }
     let context = arrival.context;
     drop(raw);
     shell.hub.with(|l| {
@@ -649,10 +664,14 @@ async fn models() -> Response {
     .into_response()
 }
 
-async fn poll_books<U: Upstream>(hub: Arc<Hub<U>>, dir: PathBuf, tuning: Tuning) {
+async fn poll_books<U: Upstream>(hub: &Hub<U>, dir: PathBuf, tuning: &Tuning, seeded: bool) {
     let mut cache = SpeedCache::default();
-    let mut every =
-        tokio::time::interval_at(tokio::time::Instant::now() + tuning.poll, tuning.poll);
+    let start = tokio::time::Instant::now();
+    let mut every = tokio::time::interval_at(
+        if seeded { start + tuning.poll } else { start },
+        tuning.poll,
+    );
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         every.tick().await;
         match heartbeat::poll(&hub.http, &dir, &mut cache, &tuning.surplus).await {
@@ -662,7 +681,7 @@ async fn poll_books<U: Upstream>(hub: Arc<Hub<U>>, dir: PathBuf, tuning: Tuning)
     }
 }
 
-async fn tick<U: Upstream>(hub: Arc<Hub<U>>, tuning: Tuning) {
+async fn tick<U: Upstream>(hub: &Hub<U>, tuning: &Tuning) {
     let mut every = tokio::time::interval(tuning.tick);
     loop {
         every.tick().await;
@@ -687,26 +706,34 @@ pub fn app<U: Upstream>(
         http,
         next: AtomicU64::new(1),
     });
+    let seeded = books.is_some();
     if let Some(beat) = books {
         hub.apply(Input::Books(beat));
     }
+    let tuning = Arc::new(tuning);
     let background = {
         let hub = Arc::clone(&hub);
-        let tuning = tuning.clone();
+        let tuning = Arc::clone(&tuning);
         async move {
-            tokio::join!(
-                poll_books(Arc::clone(&hub), dir, tuning.clone()),
-                tick(hub, tuning)
-            );
+            tokio::join!(poll_books(&hub, dir, &tuning, seeded), tick(&hub, &tuning));
         }
     };
     let shell = Shell {
-        hub: Arc::clone(&hub),
+        hub,
         tuning,
         uploads: Arc::new(Semaphore::new(MAX_UPLOADS)),
     };
     let router = Router::new()
         .route("/v1/chat/completions", post(chat::<U>))
+        .route(
+            "/gpu/5090/v1/chat/completions",
+            post(chat::<U>).layer(Extension(Gpu::Rtx5090)),
+        )
+        .route(
+            "/gpu/3090/v1/chat/completions",
+            post(chat::<U>).layer(Extension(Gpu::Rtx3090)),
+        )
+        .route("/v1/session", delete(end_session::<U>))
         .route("/v1/models", get(models))
         .route("/status", get(status::<U>))
         .route("/status.json", get(status_json::<U>))
@@ -760,7 +787,7 @@ mod tests {
     }
 
     fn cloud(sellers: &[&str]) -> Attempt {
-        Attempt::Cloud(Route {
+        Attempt::Cloud(Arc::new(Route {
             model: ModelId::try_from("m").unwrap(),
             score: Score::try_from(50.0).unwrap(),
             floor: Floor::MAX,
@@ -772,7 +799,7 @@ mod tests {
                 })
                 .collect(),
             output: Micro::new(2),
-        })
+        }))
     }
 
     #[test]

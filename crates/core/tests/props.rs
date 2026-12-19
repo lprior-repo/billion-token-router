@@ -584,14 +584,12 @@ proptest! {
                         if let Attempt::Cloud(route) = &dispatch.attempt {
                             prop_assert!(route.output <= CAP);
                             prop_assert!(!status.ejected.iter().any(|(m, _)| *m == route.model));
-                            prop_assert!(route.ids().all(|id| !status.blocked.iter().any(|(b, _)| b == id)));
+                            prop_assert!(route.floor.get() >= 80);
                         }
                     }
-                    Effect::Overcharge { model, seller, .. } => {
+                    Effect::Overcharge { model, charged, limit, .. } => {
                         prop_assert!(status.ejected.iter().any(|(m, _)| *m == model));
-                        if let Some(seller) = seller {
-                            prop_assert!(status.blocked.iter().any(|(b, _)| *b == seller));
-                        }
+                        prop_assert!(charged > limit);
                     }
                     Effect::Reject { .. } => {}
                 }
@@ -728,7 +726,7 @@ proptest! {
         let original: Value = serde_json::from_slice(&request).unwrap();
         let dispatch = Dispatch {
             attempt: if budget % 2 == 0 {
-                ai_deals_core::core::Attempt::Cloud(route.clone())
+                ai_deals_core::core::Attempt::Cloud(route.into())
             } else {
                 ai_deals_core::core::Attempt::Local(gpu)
             },

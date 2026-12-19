@@ -125,7 +125,7 @@ pub fn sse(chunks: &[&str]) -> Vec<u8> {
 
 pub const SSE_OK: &[&str] = &[
     r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
-    r#"{"usage":{"prompt_tokens":10,"completion_tokens":20,"buyer_cost_micro":5}}"#,
+    r#"{"usage":{"prompt_tokens":10,"completion_tokens":20,"buyer_cost_micro":1}}"#,
     "[DONE]",
 ];
 
@@ -392,7 +392,7 @@ impl axum::serve::Listener for TurmoilListener {
 pub struct HyperUpstream;
 
 impl Upstream for HyperUpstream {
-    async fn send(&self, outbound: &Outbound) -> Result<Reply, Cause> {
+    async fn send(&self, outbound: Outbound<'_>) -> Result<Reply, Cause> {
         let uri = outbound
             .url
             .parse::<hyper::Uri>()
@@ -414,7 +414,7 @@ impl Upstream for HyperUpstream {
             .uri(uri.path())
             .header(header::HOST, format!("{host}:{port}"))
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(outbound.body.clone())))
+            .body(Full::new(Bytes::from(outbound.body)))
             .map_err(|_| Cause::Connect)?;
         let response = sender
             .send_request(request)

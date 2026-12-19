@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 arrayvec = { version = "0.7", features = ["serde"] }
 memchr = "2.8.4"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
 sonic-rs = "0.5.12"
 thiserror = "2.0.21"

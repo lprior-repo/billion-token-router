@@ -1,10 +1,8 @@
-use crate::domain::{
-    CAP, Discount, Exposure, Floor, Micro, Millis, ModelId, SLACK, Score, SellerId, Tps,
-};
+use crate::domain::{CAP, Discount, Exposure, Floor, Micro, Millis, ModelId, Score, SellerId, Tps};
 use arrayvec::ArrayVec;
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
-use std::{cmp::Reverse, collections::BTreeMap};
+use std::{cmp::Reverse, collections::BTreeMap, sync::Arc};
 
 pub const MAX_SELLERS: usize = 8;
 pub const MAX_OFFERS: usize = 4_096;
@@ -148,6 +146,14 @@ pub struct Seller {
 }
 
 impl Seller {
+    fn required_floor(&self) -> Option<Floor> {
+        match self.exposure {
+            Exposure::Clear => Some(Floor::ROUTE),
+            Exposure::Upto(pct) => Floor::try_from(pct.checked_add(1)?).ok(),
+            Exposure::Total => None,
+        }
+    }
+
     fn rank(&self) -> (Reverse<Option<Tps>>, Micro, Micro, &SellerId) {
         (Reverse(self.tps), self.output, self.input, &self.id)
     }
@@ -173,14 +179,11 @@ fn merge(tally: &mut BTreeMap<SellerId, Tally>, ask: Ask) {
         exposure: Exposure::Clear,
         input: Micro::default(),
     });
-    if ask.output > SLACK {
+    if ask.output > CAP {
         entry.exposure = entry.exposure.worst(ask.exposure);
         return;
     }
     entry.input = entry.input.max(ask.input);
-    if ask.output > CAP {
-        return;
-    }
     if let (true, Some(floor)) = (ask.live, ask.floor) {
         let better = entry
             .best
@@ -217,7 +220,7 @@ impl Market {
                 let (floor, output) = t.best?;
                 let tps = speeds.get(&id).copied();
                 let exposure = t.exposure;
-                (floor >= Floor::ROUTE && !exposure.admits(Floor::ROUTE)).then_some(Seller {
+                (floor >= Floor::ROUTE && !exposure.admits(floor)).then_some(Seller {
                     id,
                     input: t.input,
                     output,
@@ -284,22 +287,37 @@ impl Market {
         blocked: impl Fn(&SellerId) -> bool,
         affinity: Option<&SellerId>,
     ) -> Option<Route> {
-        let mut chosen: ArrayVec<&Seller, MAX_SELLERS> = self
-            .sellers
-            .iter()
-            .filter(|s| !blocked(&s.id))
-            .take(MAX_SELLERS)
-            .collect();
-        if chosen.is_empty() {
-            return None;
+        // A single gateway discount must exclude every expensive ask while
+        // still admitting at least one in-budget ask from each selected seller.
+        let preferred = affinity.and_then(|id| self.sellers.iter().find(|s| s.id == *id));
+        let others = self.sellers.iter().filter(|s| Some(&s.id) != affinity);
+        let mut floor = Floor::ROUTE;
+        let mut ceiling = Floor::MAX;
+        let mut chosen: ArrayVec<&Seller, MAX_SELLERS> = ArrayVec::new();
+        for seller in preferred.into_iter().chain(others) {
+            if blocked(&seller.id) {
+                continue;
+            }
+            let Some(required) = seller.required_floor() else {
+                continue;
+            };
+            let lower = floor.max(required);
+            let upper = ceiling.min(seller.floor);
+            if lower > upper {
+                continue;
+            }
+            floor = lower;
+            ceiling = upper;
+            chosen.push(seller);
+            if chosen.is_full() {
+                break;
+            }
         }
-        if let Some(i) = affinity.and_then(|a| chosen.iter().position(|s| &s.id == a)) {
-            chosen[..=i].rotate_right(1);
-        }
+        chosen.first()?;
         Some(Route {
             model: self.model.clone(),
             score: self.score,
-            floor: Floor::ROUTE,
+            floor,
             output: chosen.iter().map(|s| s.output).max().unwrap_or_default(),
             sellers: chosen
                 .into_iter()
@@ -364,6 +382,8 @@ pub struct Heartbeat {
     pub at: Millis,
     pub local: Score,
     markets: Vec<Market>,
+    #[serde(skip)]
+    ready: Vec<(usize, Arc<Route>)>,
 }
 
 impl Heartbeat {
@@ -383,7 +403,35 @@ impl Heartbeat {
                     &b.model,
                 ))
         });
-        Self { at, local, markets }
+        // Build the reachable plan once per book, not once per request. Stable
+        // sorting keeps the market order for exact ties among reachable sellers.
+        let mut ready: Vec<_> = markets
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                let route = m.route(|_| false, None)?;
+                Some((i, Arc::new(route)))
+            })
+            .collect();
+        ready.sort_by_cached_key(|(i, route)| {
+            markets.get(*i).map(|m| {
+                let (speed, price) = m.reach(route);
+                (Reverse(m.score), Reverse(speed), price)
+            })
+        });
+        Self {
+            at,
+            local,
+            markets,
+            ready,
+        }
+    }
+
+    pub(crate) fn routes(&self, now: Millis) -> impl Iterator<Item = (&Market, &Arc<Route>)> {
+        self.ready.iter().filter_map(move |(i, route)| {
+            let market = self.markets.get(*i)?;
+            market.fresh(now).then_some((market, route))
+        })
     }
 
     pub fn markets(&self) -> &[Market] {
@@ -500,21 +548,20 @@ mod tests {
     }
 
     #[test]
-    fn an_ask_within_the_overcharge_tolerance_neither_lists_nor_excludes_its_seller() {
+    fn a_single_micro_over_cap_requires_a_stricter_gate_or_another_route() {
+        for (risk, expected) in [(8_500, 92), (12_000, 89), (20_000, 81), (20_001, 80)] {
+            let m = market(
+                &[offer("ih", 2_000, 10_000), offer("ih", risk, 50_001)],
+                &Speeds::new(),
+            );
+            let r = m.route(|_| false, None).unwrap();
+            assert_eq!((r.floor.get(), r.output), (expected, Micro::new(10_000)));
+        }
         let m = market(
-            &[offer("ih", 12_000, 50_000), offer("ih", 11_000, 54_000)],
+            &[offer("ih", 12_000, 50_000), offer("ih", 11_000, 50_001)],
             &Speeds::new(),
         );
-        assert_eq!(m.sellers.len(), 1);
-        assert_eq!(
-            (m.sellers[0].output, m.sellers[0].input),
-            (Micro::new(50_000), Micro::new(12_000))
-        );
-        let m = market(
-            &[offer("ih", 12_000, 50_000), offer("ih", 11_000, 55_001)],
-            &Speeds::new(),
-        );
-        assert!(m.sellers.is_empty());
+        assert!(m.route(|_| false, None).is_none());
     }
 
     #[test]
@@ -529,10 +576,7 @@ mod tests {
             &[offer("ih", 210, 1_050), offer("ih", 20_000, 160_000)],
             &Speeds::new(),
         );
-        assert!(
-            m.sellers.is_empty(),
-            "an 80%-off-input pricey ask is admitted at min80"
-        );
+        assert_eq!(m.route(|_| false, None).unwrap().floor.get(), 81);
         let m = market(
             &[offer("ih", 210, 1_050), offer("ih", 20_001, 160_000)],
             &Speeds::new(),
@@ -623,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn routes_gate_at_min80_and_skip_sellers_it_would_overcharge() {
+    fn incompatible_gates_keep_the_preferred_seller_safe() {
         let m = market(
             &[
                 offer("a", 500, 2_000),
@@ -634,7 +678,9 @@ mod tests {
             &Speeds::new(),
         );
         let r = m.route(|_| false, None).unwrap();
-        assert_eq!((ids(&r), r.floor.get()), (vec!["b", "c"], 80));
+        assert_eq!((ids(&r), r.floor.get()), (vec!["a"], 98));
+        let cached = m.route(|_| false, Some(&seller("c"))).unwrap();
+        assert_eq!((ids(&cached), cached.floor.get()), (vec!["c", "b"], 80));
     }
 
     #[test]

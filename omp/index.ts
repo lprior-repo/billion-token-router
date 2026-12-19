@@ -19,9 +19,16 @@ function routeLocally(selected: {id: string}): boolean {
 
 export default function deals(pi: ExtensionAPI) {
   pi.on('session_start', (_event, ctx) => { sessions.set(ctx.sessionManager.getSessionId(), ctx); });
-  pi.on('session_shutdown', (_event, ctx) => {
+  pi.on('session_shutdown', async (_event, ctx) => {
     const id = ctx.sessionManager.getSessionId();
-    if (sessions.get(id) === ctx) sessions.delete(id);
+    if (!sessions.delete(id)) return;
+    try {
+      await fetch(`${daemon}/v1/session`, {
+        method:'DELETE', headers:dealsHeaders(id, undefined), signal:AbortSignal.timeout(1000),
+      });
+    } catch (error) {
+      console.warn(`ai-deals: could not release session affinity: ${error}`);
+    }
   });
   pi.registerCommand('deals', {
     description:'Show the ai-deals router plan, GPU slots and spend',

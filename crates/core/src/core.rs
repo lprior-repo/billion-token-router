@@ -1,14 +1,11 @@
 use crate::{
     book::{Heartbeat, Route},
-    domain::{
-        AUDIT_CAP, Gpu, Micro, Millis, ModelId, RequestId, Score, SellerId, SessionId, Spend,
-        Tokens, Tps,
-    },
+    domain::{CAP, Gpu, Millis, ModelId, RequestId, SellerId, SessionId, Spend, Tokens},
 };
 use serde::Serialize;
 use std::{
-    cmp::Reverse,
     collections::{BTreeMap, VecDeque},
+    sync::Arc,
 };
 
 pub const MAX_INFLIGHT: usize = 256;
@@ -20,8 +17,6 @@ pub const WAIT_LIMIT_MS: i64 = 600_000;
 pub const EJECT_BASE_MS: i64 = 30_000;
 pub const EJECT_MAX_MS: i64 = 600_000;
 pub const GPU_DOWN_MS: i64 = 30_000;
-pub const CLOUD_OFF_MS: i64 = 60_000;
-pub const BLOCK_MS: i64 = 3_600_000;
 pub const WINDOW: u32 = 131_072;
 pub const REPLY: u32 = 16_384;
 pub const TEMPLATE_MARGIN: u32 = 4_096;
@@ -38,6 +33,7 @@ pub fn reply_budget(context: Tokens, requested: Tokens) -> Option<Tokens> {
 pub enum Lane {
     Auto,
     Local,
+    Pinned(Gpu),
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +63,7 @@ pub struct Usage {
 #[derive(Debug, Clone)]
 pub enum Input {
     Books(Heartbeat),
+    SessionEnded(SessionId),
     Arrive(Arrival),
     Failed {
         id: RequestId,
@@ -92,12 +89,8 @@ pub enum Input {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "inline route avoids a heap allocation per attempt"
-)]
 pub enum Attempt {
-    Cloud(Route),
+    Cloud(Arc<Route>),
     Local(Gpu),
 }
 
@@ -177,9 +170,14 @@ pub struct Card {
 
 #[derive(Debug, Clone, Default)]
 struct Affinity {
-    seller: Option<SellerId>,
-    gpu: Option<Gpu>,
+    target: Option<CacheTarget>,
     stamp: u64,
+}
+
+#[derive(Debug, Clone)]
+enum CacheTarget {
+    Cloud(ModelId, Option<SellerId>),
+    Local(Gpu),
 }
 
 #[derive(Debug, Default)]
@@ -194,18 +192,21 @@ impl Sessions {
         self.map.get(id?)
     }
 
-    fn touch(&mut self, id: &SessionId, change: impl FnOnce(&mut Affinity)) {
-        if !self.map.contains_key(id)
-            && self.map.len() >= MAX_SESSIONS
-            && let Some((_, oldest)) = self.order.pop_first()
-        {
-            self.map.remove(&oldest);
-        }
+    fn touch(&mut self, id: SessionId, change: impl FnOnce(&mut Affinity)) {
         self.clock = self.clock.wrapping_add(1);
-        let entry = self.map.entry(id.clone()).or_default();
-        self.order.remove(&entry.stamp);
+        let entry = if let Some(entry) = self.map.get_mut(&id) {
+            self.order.remove(&entry.stamp);
+            entry
+        } else {
+            if self.map.len() >= MAX_SESSIONS
+                && let Some((_, oldest)) = self.order.pop_first()
+            {
+                self.map.remove(&oldest);
+            }
+            self.map.entry(id.clone()).or_default()
+        };
         entry.stamp = self.clock;
-        self.order.insert(self.clock, id.clone());
+        self.order.insert(self.clock, id);
         change(entry);
     }
 }
@@ -239,11 +240,9 @@ pub struct Ledger {
 pub struct Core {
     beat: Option<Heartbeat>,
     ejected: BTreeMap<ModelId, Strike>,
-    blocked: BTreeMap<SellerId, Millis>,
-    cloud_off_until: Millis,
     cards: [Card; 2],
     waiting: VecDeque<RequestId>,
-    requests: BTreeMap<RequestId, Box<Request>>,
+    requests: BTreeMap<RequestId, Request>,
     sessions: Sessions,
     ledger: Ledger,
 }
@@ -264,6 +263,19 @@ impl Core {
             Input::Books(beat) => {
                 self.forgive(&beat);
                 self.beat = Some(beat);
+                self.wake(now, out);
+            }
+            Input::SessionEnded(session) => {
+                if let Some(old) = self.sessions.map.remove(&session) {
+                    self.sessions.order.remove(&old.stamp);
+                }
+                for req in self
+                    .requests
+                    .values_mut()
+                    .filter(|r| r.session.as_ref() == Some(&session))
+                {
+                    req.session = None;
+                }
                 self.wake(now, out);
             }
             Input::Arrive(a) => self.arrive(now, a, out),
@@ -298,7 +310,7 @@ impl Core {
                     gpus: 0,
                     phase: Phase::Waiting { since: now },
                 };
-                self.requests.insert(a.id, Box::new(request));
+                self.requests.insert(a.id, request);
                 self.advance(now, a.id, out);
             }
         }
@@ -310,9 +322,44 @@ impl Core {
     }
 
     fn next_attempt(&self, now: Millis, req: &Request) -> Option<Attempt> {
-        self.next_route(now, req)
-            .map(Attempt::Cloud)
-            .or_else(|| self.free_gpu(now, req).map(Attempt::Local))
+        if let Lane::Pinned(gpu) = req.lane {
+            return self.available(now, req, gpu).then_some(Attempt::Local(gpu));
+        }
+        let cached = self
+            .sessions
+            .get(req.session.as_ref())
+            .and_then(|a| a.target.as_ref());
+        match cached {
+            Some(CacheTarget::Local(g)) if self.usable(now, req, *g) => {
+                // A full card is not a failed card. Wait for its cache.
+                return self.available(now, req, *g).then_some(Attempt::Local(*g));
+            }
+            Some(CacheTarget::Cloud(model, seller))
+                if req.lane == Lane::Auto
+                    && req.models.len() < MAX_TRIED
+                    && !req.models.contains(model)
+                    && !self.is_ejected(model, now) =>
+            {
+                if let Some((market, route)) = self
+                    .beat
+                    .as_ref()
+                    .and_then(|b| b.routes(now).find(|(m, _)| m.model == *model))
+                {
+                    let preferred = seller.as_ref().filter(|s| route.ids().next() != Some(*s));
+                    let selected = preferred
+                        .and_then(|s| market.route(|_| false, Some(s)))
+                        .map_or_else(|| Arc::clone(route), Arc::new);
+                    return Some(Attempt::Cloud(selected));
+                }
+            }
+            _ => (),
+        }
+        self.next_route(now, req).map(Attempt::Cloud).or_else(|| {
+            Gpu::ALL
+                .into_iter()
+                .find(|&g| self.available(now, req, g))
+                .map(Attempt::Local)
+        })
     }
 
     fn advance(&mut self, now: Millis, id: RequestId, out: &mut Vec<Effect>) {
@@ -360,56 +407,29 @@ impl Core {
         out.push(Effect::Dispatch { id, dispatch });
     }
 
-    fn next_route(&self, now: Millis, req: &Request) -> Option<Route> {
-        if req.lane == Lane::Local || now < self.cloud_off_until || req.models.len() >= MAX_TRIED {
+    fn next_route(&self, now: Millis, req: &Request) -> Option<Arc<Route>> {
+        if req.lane != Lane::Auto || req.models.len() >= MAX_TRIED {
             return None;
         }
-        let affinity = self
-            .sessions
-            .get(req.session.as_ref())
-            .and_then(|a| a.seller.as_ref());
-        let blocked = |s: &SellerId| self.blocked.get(s).is_some_and(|&until| now < until);
-        let mut best: Option<(Score, Option<Tps>, Reverse<Micro>, Route)> = None;
-        for m in self
-            .beat
+        self.beat
             .as_ref()?
-            .candidates(now)
-            .filter(|m| !req.models.contains(&m.model) && !self.is_ejected(&m.model, now))
-        {
-            if best.as_ref().is_some_and(|b| b.0 > m.score) {
-                break;
-            }
-            let Some(route) = m.route(blocked, affinity) else {
-                continue;
-            };
-            let (speed, cheapest) = m.reach(&route);
-            let key = (m.score, speed, Reverse(cheapest));
-            if best.as_ref().is_none_or(|b| key > (b.0, b.1, b.2)) {
-                best = Some((key.0, key.1, key.2, route));
-            }
-        }
-        best.map(|b| b.3)
+            .routes(now)
+            .find(|(m, _)| !req.models.contains(&m.model) && !self.is_ejected(&m.model, now))
+            .map(|(_, route)| Arc::clone(route))
     }
 
     fn is_ejected(&self, model: &ModelId, now: Millis) -> bool {
         self.ejected.get(model).is_some_and(|s| now < s.until)
     }
 
-    fn gpu_order(&self, req: &Request) -> [Gpu; 2] {
-        match self.sessions.get(req.session.as_ref()).and_then(|a| a.gpu) {
-            Some(Gpu::Rtx3090) => [Gpu::Rtx3090, Gpu::Rtx5090],
-            _ => Gpu::ALL,
-        }
-    }
-
     fn usable(&self, now: Millis, req: &Request, g: Gpu) -> bool {
-        req.gpus & g.bit() == 0 && self.cards[g.index()].down_until <= now
+        !matches!(req.lane, Lane::Pinned(pin) if pin != g)
+            && req.gpus & g.bit() == 0
+            && self.cards[g.index()].down_until <= now
     }
 
-    fn free_gpu(&self, now: Millis, req: &Request) -> Option<Gpu> {
-        self.gpu_order(req)
-            .into_iter()
-            .find(|&g| self.usable(now, req, g) && self.cards[g.index()].busy < Gpu::SLOTS)
+    fn available(&self, now: Millis, req: &Request, g: Gpu) -> bool {
+        self.cards[g.index()].busy < Gpu::SLOTS && self.usable(now, req, g)
     }
 
     fn could_wait(&self, now: Millis, req: &Request) -> bool {
@@ -424,18 +444,34 @@ impl Core {
     }
 
     fn wake(&mut self, now: Millis, out: &mut Vec<Effect>) {
-        let mut kept = VecDeque::with_capacity(self.waiting.len());
-        while let Some(id) = self.waiting.pop_front() {
-            match self
+        let mut i = 0;
+        while i < self.waiting.len() {
+            let id = self.waiting[i];
+            let attempt = self
                 .requests
                 .get(&id)
-                .and_then(|r| self.next_attempt(now, r))
-            {
-                Some(attempt) => self.launch(id, attempt, out),
-                None => kept.push_back(id),
+                .and_then(|r| self.next_attempt(now, r));
+            if let Some(attempt) = attempt {
+                self.waiting.remove(i);
+                self.launch(id, attempt, out);
+            } else {
+                i += 1;
             }
         }
-        self.waiting = kept;
+    }
+
+    // Completing or cancelling one local request creates exactly one vacancy.
+    fn refill(&mut self, now: Millis, gpu: Option<Gpu>, out: &mut Vec<Effect>) {
+        let Some(gpu) = gpu else { return };
+        self.release(Some(gpu));
+        if let Some((i, id)) = self.waiting.iter().enumerate().find_map(|(i, &id)| {
+            let req = self.requests.get(&id)?;
+            matches!(self.next_attempt(now, req), Some(Attempt::Local(g)) if g == gpu)
+                .then_some((i, id))
+        }) {
+            self.waiting.remove(i);
+            self.launch(id, Attempt::Local(gpu), out);
+        }
     }
 
     fn failed(&mut self, now: Millis, id: RequestId, cause: Cause, out: &mut Vec<Effect>) {
@@ -477,7 +513,7 @@ impl Core {
         else {
             return;
         };
-        let route = route.clone();
+        let route = Arc::clone(route);
         let seller = seller.filter(|s| route.serves(s));
         self.audit(now, &route, seller, usage, out);
     }
@@ -492,21 +528,11 @@ impl Core {
             {
                 self.ejected.remove(&m.model);
             }
-            for s in &m.sellers {
-                if self
-                    .blocked
-                    .get(&s.id)
-                    .is_some_and(|&until| fresh(until, BLOCK_MS))
-                {
-                    self.blocked.remove(&s.id);
-                }
-            }
         }
     }
 
     fn penalize_cloud(&mut self, now: Millis, model: &ModelId, cause: Cause) {
         match cause {
-            Cause::Status(401 | 402) => self.cloud_off_until = now.after(CLOUD_OFF_MS),
             Cause::Status(code) if (400..500).contains(&code) && !matches!(code, 408 | 429) => (),
             _ => self.eject(now, model),
         }
@@ -563,14 +589,33 @@ impl Core {
         let Phase::Trying(attempt) = &req.phase else {
             return;
         };
-        let (seller, gpu, model) = match attempt {
-            Attempt::Cloud(route) => (
-                seller.filter(|s| route.serves(s)),
-                None,
-                Some(route.model.clone()),
-            ),
-            Attempt::Local(g) => (None, Some(*g), None),
+        let seller = match attempt {
+            Attempt::Cloud(route) => {
+                if self
+                    .ejected
+                    .get(&route.model)
+                    .is_some_and(|s| s.blame == Blame::Fault)
+                {
+                    self.ejected.remove(&route.model);
+                }
+                seller.filter(|s| route.serves(s))
+            }
+            Attempt::Local(_) => None,
         };
+        if let Some(session) = req.session.take() {
+            self.sessions.touch(session, |a| {
+                a.target = Some(match attempt {
+                    Attempt::Cloud(route) => {
+                        let previous = match a.target.take() {
+                            Some(CacheTarget::Cloud(old, prior)) if old == route.model => prior,
+                            _ => None,
+                        };
+                        CacheTarget::Cloud(route.model.clone(), seller.clone().or(previous))
+                    }
+                    Attempt::Local(g) => CacheTarget::Local(*g),
+                });
+            });
+        }
         let Phase::Trying(attempt) = std::mem::replace(
             &mut req.phase,
             Phase::Waiting {
@@ -579,25 +624,7 @@ impl Core {
         ) else {
             return;
         };
-        req.phase = Phase::Streaming {
-            attempt,
-            seller: seller.clone(),
-        };
-        let session = req.session.clone();
-        if let Some(m) = model
-            && self
-                .ejected
-                .get(&m)
-                .is_some_and(|s| s.blame == Blame::Fault)
-        {
-            self.ejected.remove(&m);
-        }
-        if let Some(s) = session {
-            self.sessions.touch(&s, |a| match gpu {
-                None => a.seller = seller.or(a.seller.take()),
-                Some(g) => a.gpu = Some(g),
-            });
-        }
+        req.phase = Phase::Streaming { attempt, seller };
     }
 
     fn finished(
@@ -617,8 +644,8 @@ impl Core {
         let Some(req) = self.requests.remove(&id) else {
             return;
         };
-        self.release(req.phase.gpu());
-        match (&req.phase, usage) {
+        let gpu = req.phase.gpu();
+        match (req.phase, usage) {
             (
                 Phase::Streaming {
                     attempt: Attempt::Cloud(route),
@@ -626,12 +653,14 @@ impl Core {
                 },
                 Some(u),
             ) => {
-                self.audit(now, route, seller.clone(), u, out);
+                self.audit(now, &route, seller, u, out);
             }
-            (Phase::Trying(Attempt::Cloud(route)), Some(u)) => self.audit(now, route, None, u, out),
+            (Phase::Trying(Attempt::Cloud(route)), Some(u)) => {
+                self.audit(now, &route, None, u, out)
+            }
             _ => (),
         }
-        self.wake(now, out);
+        self.refill(now, gpu, out);
     }
 
     fn audit(
@@ -646,18 +675,12 @@ impl Core {
             return;
         };
         self.ledger.spend = self.ledger.spend.plus(charged);
-        let limit = Spend::of(u.prompt, route.input_of(seller.as_ref()))
-            .plus(Spend::of(u.completion, AUDIT_CAP))
-            .plus(Spend::new(1));
+        let limit =
+            Spend::of(u.prompt, route.input_of(seller.as_ref())).plus(Spend::of(u.completion, CAP));
         if charged <= limit {
             return;
         }
         self.ledger.overcharges = self.ledger.overcharges.saturating_add(1);
-        if let Some(s) = &seller
-            && (self.blocked.len() < MAX_PENALTIES || self.blocked.contains_key(s))
-        {
-            self.blocked.insert(s.clone(), now.after(BLOCK_MS));
-        }
         self.fine(now, &route.model);
         out.push(Effect::Overcharge {
             model: route.model.clone(),
@@ -674,27 +697,25 @@ impl Core {
         if matches!(req.phase, Phase::Waiting { .. }) {
             self.waiting.retain(|w| *w != id);
         }
-        self.release(req.phase.gpu());
-        self.wake(now, out);
+        self.refill(now, req.phase.gpu(), out);
     }
 
     fn tick(&mut self, now: Millis, out: &mut Vec<Effect>) {
-        let expired: Vec<RequestId> = self
-            .waiting
-            .iter()
-            .copied()
-            .filter(|id| {
-                self.requests.get(id).is_some_and(|r| {
-                    matches!(r.phase, Phase::Waiting { since } if now.since(since) >= WAIT_LIMIT_MS)
-                })
-            })
-            .collect();
-        for id in expired {
-            self.waiting.retain(|w| *w != id);
-            self.requests.remove(&id);
-            self.refuse(id, Refusal::Waited, out);
+        // One bounded pass: rotate survivors back into their original FIFO order.
+        for _ in 0..self.waiting.len() {
+            let Some(id) = self.waiting.pop_front() else {
+                break;
+            };
+            let expired = self.requests.get(&id).is_some_and(|r| {
+                matches!(r.phase, Phase::Waiting { since } if now.since(since) >= WAIT_LIMIT_MS)
+            });
+            if expired {
+                self.requests.remove(&id);
+                self.refuse(id, Refusal::Waited, out);
+            } else {
+                self.waiting.push_back(id);
+            }
         }
-        self.blocked.retain(|_, until| now < *until);
         self.ejected
             .retain(|_, s| now.since(s.until) <= EJECT_MAX_MS);
         self.wake(now, out);
@@ -729,7 +750,6 @@ impl Core {
             && self.waiting.len() <= MAX_WAITING
             && self.sessions.map.len() <= MAX_SESSIONS
             && self.sessions.order.len() == self.sessions.map.len()
-            && self.blocked.len() <= MAX_PENALTIES
             && self.ejected.len() <= MAX_PENALTIES;
         if !bounded {
             return Err(Violation::Bounds);
@@ -766,13 +786,6 @@ impl Core {
                 .filter(|(_, s)| now < s.until)
                 .map(|(m, s)| (m.clone(), s.until))
                 .collect(),
-            blocked: self
-                .blocked
-                .iter()
-                .filter(|(_, u)| now < **u)
-                .map(|(s, u)| (s.clone(), *u))
-                .collect(),
-            cloud_off_until: (now < self.cloud_off_until).then_some(self.cloud_off_until),
             ledger: self.ledger,
             sessions: self.sessions.map.len(),
         }
@@ -795,15 +808,13 @@ impl Core {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Status {
-    pub plan: Vec<Route>,
+    pub plan: Vec<Arc<Route>>,
     pub local: Option<String>,
     pub books_at: Option<Millis>,
     pub cards: [Card; 2],
     pub waiting: usize,
     pub inflight: usize,
     pub ejected: Vec<(ModelId, Millis)>,
-    pub blocked: Vec<(SellerId, Millis)>,
-    pub cloud_off_until: Option<Millis>,
     pub ledger: Ledger,
     pub sessions: usize,
 }
@@ -813,7 +824,7 @@ mod tests {
     use super::*;
     use crate::{
         book::{Market, Offer, Speeds},
-        domain::Score,
+        domain::{Score, Tps},
     };
 
     const T0: Millis = Millis::new(1_000_000);
@@ -1070,7 +1081,7 @@ mod tests {
     }
 
     #[test]
-    fn overcharges_block_the_seller_and_fine_the_model_until_expiry() {
+    fn overcharges_rotate_the_model_without_banning_its_sellers() {
         let mut c = Core::default();
         let kimi = ModelId::try_from("kimi-k3").unwrap();
         run(
@@ -1091,7 +1102,7 @@ mod tests {
         let usage = Usage {
             prompt: Tokens::new(1_000_000),
             completion: Tokens::new(1_000_000),
-            charged: Some(Spend::new(150_102)),
+            charged: Some(Spend::new(50_101)),
         };
         let out = run(
             &mut c,
@@ -1129,9 +1140,12 @@ mod tests {
             panic!("expected a cloud dispatch, got {next:?}")
         };
         assert_eq!(r.model.as_str(), "glm-5.4");
-        assert_eq!(r.ids().map(SellerId::as_str).collect::<Vec<_>>(), ["s2"]);
+        assert_eq!(
+            r.ids().map(SellerId::as_str).collect::<Vec<_>>(),
+            ["s1", "s2"]
+        );
         let fine = Usage {
-            charged: Some(Spend::new(150_101)),
+            charged: Some(Spend::new(50_100)),
             ..usage
         };
         run(
@@ -1193,15 +1207,7 @@ mod tests {
         assert_eq!(target(&out), ["2:RTX 5090"]);
         assert_eq!(
             target(&run(&mut c, T0, arrive(3, "t", Lane::Auto))),
-            ["3:RTX 5090"]
-        );
-        assert_eq!(
-            target(&run(
-                &mut c,
-                T0.after(CLOUD_OFF_MS),
-                arrive(4, "t", Lane::Auto)
-            )),
-            ["4:gpt-6.2-sol"]
+            ["3:gpt-6.2-sol"]
         );
     }
 
@@ -1320,7 +1326,6 @@ mod tests {
             },
         );
         assert_eq!(target(&out), ["1:glm-5.4"]);
-        assert!(c.blocked.contains_key(&SellerId::try_from("s1").unwrap()));
         assert_eq!(
             (c.ledger.spend, c.ledger.overcharges),
             (Spend::new(1_000_000), 1)
@@ -1376,8 +1381,17 @@ mod tests {
             target(&run(&mut c, T0, arrive(1, "x", Lane::Auto))),
             ["1:aaa"]
         );
-        c.blocked
-            .insert(SellerId::try_from("fast").unwrap(), T0.after(60_000));
+        let slower = model("aaa", &[offer("slow", 1_000)], &speeds);
+        let mid = model("bbb", &[offer("mid", 1_000)], &speeds);
+        run(
+            &mut c,
+            T0,
+            Input::Books(Heartbeat::new(
+                T0,
+                Score::try_from(24.0).unwrap(),
+                vec![slower, mid],
+            )),
+        );
         assert_eq!(
             target(&run(&mut c, T0, arrive(2, "y", Lane::Auto))),
             ["2:bbb"]
@@ -1385,10 +1399,9 @@ mod tests {
     }
 
     #[test]
-    fn small_overcharges_pass_and_a_relisted_seller_is_forgiven() {
+    fn over_cap_rotates_until_a_new_book() {
         let mut c = Core::default();
         let glm = ModelId::try_from("glm-5.4").unwrap();
-        let s1 = SellerId::try_from("s1").unwrap();
         run(&mut c, T0, Input::Books(beat(&[("glm-5.4", 37.2)])));
         let charge = |c: &mut Core, id: u64, charged: u64| {
             run(c, T0, arrive(id, "s", Lane::Auto));
@@ -1413,18 +1426,15 @@ mod tests {
                 },
             )
         };
-        assert!(charge(&mut c, 1, 150_001).is_empty());
-        assert_eq!(target(&charge(&mut c, 2, 150_002)), ["over:glm-5.4"]);
-        assert!(c.blocked.contains_key(&s1) && c.is_ejected(&glm, T0));
+        assert!(charge(&mut c, 1, 50_000).is_empty());
+        assert_eq!(target(&charge(&mut c, 2, 50_001)), ["over:glm-5.4"]);
+        assert!(c.is_ejected(&glm, T0));
         run(&mut c, T0, Input::Books(beat(&[("glm-5.4", 37.2)])));
-        assert!(
-            c.blocked.contains_key(&s1),
-            "a book from before the overcharge must not forgive it"
-        );
+        assert!(c.is_ejected(&glm, T0));
         let mut relisted = beat(&[("glm-5.4", 37.2)]);
         relisted.at = T0.after(1);
         run(&mut c, T0.after(1), Input::Books(relisted));
-        assert!(!c.blocked.contains_key(&s1) && !c.is_ejected(&glm, T0.after(1)));
+        assert!(!c.is_ejected(&glm, T0.after(1)));
     }
 
     #[test]
@@ -1454,75 +1464,191 @@ mod tests {
     }
 
     #[test]
-    fn status_lists_penalties_only_until_they_lapse() {
+    fn fresh_sessions_choose_quality_and_cached_sessions_only_move_when_required() {
         let mut c = Core::default();
-        c.eject(T0, &ModelId::try_from("glm-5.4").unwrap());
-        c.blocked
-            .insert(SellerId::try_from("s1").unwrap(), T0.after(BLOCK_MS));
-        c.cloud_off_until = T0.after(CLOUD_OFF_MS);
-        run(&mut c, T0.after(1), Input::Tick);
-        let s = c.status(T0);
+        let luna = ("gpt-6-luna", 24.38);
+        let opus = ("claude-opus-5.5", 55.13);
+        let fable = ("claude-fable-5.2", 61.62);
+        let flash = ("deepseek-v4.1-flash-1017", 31.22);
+        run(&mut c, T0, Input::Books(beat(&[luna, flash])));
         assert_eq!(
-            (s.ejected.len(), s.blocked.len(), s.cloud_off_until),
-            (1, 1, Some(T0.after(CLOUD_OFF_MS)))
+            target(&run(&mut c, T0, arrive(1, "old", Lane::Auto))),
+            ["1:deepseek-v4.1-flash-1017"]
         );
-        assert!(c.status(T0.after(EJECT_BASE_MS)).ejected.is_empty());
-        assert!(c.status(T0.after(BLOCK_MS)).blocked.is_empty());
-        assert_eq!(c.status(T0.after(CLOUD_OFF_MS)).cloud_off_until, None);
-    }
-
-    #[test]
-    fn blocks_lapse_exactly_at_their_deadline() {
-        let mut c = Core::default();
-        run(&mut c, T0, Input::Books(beat(&[("glm-5.4", 37.2)])));
-        c.blocked
-            .insert(SellerId::try_from("s1").unwrap(), T0.after(1_000));
-        let sellers = |c: &Core, at: Millis| -> Vec<String> {
-            c.status(at).plan[0]
-                .ids()
-                .map(|s| s.as_str().to_owned())
-                .collect()
-        };
-        assert_eq!(sellers(&c, T0.after(999)), ["s2"]);
-        assert_eq!(sellers(&c, T0.after(1_000)), ["s1", "s2"]);
-    }
-
-    #[test]
-    fn a_full_block_list_still_fines_the_model() {
-        let mut c = Core::default();
-        run(&mut c, T0, Input::Books(beat(&[("glm-5.4", 37.2)])));
-        for i in 0..MAX_PENALTIES {
-            let s = SellerId::try_from(format!("b{i}").as_str()).unwrap();
-            c.blocked.insert(s, T0.after(BLOCK_MS));
-        }
-        run(&mut c, T0, arrive(1, "s", Lane::Auto));
         run(
             &mut c,
             T0,
             Input::Committed {
                 id: RequestId::new(1),
-                seller: SellerId::try_from("s1").ok(),
+                seller: None,
             },
         );
-        let usage = Usage {
-            prompt: Tokens::new(1),
-            completion: Tokens::new(1),
-            charged: Some(Spend::new(1_000_000)),
-        };
-        let out = run(
+        run(
             &mut c,
             T0,
             Input::Finished {
                 id: RequestId::new(1),
-                usage: Some(usage),
+                usage: None,
             },
         );
-        assert_eq!(target(&out), ["over:glm-5.4"]);
-        assert!(!c.blocked.contains_key(&SellerId::try_from("s1").unwrap()));
-        assert!(c.is_ejected(
-            &ModelId::try_from("glm-5.4").unwrap(),
-            T0.after(EJECT_MAX_MS - 1)
-        ));
+        run(&mut c, T0, Input::Books(beat(&[luna, opus, fable, flash])));
+        assert_eq!(
+            target(&run(&mut c, T0, arrive(2, "old", Lane::Auto))),
+            ["2:deepseek-v4.1-flash-1017"]
+        );
+        assert_eq!(
+            target(&run(&mut c, T0, arrive(3, "new", Lane::Auto))),
+            ["3:claude-fable-5.2"]
+        );
+        run(
+            &mut c,
+            T0,
+            Input::SessionEnded(SessionId::try_from("old").unwrap()),
+        );
+        run(
+            &mut c,
+            T0,
+            Input::Committed {
+                id: RequestId::new(2),
+                seller: None,
+            },
+        );
+        assert_eq!(
+            target(&run(&mut c, T0, arrive(4, "old", Lane::Auto))),
+            ["4:claude-fable-5.2"]
+        );
+        run(
+            &mut c,
+            T0,
+            Input::Committed {
+                id: RequestId::new(3),
+                seller: None,
+            },
+        );
+        run(&mut c, T0, Input::Books(beat(&[luna, opus])));
+        assert_eq!(
+            target(&run(&mut c, T0, arrive(5, "new", Lane::Auto))),
+            ["5:claude-opus-5.5"]
+        );
+    }
+
+    #[test]
+    fn a_price_change_moves_a_cached_session_to_the_best_remaining_model() {
+        let mut c = Core::default();
+        let price_book = |price| {
+            let market = |id, score, output| {
+                Market::new(
+                    ModelId::try_from(id).unwrap(),
+                    Score::try_from(score).unwrap(),
+                    T0,
+                    &[offer("inferhub", output)],
+                    &Speeds::new(),
+                    T0,
+                )
+                .unwrap()
+            };
+            Input::Books(Heartbeat::new(
+                T0,
+                Score::try_from(23.91).unwrap(),
+                vec![
+                    market("claude-fable-5.2", 61.62, price),
+                    market("claude-opus-5.5", 55.13, 50_000),
+                    market("gpt-6-luna", 24.38, 500),
+                ],
+            ))
+        };
+        run(&mut c, T0, price_book(50_000));
+        assert_eq!(
+            target(&run(&mut c, T0, arrive(1, "a", Lane::Auto))),
+            ["1:claude-fable-5.2"]
+        );
+        run(
+            &mut c,
+            T0,
+            Input::Committed {
+                id: RequestId::new(1),
+                seller: SellerId::try_from("inferhub").ok(),
+            },
+        );
+        run(
+            &mut c,
+            T0,
+            Input::Finished {
+                id: RequestId::new(1),
+                usage: None,
+            },
+        );
+        run(&mut c, T0, price_book(50_001));
+        assert_eq!(
+            target(&run(&mut c, T0, arrive(2, "a", Lane::Auto))),
+            ["2:claude-opus-5.5"]
+        );
+    }
+
+    #[test]
+    fn precommit_errors_advance_without_repeating_or_pausing_other_chats() {
+        for code in [401, 402, 403, 404, 408, 429, 500, 503] {
+            let mut c = Core::default();
+            run(
+                &mut c,
+                T0,
+                Input::Books(beat(&[("best", 50.09), ("next", 50.01), ("third", 30.0)])),
+            );
+            assert_eq!(
+                target(&run(&mut c, T0, arrive(1, "a", Lane::Auto))),
+                ["1:best"]
+            );
+            for expected in ["1:next", "1:third", "1:RTX 5090"] {
+                let effect = run(
+                    &mut c,
+                    T0,
+                    Input::Failed {
+                        id: RequestId::new(1),
+                        cause: Cause::Status(code),
+                    },
+                );
+                assert_eq!(target(&effect), [expected], "{code}");
+            }
+            if matches!(code, 401 | 402) {
+                assert_eq!(
+                    target(&run(&mut c, T0, arrive(2, "b", Lane::Auto))),
+                    ["2:best"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_chats_share_the_same_slots_and_do_not_block_the_other_card() {
+        let mut c = Core::default();
+        for id in 1..=4 {
+            run(&mut c, T0, arrive(id, "a", Lane::Pinned(Gpu::Rtx5090)));
+            run(&mut c, T0, arrive(id + 4, "b", Lane::Pinned(Gpu::Rtx3090)));
+        }
+        assert_eq!(c.cards().map(|g| g.busy), [4, 4]);
+        assert!(run(&mut c, T0, arrive(9, "c", Lane::Pinned(Gpu::Rtx5090))).is_empty());
+        assert!(run(&mut c, T0, arrive(10, "d", Lane::Auto)).is_empty());
+        assert_eq!(
+            target(&run(
+                &mut c,
+                T0,
+                Input::Cancelled {
+                    id: RequestId::new(5)
+                }
+            )),
+            ["10:RTX 3090"]
+        );
+        assert_eq!(
+            target(&run(
+                &mut c,
+                T0,
+                Input::Cancelled {
+                    id: RequestId::new(1)
+                }
+            )),
+            ["9:RTX 5090"]
+        );
+        assert_eq!(c.cards().map(|g| g.busy), [4, 4]);
     }
 
     fn broken(corrupt: impl FnOnce(&mut Core)) -> Result<(), Violation> {
@@ -1600,15 +1726,6 @@ mod tests {
         assert_eq!(
             broken(|c| {
                 for i in 0..=MAX_PENALTIES {
-                    let s = SellerId::try_from(format!("b{i}").as_str()).unwrap();
-                    c.blocked.insert(s, T0);
-                }
-            }),
-            Err(Violation::Bounds)
-        );
-        assert_eq!(
-            broken(|c| {
-                for i in 0..=MAX_PENALTIES {
                     let m = ModelId::try_from(format!("e{i}").as_str()).unwrap();
                     c.ejected.insert(m, Strike::default());
                 }
@@ -1631,9 +1748,10 @@ mod tests {
     fn sessions_forget_the_least_recent_first() {
         let mut s = Sessions::default();
         let id = |i: usize| SessionId::try_from(format!("s{i}")).unwrap();
-        (0..MAX_SESSIONS).for_each(|i| s.touch(&id(i), |a| a.gpu = Some(Gpu::Rtx3090)));
-        s.touch(&id(0), |_| ());
-        s.touch(&id(MAX_SESSIONS), |_| ());
+        (0..MAX_SESSIONS)
+            .for_each(|i| s.touch(id(i), |a| a.target = Some(CacheTarget::Local(Gpu::Rtx3090))));
+        s.touch(id(0), |_| ());
+        s.touch(id(MAX_SESSIONS), |_| ());
         assert_eq!(s.map.len(), MAX_SESSIONS);
         assert!(s.get(Some(&id(0))).is_some() && s.get(Some(&id(1))).is_none());
     }

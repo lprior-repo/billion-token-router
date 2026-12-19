@@ -29,7 +29,7 @@ fuzz_target!(|data| {
         return;
     };
     let max_tokens = Tokens::new(500);
-    let route = cloud_route();
+    let route = std::sync::Arc::new(cloud_route());
     let mut out = Vec::new();
 
     body.render(

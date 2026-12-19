@@ -90,7 +90,9 @@ impl Benchmarks {
             "deepseek-v4.1-flash" => self.measured(model).filter(|s| {
                 s.creator.eq_ignore_ascii_case("DeepSeek") && s.name == "DeepSeek V4.1 Flash (Max)"
             }),
-            _ => self.qualify(model),
+            // The AA 35 newsletter cutoff does not apply to routing. The
+            // caller compares each verified worker with the local baseline.
+            _ => self.measured(model),
         }
     }
 
@@ -227,9 +229,12 @@ pub fn wanted_targets<'a>(
     candidates
         .into_iter()
         .filter_map(|id| {
-            let s = scores
-                .worker_score(id)
-                .filter(|b| b.effort.eq_ignore_ascii_case("max"))?;
+            let s = scores.worker_score(id).filter(|b| {
+                b.effort
+                    .split(',')
+                    .next()
+                    .is_some_and(|e| e.trim().eq_ignore_ascii_case("max"))
+            })?;
             Some((
                 ModelId::try_from(id).ok()?,
                 DomainScore::try_from(s.score).ok()?,
@@ -369,6 +374,10 @@ mod tests {
                     ModelId::try_from("gpt-6-sol")?,
                     DomainScore::try_from(50.0)?
                 ),
+                (
+                    ModelId::try_from("muse-ember")?,
+                    DomainScore::try_from(36.1 - SURPLUS_TO_AA)?
+                ),
             ]
         );
         Ok(())
@@ -432,7 +441,24 @@ mod tests {
     }
 
     #[test]
-    fn wanted_targets_need_max_effort_above_floor_and_local() -> Result<()> {
+    fn annotated_max_effort_is_eligible_for_flagship_models() -> Result<()> {
+        let mut b = Benchmarks::default();
+        let local = DomainScore::try_from(24.0)?;
+        for (id, score) in [("claude-fable-5.2", 61.6), ("claude-opus-5.5", 55.1)] {
+            b.scores.insert(
+                slug(id),
+                entry(score, "Max, Default Fallback", id, "Anthropic"),
+            );
+            assert!(
+                wanted_targets(&b, local, crate::TARGETS)
+                    .contains(&(ModelId::try_from(id)?, DomainScore::try_from(score)?))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wanted_targets_need_max_effort_above_local() -> Result<()> {
         let mut b = Benchmarks::default();
         b.scores
             .insert(slug("glm-5.4"), entry(37.2, "MAX", "GLM-5.4", "zhipu"));
@@ -485,7 +511,10 @@ mod tests {
         };
         b.scores.insert(slug(dated), entry(34.999));
         assert!(b.qualify(dated).is_none());
-        assert!(b.worker_score(dated).is_none());
+        assert_eq!(
+            wanted_targets(&b, DomainScore::try_from(24.0)?, [dated]),
+            vec![(ModelId::try_from(dated)?, DomainScore::try_from(34.999)?)]
+        );
         b.scores.insert(slug(dated), entry(35.0));
         assert!(b.qualify(dated).is_some());
         assert!(
