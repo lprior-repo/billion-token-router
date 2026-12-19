@@ -77,13 +77,16 @@ pub const TARGETS: [&str; 7] = [
     "gpt-6-sol",
 ];
 
-/// Highest minNN floor an offer satisfies, from its combined list-vs-ask discount.
-/// Integer percent, rounded down, so the floor never overstates the discount.
-pub fn floor_for(list: u128, ask: u128) -> Option<u8> {
-    if list == 0 || ask > list {
-        return None;
-    }
-    let percent = (list - ask) * 100 / list;
+fn discount(list: u128, ask: u128) -> Option<u128> {
+    (list > 0 && ask <= list).then(|| (list - ask) * 100 / list)
+}
+
+/// Highest minNN floor an offer clears. The gateway gates every request at both ends of its
+/// output range: the prompt alone (input prices only) and the prompt plus `max_tokens` of
+/// output. Any blend lies between the two per-side discounts, so the weaker side is a floor
+/// the gateway never rejects. Integer percent, rounded down, so it never overstates a discount.
+pub fn floor_for(list_in: u128, ask_in: u128, list_out: u128, ask_out: u128) -> Option<u8> {
+    let percent = discount(list_in, ask_in)?.min(discount(list_out, ask_out)?);
     let floor = u8::try_from(percent.min(u128::from(MAX_FLOOR))).ok()?;
     (floor >= MIN_FLOOR).then_some(floor)
 }

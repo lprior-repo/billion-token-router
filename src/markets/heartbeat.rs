@@ -12,18 +12,21 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 const FILE: &str = "heartbeat.json";
 
-// Returns (output price, seller, minNN floor). The floor comes from the combined list-vs-ask
-// discount in integer arithmetic, so it never trusts a rounded percentage.
+// Returns (output price, seller, minNN floor). The floor is the weaker of the input and output
+// discounts in integer arithmetic, so it never trusts a rounded percentage.
 fn offer(row: &Value) -> Option<(u64, &str, u8)> {
     let price = row["effective_output_per_1m"].as_u64()?;
     let seller = row["provider_id"].as_str()?;
     if price > MAX_OUTPUT || !valid(seller) || !available(row) {
         return None;
     }
-    let list = u128::from(row["direct_input_per_1m"].as_u64()?)
-        + u128::from(row["direct_output_per_1m"].as_u64()?);
-    let ask = u128::from(row["effective_input_per_1m"].as_u64()?) + u128::from(price);
-    Some((price, seller, floor_for(list, ask)?))
+    let floor = floor_for(
+        row["direct_input_per_1m"].as_u64()?.into(),
+        row["effective_input_per_1m"].as_u64()?.into(),
+        row["direct_output_per_1m"].as_u64()?.into(),
+        price.into(),
+    )?;
+    Some((price, seller, floor))
 }
 fn select(id: &str, score: f64, data: &Value, now: i64) -> Result<Vec<Sale>> {
     let (book_ms, rows) = order_book(id, data, now)?;
@@ -245,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn floor_follows_the_discount_down_to_ninety_and_never_overstates_it() {
+    fn floor_follows_the_weaker_side_down_to_ninety_and_never_overstates_it() {
         for (ask, expected) in [
             (0, Some(99)),
             (1, Some(99)),
@@ -254,26 +257,33 @@ mod tests {
             (10, Some(90)),
             (11, None),
         ] {
-            assert_eq!(floor_for(100, ask), expected, "ask {ask}");
+            assert_eq!(floor_for(100, ask, 100, 0), expected, "in {ask}");
+            assert_eq!(floor_for(100, 0, 100, ask), expected, "out {ask}");
+            assert_eq!(floor_for(100, ask, 100, ask), expected, "both {ask}");
         }
-        assert_eq!(floor_for(0, 0), None);
-        assert_eq!(floor_for(100, 101), None);
+        // An input-heavy request is gated on input prices alone, so the input side can bind.
+        assert_eq!(floor_for(100, 10, 100, 0), Some(90));
+        assert_eq!(floor_for(100, 0, 100, 10), Some(90));
+        assert_eq!(floor_for(0, 0, 100, 0), None);
+        assert_eq!(floor_for(100, 0, 0, 0), None);
+        assert_eq!(floor_for(100, 101, 100, 0), None);
         // 98.99% is a 98 floor, not 99.
-        assert_eq!(floor_for(10_000, 101), Some(98));
+        assert_eq!(floor_for(10_000, 101, 10_000, 0), Some(98));
     }
 
     #[test]
     fn each_seller_is_routed_through_its_own_tightest_floor() -> Result<()> {
         let now = 1_000_000;
-        // list 5_000_000: ask 50_000 = 1% (min99), 60_000 = 1.2% (min98), 600_000 = 12% (none).
+        // Input list is 1_000_000 and output list 4_000_000, so the input side binds: an input
+        // ask of 10_000 is 1% off (min99), 20_000 is 2% (min98), 300_000 is 30% (below min90).
         let data = book(
             "glm-5.4",
             now,
             vec![
                 row("a", 0, 10_000),
-                row("b", 50_000, 9_999),
-                row("c", 60_000, 5_000),
-                row("d", 600_000, 0),
+                row("b", 10_000, 9_999),
+                row("c", 20_000, 5_000),
+                row("d", 300_000, 0),
                 row("e", 0, 10_001),
             ],
         );
@@ -282,7 +292,7 @@ mod tests {
             .iter()
             .map(|s| (s.provider_id.as_str(), s.floor))
             .collect();
-        assert_eq!(floors, [("a", 99), ("b", 98), ("c", 98)]);
+        assert_eq!(floors, [("a", 99), ("b", 99), ("c", 98)]);
         Ok(())
     }
 
@@ -295,7 +305,7 @@ mod tests {
             vec![row("a", 0, 9_000), row("a", 60_000, 1_000)],
         );
         let sale = &select("glm-5.4", 41.68, &data, now)?[0];
-        assert_eq!((sale.output_micro, sale.floor), (1_000, 98));
+        assert_eq!((sale.output_micro, sale.floor), (1_000, 94));
         Ok(())
     }
 
@@ -314,7 +324,7 @@ mod tests {
             &first,
             61000,
             vec![
-                row("old", 60_000, 4_000),
+                row("old", 20_000, 4_000),
                 row("new", 0, 500),
                 row("old", 0, 3_500),
             ],
@@ -329,7 +339,7 @@ mod tests {
             (1000, 3_500, 99)
         );
         // The floor slips from 99 to 98: same lease, same since.
-        let slipped = next(&beat, 121000, vec![row("old", 60_000, 3_500)])?;
+        let slipped = next(&beat, 121000, vec![row("old", 20_000, 3_500)])?;
         let slipped = slipped.sale.unwrap();
         assert_eq!((slipped.since_ms, slipped.floor), (1000, 98));
         let expired = next(&beat, 181000, vec![row("old", 0, 10_001)])?;
