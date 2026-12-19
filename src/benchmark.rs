@@ -165,6 +165,31 @@ fn scores(page: &str, only: Option<&str>) -> Result<BTreeMap<String, Option<Scor
     Ok(out)
 }
 
+const SURPLUS_TO_AA: f64 = 3.2;
+const SURPLUS_ONLY: [(&str, &str, &str, f64); 4] = [
+    ("claude-opus-5", "Claude Opus 5 (Max)", "Anthropic", 44.2),
+    ("gpt-6-sol", "GPT-6 Sol (Max)", "OpenAI", 44.1),
+    ("muse-spark-1.3", "Muse Spark 1.3 (Max)", "Meta", 36.6),
+    ("muse-ember", "Muse Ember (Max)", "Meta", 36.1),
+];
+
+fn backfill(cache: &mut Benchmarks) -> bool {
+    let mut changed = false;
+    for (model, name, creator, surplus) in SURPLUS_ONLY {
+        let slot = cache.scores.entry(slug(model)).or_default();
+        if slot.is_none() {
+            *slot = Some(Score {
+                score: surplus - SURPLUS_TO_AA,
+                name: name.into(),
+                creator: creator.into(),
+                effort: "Max".into(),
+            });
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub fn wanted_targets<'a>(
     scores: &Benchmarks,
     local: DomainScore,
@@ -271,6 +296,7 @@ pub fn lookup(
         .collect();
     let (merged, failed) = merge_scores(&mut cache, missing, results);
     changed |= merged;
+    changed |= backfill(&mut cache);
     errors.extend(failed);
     if changed {
         save(dir, "benchmarks.json", &cache)?;
@@ -281,6 +307,34 @@ pub fn lookup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surplus_only_models_are_backfilled_without_overriding_aa() -> Result<()> {
+        let mut b = Benchmarks::default();
+        b.scores.insert(
+            slug("gpt-6-sol"),
+            entry(50.0, "Max", "GPT-6 Sol (Max)", "OpenAI"),
+        );
+        b.scores.insert(slug("claude-opus-5"), None);
+        assert!(backfill(&mut b));
+        assert!(!backfill(&mut b));
+        let local = DomainScore::try_from(24.0)?;
+        let got = wanted_targets(&b, local, ["claude-opus-5", "gpt-6-sol", "muse-ember"]);
+        assert_eq!(
+            got,
+            vec![
+                (
+                    ModelId::try_from("claude-opus-5")?,
+                    DomainScore::try_from(41.0)?
+                ),
+                (
+                    ModelId::try_from("gpt-6-sol")?,
+                    DomainScore::try_from(50.0)?
+                ),
+            ]
+        );
+        Ok(())
+    }
 
     fn entry(score: f64, effort: &str, name: &str, creator: &str) -> Option<Score> {
         Some(Score {

@@ -1,4 +1,6 @@
-use crate::domain::{CAP, Discount, Exposure, Floor, Micro, Millis, ModelId, Score, SellerId, Tps};
+use crate::domain::{
+    AUDIT_CAP, CAP, Discount, Exposure, Floor, Micro, Millis, ModelId, Score, SellerId, Tps,
+};
 use arrayvec::ArrayVec;
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
@@ -171,11 +173,14 @@ fn merge(tally: &mut BTreeMap<SellerId, Tally>, ask: Ask) {
         exposure: Exposure::Clear,
         input: Micro::default(),
     });
-    if ask.output > CAP {
+    if ask.output > AUDIT_CAP {
         entry.exposure = entry.exposure.worst(ask.exposure);
         return;
     }
     entry.input = entry.input.max(ask.input);
+    if ask.output > CAP {
+        return;
+    }
     if let (true, Some(floor)) = (ask.live, ask.floor) {
         let better = entry
             .best
@@ -486,6 +491,24 @@ mod tests {
     }
 
     #[test]
+    fn an_ask_within_the_overcharge_tolerance_neither_lists_nor_excludes_its_seller() {
+        let m = market(
+            &[offer("ih", 12_000, 50_000), offer("ih", 11_000, 54_000)],
+            &Speeds::new(),
+        );
+        assert_eq!(m.sellers.len(), 1);
+        assert_eq!(
+            (m.sellers[0].output, m.sellers[0].input),
+            (Micro::new(50_000), Micro::new(12_000))
+        );
+        let m = market(
+            &[offer("ih", 12_000, 50_000), offer("ih", 11_000, 150_001)],
+            &Speeds::new(),
+        );
+        assert!(m.sellers.is_empty());
+    }
+
+    #[test]
     fn a_pricier_ask_from_the_same_seller_is_gated_out_by_the_floor() {
         let m = market(
             &[offer("ih", 210, 1_050), offer("ih", 70_000, 350_000)],
@@ -494,21 +517,21 @@ mod tests {
         assert_eq!(m.sellers[0].exposure, Exposure::Upto(30));
         assert_eq!(m.route(|_| false, None).unwrap().floor, Floor::MAX);
         let m = market(
-            &[offer("ih", 210, 1_050), offer("ih", 900, 60_000)],
+            &[offer("ih", 210, 1_050), offer("ih", 900, 160_000)],
             &Speeds::new(),
         );
         assert!(
             m.sellers.is_empty(),
             "a 99%-off-input pricey ask is admitted at min99"
         );
-        let mut sick = offer("ih", 900, 60_000);
+        let mut sick = offer("ih", 900, 160_000);
         sick.healthy = false;
         assert!(
             market(&[offer("ih", 210, 1_050), sick], &Speeds::new())
                 .sellers
                 .is_empty()
         );
-        let mut unpriced = offer("ih", 900, 60_000);
+        let mut unpriced = offer("ih", 900, 160_000);
         unpriced.effective_output_per_1m = None;
         assert!(
             market(&[offer("ih", 210, 1_050), unpriced], &Speeds::new())
@@ -516,7 +539,7 @@ mod tests {
                 .is_empty(),
             "an ask with no price must not leave its seller listed"
         );
-        let mut unknown = offer("ih", 900, 60_000);
+        let mut unknown = offer("ih", 900, 160_000);
         unknown.direct_input_per_1m = None;
         assert!(
             market(&[offer("ih", 210, 1_050), unknown], &Speeds::new())
@@ -591,7 +614,7 @@ mod tests {
             &[
                 offer("a", 500, 2_000),
                 offer("b", 2_500, 3_000),
-                offer("a", 3_000, 60_000),
+                offer("a", 3_000, 160_000),
                 offer("c", 4_000, 4_000),
             ],
             &Speeds::new(),
