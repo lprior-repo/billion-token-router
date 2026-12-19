@@ -269,10 +269,10 @@ proptest! {
     fn discount_between_matches_its_definition(list in any::<u64>(), ask in any::<u64>()) {
         let (list, ask) = (Micro::new(list), Micro::new(ask));
         match Discount::between(list, ask) {
-            None => prop_assert!(list.get() == 0 || ask.get() > list.get()),
+            None => prop_assert!(list.get() == 0),
             Some(d) => {
                 prop_assert!(d.get() <= 100);
-                let expected = ((u128::from(list.get()) - u128::from(ask.get())) * 100 / u128::from(list.get())) as u8;
+                let expected = (u128::from(list.get()).saturating_sub(u128::from(ask.get())) * 100 / u128::from(list.get())) as u8;
                 prop_assert_eq!(d.get(), expected);
             }
         }

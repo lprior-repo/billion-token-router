@@ -138,10 +138,12 @@ pub struct Discount(u8);
 impl Discount {
     pub fn between(list: Micro, ask: Micro) -> Option<Self> {
         let (list, ask) = (u128::from(list.get()), u128::from(ask.get()));
-        if list == 0 || ask > list {
+        if list == 0 {
             return None;
         }
-        u8::try_from((list - ask) * 100 / list).ok().map(Self)
+        u8::try_from(list.saturating_sub(ask) * 100 / list)
+            .ok()
+            .map(Self)
     }
     pub const fn get(self) -> u8 {
         self.0
@@ -153,6 +155,7 @@ pub struct Floor(u8);
 
 impl Floor {
     pub const MAX: Floor = Floor(99);
+    pub const ROUTE: Floor = Floor(80);
     pub fn get(self) -> u8 {
         self.0
     }
@@ -355,7 +358,7 @@ mod tests {
         let d = |l, a| Discount::between(Micro::new(l), Micro::new(a)).map(Discount::get);
         assert_eq!(d(100_000, 2_001), Some(97));
         assert_eq!(d(100_000, 0), Some(100));
-        assert_eq!(d(100_000, 100_001), None);
+        assert_eq!(d(100_000, 100_001), Some(0));
         assert_eq!(d(0, 0), None);
         assert_eq!(d(u64::MAX, 1), Some(99));
         let f = |n| Floor::try_from(Discount(n)).map(Floor::get);

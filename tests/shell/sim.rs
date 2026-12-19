@@ -84,7 +84,7 @@ pub fn sol_market() -> Market {
     market(
         "gpt-6.2-sol",
         53.8,
-        &[offer("s1", 200_000, 4_000, 100_000, 2_000)],
+        &[offer("s1", 200_000, 4_000, 20_000, 400)],
     )
 }
 
@@ -110,9 +110,9 @@ pub enum GpuMode {
 pub enum SurplusMode {
     Normal,
     NoBooks,
-    Min50503Hang99,
-    Min50SseError,
-    Min50VisibleThenError,
+    Sol503GlmHang,
+    SseError,
+    VisibleThenError,
 }
 
 pub fn sse(chunks: &[&str]) -> Vec<u8> {
@@ -196,11 +196,24 @@ pub async fn gpu_listener(
     }
 }
 
+fn complete(buf: &[u8]) -> bool {
+    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+    let len = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    buf.len() >= end + 4 + len
+}
+
 pub async fn surplus_conn(
     mut stream: TcpStream,
     mode: SurplusMode,
-    min50: Arc<AtomicUsize>,
-    min99: Arc<AtomicUsize>,
+    sol: Arc<AtomicUsize>,
+    glm: Arc<AtomicUsize>,
 ) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -214,7 +227,7 @@ pub async fn surplus_conn(
             break;
         }
         buf.extend_from_slice(&tmp[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        if complete(&buf) {
             break;
         }
     }
@@ -229,7 +242,7 @@ pub async fn surplus_conn(
         let body = serde_json::json!({"model":"gpt-6.2-sol","book_as_of":now().get(),"offers":[
             {"provider_id":"s1","healthy":true,"available":true,"pricing_mode":"per_token",
              "direct_input_per_1m":200000,"direct_output_per_1m":4000,
-             "effective_input_per_1m":100000,"effective_output_per_1m":2000}]});
+             "effective_input_per_1m":20000,"effective_output_per_1m":400}]});
         respond(&mut stream, JSON_HEAD, &serde_json::to_vec(&body).unwrap()).await;
         return;
     }
@@ -237,15 +250,19 @@ pub async fn surplus_conn(
         respond(&mut stream, JSON_HEAD, br#"{"providers":[]}"#).await;
         return;
     }
-    let is_min50 = path.contains("/min50/");
-    if is_min50 {
-        min50.fetch_add(1, Ordering::SeqCst);
+    assert!(
+        path.contains("/min80/"),
+        "cloud routes gate at min80: {path}"
+    );
+    let is_sol = text.contains("gpt-6.2-sol");
+    if is_sol {
+        sol.fetch_add(1, Ordering::SeqCst);
     } else {
-        min99.fetch_add(1, Ordering::SeqCst);
+        glm.fetch_add(1, Ordering::SeqCst);
     }
     match mode {
         SurplusMode::Normal => {
-            if is_min50 {
+            if is_sol {
                 respond(&mut stream, SSE_HEAD_TRUNC, &sse(SSE_OK)).await;
             } else {
                 respond(
@@ -256,8 +273,8 @@ pub async fn surplus_conn(
                 .await;
             }
         }
-        SurplusMode::Min50503Hang99 => {
-            if is_min50 {
+        SurplusMode::Sol503GlmHang => {
+            if is_sol {
                 respond(
                     &mut stream,
                     JSON_503,
@@ -269,7 +286,7 @@ pub async fn surplus_conn(
                 respond(&mut stream, SSE_HEAD, &sse(SSE_OK)).await;
             }
         }
-        SurplusMode::Min50SseError => {
+        SurplusMode::SseError => {
             respond(
                 &mut stream,
                 SSE_HEAD,
@@ -277,7 +294,7 @@ pub async fn surplus_conn(
             )
             .await;
         }
-        SurplusMode::Min50VisibleThenError => {
+        SurplusMode::VisibleThenError => {
             respond(
                 &mut stream,
                 SSE_HEAD,
@@ -295,17 +312,17 @@ pub async fn surplus_conn(
 pub async fn surplus_listener(
     surplus: SocketAddr,
     mode: SurplusMode,
-    min50: Arc<AtomicUsize>,
-    min99: Arc<AtomicUsize>,
+    sol: Arc<AtomicUsize>,
+    glm: Arc<AtomicUsize>,
 ) -> turmoil::Result {
     let listener = TcpListener::bind(addr(0, 0, 0, 0, surplus.port())).await?;
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             continue;
         };
-        let min50 = min50.clone();
-        let min99 = min99.clone();
-        tokio::spawn(surplus_conn(stream, mode, min50, min99));
+        let sol = sol.clone();
+        let glm = glm.clone();
+        tokio::spawn(surplus_conn(stream, mode, sol, glm));
     }
 }
 
@@ -521,8 +538,8 @@ pub struct Fixture {
     pub gpu_b: SocketAddr,
     pub surplus: SocketAddr,
     pub gpu_hits: Arc<AtomicUsize>,
-    pub min50_hits: Arc<AtomicUsize>,
-    pub min99_hits: Arc<AtomicUsize>,
+    pub sol_hits: Arc<AtomicUsize>,
+    pub glm_hits: Arc<AtomicUsize>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -556,8 +573,8 @@ pub fn fixture(
         gpu_b: addr(127, 0, 0, 1, gpu_b),
         surplus: addr(127, 0, 4, 4, surplus_port),
         gpu_hits: Arc::new(AtomicUsize::new(0)),
-        min50_hits: Arc::new(AtomicUsize::new(0)),
-        min99_hits: Arc::new(AtomicUsize::new(0)),
+        sol_hits: Arc::new(AtomicUsize::new(0)),
+        glm_hits: Arc::new(AtomicUsize::new(0)),
     }
 }
 
@@ -601,14 +618,14 @@ pub fn run_case(fixture: Fixture, case: impl Future<Output = turmoil::Result> + 
     });
     let surplus = fixture.surplus;
     let surplus_mode = fixture.surplus_mode;
-    let min50 = fixture.min50_hits.clone();
-    let min99 = fixture.min99_hits.clone();
+    let sol = fixture.sol_hits.clone();
+    let glm = fixture.glm_hits.clone();
     sim.host(SURPLUS_IP, move || {
         let surplus = surplus;
         let surplus_mode = surplus_mode;
-        let min50 = min50.clone();
-        let min99 = min99.clone();
-        async move { surplus_listener(surplus, surplus_mode, min50, min99).await }
+        let sol = sol.clone();
+        let glm = glm.clone();
+        async move { surplus_listener(surplus, surplus_mode, sol, glm).await }
     });
     sim.client(CLIENT_IP, async move { client_case(case).await });
     sim.run().unwrap();

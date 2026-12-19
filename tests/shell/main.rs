@@ -22,7 +22,7 @@ fn cloud_sse_success() {
         None,
     );
     let router = fixture.router;
-    let min50 = fixture.min50_hits.clone();
+    let sol = fixture.sol_hits.clone();
     let gpu_hits = fixture.gpu_hits.clone();
     let case = async move {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -44,7 +44,7 @@ fn cloud_sse_success() {
         assert_u64(&st, "/ledger/cloud", 1);
         assert_u64(&st, "/ledger/failovers", 0);
         assert_u64(&st, "/ledger/spend", 5);
-        assert_eq!(min50.load(Ordering::SeqCst), 1);
+        assert_eq!(sol.load(Ordering::SeqCst), 1);
         assert_eq!(gpu_hits.load(Ordering::SeqCst), 0);
         Ok(())
     };
@@ -63,14 +63,14 @@ fn cloud_503_then_timeout_then_local() {
         "503",
         (11406, 11000, 11001, 18449),
         GpuMode::Fast,
-        SurplusMode::Min50503Hang99,
+        SurplusMode::Sol503GlmHang,
         true,
         vec![sol_market(), glm_market()],
         Some(Duration::from_secs(5)),
     );
     let router = fixture.router;
-    let min50 = fixture.min50_hits.clone();
-    let min99 = fixture.min99_hits.clone();
+    let sol = fixture.sol_hits.clone();
+    let glm = fixture.glm_hits.clone();
     let gpu_hits = fixture.gpu_hits.clone();
     let case = async move {
         let hit = send_request(
@@ -88,8 +88,8 @@ fn cloud_503_then_timeout_then_local() {
         assert_u64(&st, "/ledger/failovers", 2);
         assert_u64(&st, "/ledger/local", 1);
         assert_u64(&st, "/ledger/cloud", 2);
-        assert_eq!(min50.load(Ordering::SeqCst), 1);
-        assert_eq!(min99.load(Ordering::SeqCst), 1);
+        assert_eq!(sol.load(Ordering::SeqCst), 1);
+        assert_eq!(glm.load(Ordering::SeqCst), 1);
         assert_eq!(gpu_hits.load(Ordering::SeqCst), 1);
         Ok(())
     };
@@ -102,13 +102,13 @@ fn sse_error_falls_local() {
         "glmsse",
         (11407, 11000, 11001, 18450),
         GpuMode::Fast,
-        SurplusMode::Min50SseError,
+        SurplusMode::SseError,
         true,
         vec![glm_market()],
         None,
     );
     let router = fixture.router;
-    let min99 = fixture.min99_hits.clone();
+    let glm = fixture.glm_hits.clone();
     let gpu_hits = fixture.gpu_hits.clone();
     let case = async move {
         let hit = send_request(
@@ -126,7 +126,7 @@ fn sse_error_falls_local() {
         let st = status_json_by(router).await;
         assert_u64(&st, "/ledger/failovers", 1);
         assert_u64(&st, "/ledger/local", 1);
-        assert_eq!(min99.load(Ordering::SeqCst), 1);
+        assert_eq!(glm.load(Ordering::SeqCst), 1);
         assert_eq!(gpu_hits.load(Ordering::SeqCst), 1);
         Ok(())
     };
@@ -139,13 +139,13 @@ fn failure_after_first_byte_is_not_replayed() {
         "noreplay",
         (11401, 11000, 11001, 18444),
         GpuMode::Fast,
-        SurplusMode::Min50VisibleThenError,
+        SurplusMode::VisibleThenError,
         true,
         vec![sol_market()],
         None,
     );
     let router = fixture.router;
-    let min50 = fixture.min50_hits.clone();
+    let sol = fixture.sol_hits.clone();
     let gpu_hits = fixture.gpu_hits.clone();
     let case = async move {
         let hit = send_request(
@@ -164,7 +164,7 @@ fn failure_after_first_byte_is_not_replayed() {
         let st = status_json_by(router).await;
         assert_u64(&st, "/ledger/failovers", 0);
         assert_u64(&st, "/ledger/cloud", 1);
-        assert_eq!(min50.load(Ordering::SeqCst), 1);
+        assert_eq!(sol.load(Ordering::SeqCst), 1);
         assert_eq!(gpu_hits.load(Ordering::SeqCst), 0);
         Ok(())
     };
@@ -183,7 +183,7 @@ fn local_lane_bypasses_cloud() {
         None,
     );
     let router = fixture.router;
-    let min50 = fixture.min50_hits.clone();
+    let sol = fixture.sol_hits.clone();
     let gpu_hits = fixture.gpu_hits.clone();
     let case = async move {
         let hit = send_request(
@@ -201,7 +201,7 @@ fn local_lane_bypasses_cloud() {
         assert_u64(&st, "/ledger/cloud", 0);
         assert_u64(&st, "/ledger/local", 1);
         assert_eq!(gpu_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(min50.load(Ordering::SeqCst), 0);
+        assert_eq!(sol.load(Ordering::SeqCst), 0);
         Ok(())
     };
     run_case(fixture, case);
@@ -392,9 +392,9 @@ fn latency_times_out_to_local() {
     sim.host(SURPLUS_IP, move || {
         let surplus = fixture.surplus;
         let surplus_mode = fixture.surplus_mode;
-        let min50 = fixture.min50_hits.clone();
-        let min99 = fixture.min99_hits.clone();
-        async move { surplus_listener(surplus, surplus_mode, min50, min99).await }
+        let sol = fixture.sol_hits.clone();
+        let glm = fixture.glm_hits.clone();
+        async move { surplus_listener(surplus, surplus_mode, sol, glm).await }
     });
     sim.client(CLIENT_IP, case);
     sim.run().unwrap();
@@ -447,7 +447,7 @@ fn oversized_context_rejected() {
         None,
     );
     let router = fixture.router;
-    let min50 = fixture.min50_hits.clone();
+    let sol = fixture.sol_hits.clone();
     let gpu_hits = fixture.gpu_hits.clone();
     let case = async move {
         let hit = send_request(
@@ -462,7 +462,7 @@ fn oversized_context_rejected() {
         assert_eq!(hit.status, StatusCode::BAD_REQUEST);
         assert!(String::from_utf8_lossy(&hit.body).contains("context_length_exceeded"));
         assert_eq!(gpu_hits.load(Ordering::SeqCst), 0);
-        assert_eq!(min50.load(Ordering::SeqCst), 0);
+        assert_eq!(sol.load(Ordering::SeqCst), 0);
         Ok(())
     };
     run_case(fixture, case);
@@ -480,7 +480,7 @@ fn non_stream_json_committed_with_spend() {
         None,
     );
     let router = fixture.router;
-    let min99 = fixture.min99_hits.clone();
+    let glm = fixture.glm_hits.clone();
     let case = async move {
         let hit = send_request(
             router,
@@ -497,7 +497,7 @@ fn non_stream_json_committed_with_spend() {
         let st = status_json_by(router).await;
         assert_u64(&st, "/ledger/cloud", 1);
         assert_u64(&st, "/ledger/spend", 5);
-        assert_eq!(min99.load(Ordering::SeqCst), 1);
+        assert_eq!(glm.load(Ordering::SeqCst), 1);
         Ok(())
     };
     run_case(fixture, case);

@@ -217,7 +217,7 @@ impl Market {
                 let (floor, output) = t.best?;
                 let tps = speeds.get(&id).copied();
                 let exposure = t.exposure;
-                (!exposure.admits(floor)).then_some(Seller {
+                (floor >= Floor::ROUTE && !exposure.admits(Floor::ROUTE)).then_some(Seller {
                     id,
                     input: t.input,
                     output,
@@ -284,18 +284,12 @@ impl Market {
         blocked: impl Fn(&SellerId) -> bool,
         affinity: Option<&SellerId>,
     ) -> Option<Route> {
-        let mut floor = Floor::MAX;
-        let mut chosen: ArrayVec<&Seller, MAX_SELLERS> = ArrayVec::new();
-        for s in self.sellers.iter().filter(|s| !blocked(&s.id)) {
-            if chosen.is_full() {
-                break;
-            }
-            let lowered = floor.min(s.floor);
-            if !s.exposure.admits(lowered) && chosen.iter().all(|c| !c.exposure.admits(lowered)) {
-                floor = lowered;
-                chosen.push(s);
-            }
-        }
+        let mut chosen: ArrayVec<&Seller, MAX_SELLERS> = self
+            .sellers
+            .iter()
+            .filter(|s| !blocked(&s.id))
+            .take(MAX_SELLERS)
+            .collect();
         if chosen.is_empty() {
             return None;
         }
@@ -305,7 +299,7 @@ impl Market {
         Some(Route {
             model: self.model.clone(),
             score: self.score,
-            floor,
+            floor: Floor::ROUTE,
             output: chosen.iter().map(|s| s.output).max().unwrap_or_default(),
             sellers: chosen
                 .into_iter()
@@ -463,8 +457,13 @@ mod tests {
 
     #[test]
     fn floor_is_the_weaker_discount_rounded_down() {
-        let m = market(&[offer("a", 99_000, 10_000)], &Speeds::new());
-        assert_eq!(m.sellers[0].floor.get(), 1);
+        let m = market(&[offer("a", 20_000, 10_000)], &Speeds::new());
+        assert_eq!(m.sellers[0].floor.get(), 80);
+        let m = market(&[offer("a", 20_001, 10_000)], &Speeds::new());
+        assert!(
+            m.sellers.is_empty(),
+            "a 79%-off best ask misses the min80 gate"
+        );
         let m = market(&[offer("a", 2_001, 1_000)], &Speeds::new());
         assert_eq!(m.sellers[0].floor.get(), 97);
         let m = market(&[offer("a", 0, 0)], &Speeds::new());
@@ -488,6 +487,16 @@ mod tests {
             m.sellers.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
             ["a"]
         );
+    }
+
+    #[test]
+    fn an_ask_above_list_price_does_not_exclude_its_seller() {
+        let m = market(
+            &[offer("ih", 2_000, 10_000), offer("ih", 200_000, 900_000)],
+            &Speeds::new(),
+        );
+        assert_eq!(m.sellers.len(), 1);
+        assert_eq!(m.sellers[0].exposure, Exposure::Upto(0));
     }
 
     #[test]
@@ -515,15 +524,20 @@ mod tests {
             &Speeds::new(),
         );
         assert_eq!(m.sellers[0].exposure, Exposure::Upto(30));
-        assert_eq!(m.route(|_| false, None).unwrap().floor, Floor::MAX);
+        assert_eq!(m.route(|_| false, None).unwrap().floor, Floor::ROUTE);
         let m = market(
-            &[offer("ih", 210, 1_050), offer("ih", 900, 160_000)],
+            &[offer("ih", 210, 1_050), offer("ih", 20_000, 160_000)],
             &Speeds::new(),
         );
         assert!(
             m.sellers.is_empty(),
-            "a 99%-off-input pricey ask is admitted at min99"
+            "an 80%-off-input pricey ask is admitted at min80"
         );
+        let m = market(
+            &[offer("ih", 210, 1_050), offer("ih", 20_001, 160_000)],
+            &Speeds::new(),
+        );
+        assert_eq!(m.sellers.len(), 1, "a 79%-off pricey ask stays below min80");
         let mut sick = offer("ih", 900, 160_000);
         sick.healthy = false;
         assert!(
@@ -609,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lower_floor_never_admits_a_listed_sellers_pricey_ask() {
+    fn routes_gate_at_min80_and_skip_sellers_it_would_overcharge() {
         let m = market(
             &[
                 offer("a", 500, 2_000),
@@ -620,17 +634,7 @@ mod tests {
             &Speeds::new(),
         );
         let r = m.route(|_| false, None).unwrap();
-        assert_eq!((ids(&r), r.floor.get()), (vec!["a"], 99));
-        let m = market(
-            &[
-                offer("a", 500, 2_000),
-                offer("b", 2_500, 3_000),
-                offer("c", 4_000, 4_000),
-            ],
-            &Speeds::new(),
-        );
-        let r = m.route(|_| false, None).unwrap();
-        assert_eq!((ids(&r), r.floor.get()), (vec!["a", "b", "c"], 96));
+        assert_eq!((ids(&r), r.floor.get()), (vec!["b", "c"], 80));
     }
 
     #[test]

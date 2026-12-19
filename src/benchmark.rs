@@ -38,6 +38,7 @@ fn leaf(model: &str) -> &str {
 pub fn slug(model: &str) -> String {
     match leaf(model) {
         "deepseek-v4.1-flash-1214" => "deepseek-v4-1-flash".into(),
+        "deepseek-v4.1-flash" => "deepseek-v4-1-flash-0910".into(),
         "mistral-5-flash" => "mistral-5-0-flash".into(),
         "mistral-5-nano" => "mistral-5-0-nano".into(),
         "qwen-3-8-27b" => "qwen3-8-27b".into(),
@@ -85,6 +86,9 @@ impl Benchmarks {
             OCTOBER => self.measured(model).filter(|s| {
                 s.creator.eq_ignore_ascii_case("DeepSeek")
                     && s.name.split_whitespace().any(|word| word == "1017")
+            }),
+            "deepseek-v4.1-flash" => self.measured(model).filter(|s| {
+                s.creator.eq_ignore_ascii_case("DeepSeek") && s.name == "DeepSeek V4.1 Flash (Max)"
             }),
             _ => self.qualify(model),
         }
@@ -173,8 +177,30 @@ const SURPLUS_ONLY: [(&str, &str, &str, f64); 4] = [
     ("muse-ember", "Muse Ember (Max)", "Meta", 36.1),
 ];
 
+const SUCCEEDED: [(&str, &str, &str, &str); 1] = [(
+    "deepseek-v4.1-flash",
+    "DeepSeek V4.1 Flash (Max)",
+    "DeepSeek",
+    "deepseek-v4.1-flash-1017",
+)];
+
 fn backfill(cache: &mut Benchmarks) -> bool {
     let mut changed = false;
+    for (model, name, creator, successor) in SUCCEEDED {
+        let Some(score) = cache.measured(successor).map(|s| s.score) else {
+            continue;
+        };
+        let slot = cache.scores.entry(slug(model)).or_default();
+        if slot.is_none() {
+            *slot = Some(Score {
+                score,
+                name: name.into(),
+                creator: creator.into(),
+                effort: "Max".into(),
+            });
+            changed = true;
+        }
+    }
     for (model, name, creator, surplus) in SURPLUS_ONLY {
         let slot = cache.scores.entry(slug(model)).or_default();
         if slot.is_none() {
@@ -316,8 +342,17 @@ mod tests {
             entry(50.0, "Max", "GPT-6 Sol (Max)", "OpenAI"),
         );
         b.scores.insert(slug("claude-opus-5"), None);
+        b.scores.insert(
+            slug("deepseek-v4.1-flash-1017"),
+            entry(31.0, "Max", "DeepSeek V4.1 Flash 1017 (Max)", "DeepSeek"),
+        );
         assert!(backfill(&mut b));
         assert!(!backfill(&mut b));
+        assert_eq!(
+            b.worker_score("deepseek-v4.1-flash").map(|s| s.score),
+            Some(31.0)
+        );
+        assert!(b.worker_score("deepseek-v4.1-flash-1214").is_none());
         let local = DomainScore::try_from(24.0)?;
         let got = wanted_targets(&b, local, ["claude-opus-5", "gpt-6-sol", "muse-ember"]);
         assert_eq!(
