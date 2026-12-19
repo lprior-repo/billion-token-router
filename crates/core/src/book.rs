@@ -1,5 +1,5 @@
 use crate::domain::{
-    AUDIT_CAP, CAP, Discount, Exposure, Floor, Micro, Millis, ModelId, Score, SellerId, Tps,
+    CAP, Discount, Exposure, Floor, Micro, Millis, ModelId, SLACK, Score, SellerId, Tps,
 };
 use arrayvec::ArrayVec;
 use serde::{Deserialize, Serialize};
@@ -173,7 +173,7 @@ fn merge(tally: &mut BTreeMap<SellerId, Tally>, ask: Ask) {
         exposure: Exposure::Clear,
         input: Micro::default(),
     });
-    if ask.output > AUDIT_CAP {
+    if ask.output > SLACK {
         entry.exposure = entry.exposure.worst(ask.exposure);
         return;
     }
@@ -511,7 +511,7 @@ mod tests {
             (Micro::new(50_000), Micro::new(12_000))
         );
         let m = market(
-            &[offer("ih", 12_000, 50_000), offer("ih", 11_000, 150_001)],
+            &[offer("ih", 12_000, 50_000), offer("ih", 11_000, 55_001)],
             &Speeds::new(),
         );
         assert!(m.sellers.is_empty());

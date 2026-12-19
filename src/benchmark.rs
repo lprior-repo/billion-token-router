@@ -187,7 +187,10 @@ const SUCCEEDED: [(&str, &str, &str, &str); 1] = [(
 fn backfill(cache: &mut Benchmarks) -> bool {
     let mut changed = false;
     for (model, name, creator, successor) in SUCCEEDED {
-        let Some(score) = cache.measured(successor).map(|s| s.score) else {
+        let Some((score, effort)) = cache
+            .measured(successor)
+            .map(|s| (s.score, s.effort.clone()))
+        else {
             continue;
         };
         let slot = cache.scores.entry(slug(model)).or_default();
@@ -196,7 +199,7 @@ fn backfill(cache: &mut Benchmarks) -> bool {
                 score,
                 name: name.into(),
                 creator: creator.into(),
-                effort: "Max".into(),
+                effort,
             });
             changed = true;
         }
