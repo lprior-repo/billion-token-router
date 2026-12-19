@@ -7,6 +7,8 @@ Type=simple
 ExecStart=%h/.local/bin/ai-deals --serve
 Restart=on-failure
 RestartSec=2
+# Allow active streams and queued local work to drain on a planned restart.
+TimeoutStopSec=30min
 UMask=0077
 NoNewPrivileges=yes
 
