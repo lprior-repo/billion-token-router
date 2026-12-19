@@ -14,7 +14,7 @@ use std::{
 type Hasher = BuildHasherDefault<DefaultHasher>;
 
 pub const MAX_WAITING: usize = 10_000;
-const MAX_CLOUD: usize = 128;
+const MAX_CLOUD: usize = 500;
 pub const MAX_INFLIGHT: usize = MAX_WAITING + MAX_CLOUD + 2 * Gpu::SLOTS as usize;
 pub const MAX_SESSIONS: usize = MAX_INFLIGHT;
 pub const MAX_TRIED: usize = 16;
