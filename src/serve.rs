@@ -1,12 +1,13 @@
 mod drain;
 use crate::heartbeat::{self, SpeedCache, now};
-use crate::net::{capped, client};
-use crate::plan::{self, ERROR_BODY, FULL_BODY, Tuning};
+use crate::net::client;
+use crate::plan::{self, Tuning};
 use ai_deals_core::{
     book::Heartbeat,
     core::{Attempt, Cause, Core, Dispatch, Effect, Input, Lane, MAX_TRIED, Refusal, Usage},
     domain::{Gpu, Millis, RequestId, SellerId, Tokens},
-    wire::{Body as Request, Precommit, Tail, Verdict, usage},
+    exchange::{Clock, Event, Exchange, Failure, Step},
+    wire::Body as Request,
 };
 use axum::{
     Extension, Router,
@@ -186,7 +187,8 @@ struct Committed {
     truncated: Option<HeaderValue>,
     request_id: Option<HeaderValue>,
     head: Bytes,
-    rest: Option<BoxStream<'static, io::Result<Bytes>>>,
+    exchange: Exchange,
+    rest: BoxStream<'static, io::Result<Bytes>>,
 }
 
 type Bill = (Option<SellerId>, Usage);
@@ -194,78 +196,6 @@ type Bill = (Option<SellerId>, Usage);
 enum Outcome {
     Committed(Committed),
     Failed(Cause, Option<(StatusCode, Bytes)>, Option<Bill>),
-}
-
-enum Decision {
-    Commit(Bytes),
-    Fail {
-        cause: Cause,
-        detail: Option<(StatusCode, Bytes)>,
-        bill: Option<Bill>,
-    },
-}
-
-impl std::fmt::Debug for Decision {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Decision::Commit(bytes) => f.debug_tuple("Commit").field(&bytes.len()).finish(),
-            Decision::Fail {
-                cause,
-                detail,
-                bill,
-            } => f
-                .debug_struct("Fail")
-                .field("cause", cause)
-                .field("detail", &detail.as_ref().map(|(status, _)| *status))
-                .field("bill", &bill.as_ref().map(|(_, usage)| usage))
-                .finish(),
-        }
-    }
-}
-
-fn classify(
-    status: StatusCode,
-    seller: Option<SellerId>,
-    streaming: bool,
-    bytes: Bytes,
-    verdict: Option<Verdict>,
-) -> Decision {
-    if !status.is_success() {
-        let bill = usage(&bytes).map(|u| (seller, u));
-        return Decision::Fail {
-            cause: Cause::Status(status.as_u16()),
-            detail: Some((status, bytes)),
-            bill,
-        };
-    }
-    if streaming {
-        return match verdict {
-            Some(Verdict::Commit) => Decision::Commit(bytes),
-            Some(Verdict::Failed) => {
-                let bill = streamed_usage(&bytes).map(|u| (seller, u));
-                Decision::Fail {
-                    cause: Cause::Stream,
-                    detail: Some((StatusCode::BAD_GATEWAY, bytes)),
-                    bill,
-                }
-            }
-            _ => Decision::Fail {
-                cause: Cause::Stream,
-                detail: None,
-                bill: None,
-            },
-        };
-    }
-    if ai_deals_core::wire::classify(&bytes) == ai_deals_core::wire::Event::Visible {
-        Decision::Commit(bytes)
-    } else {
-        let bill = usage(&bytes).map(|u| (seller, u));
-        Decision::Fail {
-            cause: Cause::Stream,
-            detail: Some((StatusCode::BAD_GATEWAY, bytes)),
-            bill,
-        }
-    }
 }
 
 fn attributed(attempt: &Attempt, seller: Option<SellerId>) -> Option<SellerId> {
@@ -276,12 +206,22 @@ fn attributed(attempt: &Attempt, seller: Option<SellerId>) -> Option<SellerId> {
     })
 }
 
-fn streamed_usage(bytes: &[u8]) -> Option<Usage> {
-    let mut tail = Tail::default();
-    tail.push(bytes);
-    tail.usage()
+fn wait(clock: Clock, dispatch: &Dispatch, tuning: &Tuning) -> Duration {
+    match clock {
+        Clock::First => plan::first_wait(dispatch, tuning),
+        Clock::Whole => tuning.local_first,
+        Clock::Idle => tuning.idle,
+    }
 }
 
+fn failed(failure: Failure, seller: Option<SellerId>) -> Outcome {
+    let detail = failure
+        .detail
+        .and_then(|(status, body)| Some((StatusCode::from_u16(status).ok()?, Bytes::from(body))));
+    Outcome::Failed(failure.cause, detail, failure.bill.map(|u| (seller, u)))
+}
+
+// The shell only moves bytes and keeps the timer the exchange names.
 async fn attempt<U: Upstream>(
     hub: &Hub<U>,
     body: &Request<'_>,
@@ -289,129 +229,80 @@ async fn attempt<U: Upstream>(
     headers: &HeaderMap,
     tuning: &Tuning,
 ) -> Outcome {
+    let mut exchange = Exchange::new(body.stream);
     let mut outbound = plan::outbound(dispatch, headers, tuning);
     body.render(dispatch, &mut outbound.body);
-    let reply = match tokio::time::timeout(
-        plan::first_wait(dispatch, tuning),
+    let sent = tokio::time::timeout(
+        wait(Clock::First, dispatch, tuning),
         hub.upstream.send(outbound),
     )
-    .await
-    {
-        Ok(Ok(reply)) => reply,
-        Ok(Err(cause)) => {
-            return Outcome::Failed(cause, None, None);
-        }
-        Err(_) => {
-            return Outcome::Failed(Cause::Timeout, None, None);
+    .await;
+    let reply: Result<Reply, Event<'static>> = match sent {
+        Ok(Ok(reply)) => Ok(reply),
+        Ok(Err(cause)) => Err(Event::Unreachable(cause)),
+        Err(_) => Err(Event::Expired),
+    };
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(event) => {
+            return match exchange.feed(event) {
+                Step::Fail(failure) => failed(failure, None),
+                _ => Outcome::Failed(Cause::Stream, None, None),
+            };
         }
     };
-    if !reply.status.is_success() {
-        let detail = tokio::time::timeout(
-            plan::first_wait(dispatch, tuning),
-            capped(reply.stream, ERROR_BODY),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
-        let seller = reply.seller.clone();
-        return match classify(reply.status, seller, false, detail, None) {
-            Decision::Commit(bytes) => Outcome::Committed(Committed {
-                status: reply.status,
-                content_type: reply.content_type,
-                seller: reply.seller,
-                truncated: reply.truncated,
-                request_id: reply.request_id,
-                head: bytes,
-                rest: None,
-            }),
-            Decision::Fail {
-                cause,
-                detail,
-                bill,
-            } => Outcome::Failed(cause, detail, bill),
-        };
-    }
-    if body.stream {
-        precommit(reply, dispatch, tuning).await
-    } else {
-        whole(reply, tuning).await
-    }
-}
-
-async fn whole(reply: Reply, tuning: &Tuning) -> Outcome {
-    let bytes =
-        match tokio::time::timeout(tuning.local_first, capped(reply.stream, FULL_BODY)).await {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(_)) => return Outcome::Failed(Cause::Stream, None, None),
-            Err(_) => return Outcome::Failed(Cause::Timeout, None, None),
-        };
-    match classify(reply.status, reply.seller.clone(), false, bytes, None) {
-        Decision::Commit(bytes) => Outcome::Committed(Committed {
-            status: reply.status,
-            content_type: reply.content_type,
-            seller: reply.seller,
-            truncated: reply.truncated,
-            request_id: reply.request_id,
-            head: bytes,
-            rest: None,
-        }),
-        Decision::Fail {
-            cause,
-            detail,
-            bill,
-        } => Outcome::Failed(cause, detail, bill),
-    }
-}
-
-async fn precommit(reply: Reply, dispatch: &Dispatch, tuning: &Tuning) -> Outcome {
+    exchange.feed(Event::Head {
+        status: reply.status.as_u16(),
+    });
     let mut stream = reply.stream;
-    let mut pre = Precommit::default();
-    let scan = async {
-        while let Some(chunk) = stream.next().await {
-            match pre.push(&chunk.map_err(|_| Cause::Stream)?) {
-                Verdict::Pending => (),
-                Verdict::Commit => return Ok(Verdict::Commit),
-                Verdict::Failed => return Ok(Verdict::Failed),
-            }
+    let sleep = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(sleep);
+    let mut armed = None;
+    loop {
+        let Some(timer) = exchange.timer() else {
+            return Outcome::Failed(Cause::Stream, None, None);
+        };
+        if armed != Some(timer) {
+            let deadline = tokio::time::Instant::now() + wait(timer.clock, dispatch, tuning);
+            sleep.as_mut().reset(deadline);
+            armed = Some(timer);
         }
-        Err(Cause::Stream)
-    };
-    let scanned = tokio::time::timeout(plan::first_wait(dispatch, tuning), scan).await;
-    let verdict = match scanned {
-        Ok(Ok(v)) => Some(v),
-        Ok(Err(c)) => return Outcome::Failed(c, None, None),
-        Err(_) => return Outcome::Failed(Cause::Timeout, None, None),
-    };
-    match classify(
-        reply.status,
-        reply.seller.clone(),
-        true,
-        Bytes::from(pre.into_bytes()),
-        verdict,
-    ) {
-        Decision::Commit(bytes) => Outcome::Committed(Committed {
-            status: reply.status,
-            content_type: reply.content_type,
-            seller: reply.seller,
-            truncated: reply.truncated,
-            request_id: reply.request_id,
-            head: bytes,
-            rest: Some(stream),
-        }),
-        Decision::Fail {
-            cause,
-            detail,
-            bill,
-        } => Outcome::Failed(cause, detail, bill),
+        let item = tokio::select! {
+            biased;
+            item = stream.next() => Some(item),
+            () = &mut sleep => None,
+        };
+        let step = match &item {
+            None => exchange.feed(Event::Expired),
+            Some(Some(Ok(bytes))) => exchange.feed(Event::Chunk(bytes)),
+            Some(Some(Err(_))) => exchange.feed(Event::Broken),
+            Some(None) => exchange.feed(Event::End),
+        };
+        match step {
+            Step::Wait => (),
+            Step::Commit(head) => {
+                return Outcome::Committed(Committed {
+                    status: reply.status,
+                    content_type: reply.content_type,
+                    seller: reply.seller,
+                    truncated: reply.truncated,
+                    request_id: reply.request_id,
+                    head: Bytes::from(head),
+                    exchange,
+                    rest: stream,
+                });
+            }
+            Step::Fail(failure) => return failed(failure, reply.seller),
+            Step::Relay | Step::Finish(_) => return Outcome::Failed(Cause::Stream, None, None),
+        }
     }
 }
 
 struct Relay<U> {
     lease: Lease<U>,
     head: Option<Bytes>,
-    rest: Option<BoxStream<'static, io::Result<Bytes>>>,
-    tail: Tail,
+    rest: BoxStream<'static, io::Result<Bytes>>,
+    exchange: Exchange,
     idle: Duration,
     cloud: bool,
 }
@@ -427,11 +318,12 @@ fn unresolved(id: RequestId, cloud: bool, usage: Option<&Usage>) {
 
 impl<U> Drop for Relay<U> {
     fn drop(&mut self) {
-        if self.rest.take().is_none() {
+        // The client left mid-relay: bill what the tail shows, if anything.
+        if !self.exchange.open() {
             return;
         }
         let id = self.lease.id;
-        let usage = self.tail.usage();
+        let usage = self.exchange.finish();
         unresolved(id, self.cloud, usage.as_ref());
         if usage.is_some() {
             self.lease.hub.apply(Input::Finished { id, usage });
@@ -440,33 +332,38 @@ impl<U> Drop for Relay<U> {
 }
 
 impl<U: Upstream> Relay<U> {
-    fn finish(&mut self) {
+    fn finish(&mut self, usage: Option<Usage>) {
         let id = self.lease.id;
-        let usage = self.tail.usage();
         unresolved(id, self.cloud, usage.as_ref());
-        self.rest = None;
         self.lease.hub.apply(Input::Finished { id, usage });
     }
 
     async fn next(mut self) -> Option<(io::Result<Bytes>, Self)> {
         if let Some(head) = self.head.take() {
-            self.tail.push(&head);
             return Some((Ok(head), self));
         }
-        let stream = self.rest.as_mut()?;
-        match tokio::time::timeout(self.idle, stream.next()).await {
-            Ok(Some(Ok(chunk))) => {
-                self.tail.push(&chunk);
-                Some((Ok(chunk), self))
-            }
-            Ok(None) => {
-                self.finish();
-                None
-            }
-            Ok(Some(Err(_))) | Err(_) => {
-                self.finish();
-                Some((Err(io::Error::other("upstream stream ended early")), self))
-            }
+        if !self.exchange.open() {
+            return None;
+        }
+        let item = tokio::time::timeout(self.idle, self.rest.next()).await;
+        let (event, chunk) = match item {
+            Ok(Some(Ok(chunk))) => (None, Some(chunk)),
+            Ok(None) => (Some(Event::End), None),
+            Ok(Some(Err(_))) => (Some(Event::Broken), None),
+            Err(_) => (Some(Event::Expired), None),
+        };
+        if let Some(chunk) = chunk {
+            self.exchange.feed(Event::Chunk(&chunk));
+            return Some((Ok(chunk), self));
+        }
+        let ended = event == Some(Event::End);
+        if let Some(Step::Finish(usage)) = event.map(|e| self.exchange.feed(e)) {
+            self.finish(usage);
+        }
+        if ended {
+            None
+        } else {
+            Some((Err(io::Error::other("upstream stream ended early")), self))
         }
     }
 
@@ -496,7 +393,7 @@ impl<U: Upstream> Relay<U> {
 fn respond<U: Upstream>(
     lease: Lease<U>,
     dispatch: &Dispatch,
-    up: Committed,
+    mut up: Committed,
     tuning: &Tuning,
 ) -> Response {
     let id = lease.id;
@@ -504,24 +401,23 @@ fn respond<U: Upstream>(
     let route = plan::route_label(dispatch, seller.as_ref());
     lease.hub.apply(Input::Committed { id, seller });
     let cloud = matches!(dispatch.attempt, Attempt::Cloud(_));
-    let body = match up.rest {
-        Some(rest) => Body::from_stream(
+    let body = if up.exchange.timer().is_some() {
+        Body::from_stream(
             Relay {
                 lease,
                 head: Some(up.head),
-                rest: Some(rest),
-                tail: Tail::default(),
+                rest: up.rest,
+                exchange: up.exchange,
                 idle: tuning.idle,
                 cloud,
             }
             .stream(),
-        ),
-        None => {
-            let usage = usage(&up.head);
-            unresolved(id, cloud, usage.as_ref());
-            lease.hub.apply(Input::Finished { id, usage });
-            Body::from(up.head)
-        }
+        )
+    } else {
+        let usage = up.exchange.finish();
+        unresolved(id, cloud, usage.as_ref());
+        lease.hub.apply(Input::Finished { id, usage });
+        Body::from(up.head)
     };
     let mut response = (up.status, body).into_response();
     let headers = response.headers_mut();
@@ -802,7 +698,7 @@ mod tests {
     use super::*;
     use ai_deals_core::{
         book::{Pick, Route},
-        domain::{Floor, Gpu, Micro, ModelId, Score, SellerId, Spend, Tokens},
+        domain::{Floor, Gpu, Micro, ModelId, Score, SellerId},
     };
 
     fn seller(name: &str) -> SellerId {
@@ -823,114 +719,6 @@ mod tests {
                 .collect(),
             output: Micro::new(2),
         }))
-    }
-
-    #[test]
-    fn classify_maps_status_verdict_and_visibility() {
-        let visible = Bytes::from_static(b"{\"choices\":[{\"message\":{\"content\":\"hi\"}}]}");
-        match classify(StatusCode::OK, None, false, visible.clone(), None) {
-            Decision::Commit(bytes) => assert_eq!(bytes, visible),
-            other => panic!("{other:?}"),
-        }
-        let invisible = Bytes::from_static(b"{\"choices\":[]}");
-        match classify(StatusCode::OK, None, false, invisible.clone(), None) {
-            Decision::Fail {
-                cause,
-                detail,
-                bill,
-            } => {
-                assert_eq!(cause, Cause::Stream);
-                assert_eq!(detail, Some((StatusCode::BAD_GATEWAY, invisible)));
-                assert!(bill.is_none());
-            }
-            other => panic!("{other:?}"),
-        }
-        let errored = Bytes::from_static(b"{\"error\":{\"message\":\"boom\"}}");
-        match classify(StatusCode::OK, None, false, errored, None) {
-            Decision::Fail { cause, .. } => assert_eq!(cause, Cause::Stream),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn classify_status_failure_bills_usage() {
-        let bytes = Bytes::from_static(
-            b"{\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"buyer_cost_micro\":3}}",
-        );
-        match classify(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some(seller("s1")),
-            false,
-            bytes.clone(),
-            None,
-        ) {
-            Decision::Fail {
-                cause,
-                detail,
-                bill,
-            } => {
-                assert_eq!(cause, Cause::Status(503));
-                assert_eq!(detail, Some((StatusCode::SERVICE_UNAVAILABLE, bytes)));
-                let (bill_seller, usage) = bill.unwrap();
-                assert_eq!(bill_seller, Some(seller("s1")));
-                assert_eq!(usage.charged, Some(Spend::new(3)));
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn classify_streaming_verdicts() {
-        let committed = classify(
-            StatusCode::OK,
-            None,
-            true,
-            Bytes::from_static(b"data: {}"),
-            Some(Verdict::Commit),
-        );
-        assert!(matches!(committed, Decision::Commit(_)));
-        let failed = classify(
-            StatusCode::OK,
-            Some(seller("s1")),
-            true,
-            Bytes::from_static(
-                b"data: {\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":5,\"buyer_cost_micro\":6}}\n",
-            ),
-            Some(Verdict::Failed),
-        );
-        match failed {
-            Decision::Fail {
-                cause,
-                detail,
-                bill,
-            } => {
-                assert_eq!(cause, Cause::Stream);
-                assert!(detail.is_some());
-                let (bill_seller, usage) = bill.unwrap();
-                assert_eq!(bill_seller, Some(seller("s1")));
-                assert_eq!(usage.completion, Tokens::new(5));
-            }
-            other => panic!("{other:?}"),
-        }
-        let pending = classify(
-            StatusCode::OK,
-            None,
-            true,
-            Bytes::from_static(b"data: {}"),
-            None,
-        );
-        match pending {
-            Decision::Fail {
-                cause,
-                detail,
-                bill,
-            } => {
-                assert_eq!(cause, Cause::Stream);
-                assert!(detail.is_none());
-                assert!(bill.is_none());
-            }
-            other => panic!("{other:?}"),
-        }
     }
 
     #[test]

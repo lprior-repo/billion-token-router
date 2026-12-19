@@ -7,9 +7,6 @@ use axum::http::{HeaderMap, StatusCode, header};
 use serde_json::{Value, json};
 use std::{borrow::Cow, fmt::Write as _, time::Duration};
 
-pub const ERROR_BODY: usize = 64 * 1024;
-pub const FULL_BODY: usize = 64 * 1024 * 1024;
-
 #[derive(Clone)]
 pub struct Tuning {
     pub surplus: String,

@@ -11,6 +11,7 @@ use ai_deals_core::{
         MAX_WAITING, REPLY, Refusal, Usage, WAIT_LIMIT_MS, reply_budget,
     },
     domain::{CAP, Gpu, Millis, ModelId, RequestId, SellerId, SessionId, Spend, Tokens, Tps},
+    exchange::{Event as Wire, Exchange, Step},
 };
 use rand::{Rng as _, RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -124,6 +125,8 @@ struct Live {
     committed: Option<Option<SellerId>>,
     tried: Vec<ModelId>,
     gpus: u8,
+    // The reply being relayed, driven through the same exchange as the shell.
+    wire: Option<Exchange>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -324,6 +327,7 @@ impl World {
                 committed: None,
                 tried: Vec::new(),
                 gpus: 0,
+                wire: None,
             },
         );
         self.stats.arrived += 1;
@@ -628,13 +632,14 @@ impl World {
             return;
         }
         let was = l.current.clone().unwrap();
+        let billed = matches!(was.attempt, Attempt::Cloud(_))
+            && matches!(cause, Cause::Status(_) | Cause::Stream)
+            && self.rng.chance(15);
+        let failure = self.failing_reply(cause, billed);
+        assert_eq!(failure.cause, cause, "exchange misread the reply");
         if matches!(was.attempt, Attempt::Cloud(_)) {
-            if self.rng.chance(15) {
-                let usage = Usage {
-                    prompt: Tokens::new(0),
-                    completion: Tokens::new(1),
-                    charged: Some(Spend::new(2)),
-                };
+            if let Some(usage) = failure.bill {
+                assert!(billed, "bill from a reply that carried none");
                 let before = self.stats.overcharges;
                 self.step(Input::Billed {
                     id,
@@ -642,6 +647,8 @@ impl World {
                     usage,
                 });
                 assert_eq!(self.stats.overcharges, before + 1);
+            } else {
+                assert!(!billed, "the failed attempt's bill was lost");
             }
             if matches!(cause, Cause::Status(401 | 402 | 403 | 429)) {
                 self.live.get_mut(&id).unwrap().lane = Lane::Local;
@@ -658,7 +665,73 @@ impl World {
             _ => (),
         }
         self.stats.failovers += 1;
-        self.step(Input::Failed { id, cause });
+        self.step(Input::Failed {
+            id,
+            cause: failure.cause,
+        });
+    }
+
+    // Cut bytes at random places, as a socket would.
+    fn pieces(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut cuts: Vec<usize> = (0..self.rng.below(5))
+            .map(|_| self.rng.below(bytes.len() as u64 + 1) as usize)
+            .chain([bytes.len()])
+            .collect();
+        cuts.sort_unstable();
+        let mut start = 0;
+        cuts.into_iter()
+            .map(|end| {
+                let piece = bytes[start..end].to_vec();
+                start = end;
+                piece
+            })
+            .collect()
+    }
+
+    fn feed(&mut self, ex: &mut Exchange, bytes: &[u8]) -> Vec<Step> {
+        self.pieces(bytes)
+            .iter()
+            .map(|p| ex.feed(Wire::Chunk(p)))
+            .filter(|s| *s != Step::Wait)
+            .collect()
+    }
+
+    // An upstream reply that should fail with `cause`, as bytes on the wire.
+    fn failing_reply(&mut self, cause: Cause, billed: bool) -> ai_deals_core::exchange::Failure {
+        const BILL: &str =
+            r#""usage":{"prompt_tokens":0,"completion_tokens":1,"buyer_cost_micro":2}"#;
+        let bill = if billed {
+            format!(",{BILL}")
+        } else {
+            String::new()
+        };
+        let mut ex = Exchange::new(cause == Cause::Stream || self.rng.chance(80));
+        let steps = match cause {
+            Cause::Connect => vec![ex.feed(Wire::Unreachable(cause))],
+            Cause::Timeout => {
+                if self.rng.chance(50) {
+                    ex.feed(Wire::Head { status: 200 });
+                }
+                vec![ex.feed(Wire::Expired)]
+            }
+            Cause::Stream => {
+                ex.feed(Wire::Head { status: 200 });
+                let quiet = "data: {\"choices\":[]}\n".repeat(self.rng.below(3) as usize);
+                let line = format!("{quiet}data: {{\"error\":{{\"message\":\"x\"}}{bill}}}\n");
+                self.feed(&mut ex, line.as_bytes())
+            }
+            Cause::Status(status) => {
+                ex.feed(Wire::Head { status });
+                let body = format!("{{\"error\":{{\"message\":\"x\"}}{bill}}}");
+                let mut steps = self.feed(&mut ex, body.as_bytes());
+                steps.push(ex.feed(Wire::End));
+                steps
+            }
+        };
+        match steps.as_slice() {
+            [Step::Fail(failure)] => failure.clone(),
+            other => panic!("{cause:?} reply gave {other:?}"),
+        }
     }
 
     fn commit(&mut self, id: RequestId, attempt: u32, seller: Option<SellerId>) {
@@ -671,7 +744,19 @@ impl World {
             Attempt::Cloud(r) => seller.clone().filter(|s| r.serves(s)),
             Attempt::Local(_) => None,
         };
-        self.live.get_mut(&id).unwrap().committed = Some(kept.clone());
+        let mut wire = Exchange::new(true);
+        wire.feed(Wire::Head { status: 200 });
+        let quiet = "data: {\"choices\":[]}\n: ping\n".repeat(self.rng.below(3) as usize);
+        let opening =
+            format!("{quiet}data: {{\"choices\":[{{\"delta\":{{\"content\":\"a\"}}}}]}}\n");
+        let steps = self.feed(&mut wire, opening.as_bytes());
+        assert!(
+            matches!(steps.first(), Some(Step::Commit(_))),
+            "a visible reply did not commit: {steps:?}"
+        );
+        let live = self.live.get_mut(&id).unwrap();
+        live.committed = Some(kept.clone());
+        live.wire = Some(wire);
         if let Some(s) = session {
             let a = self.affinity.entry(s).or_default();
             match d.attempt {
@@ -725,11 +810,31 @@ impl World {
                 }
                 Attempt::Local(_) => false,
             });
+        let mut wire = l.wire.clone().expect("finished before commit");
+        let mut rest = "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n"
+            .repeat(self.rng.below(4) as usize);
+        if let Some(u) = usage {
+            let cost = u.charged.map_or(String::new(), |c| {
+                format!(",\"buyer_cost_micro\":{}", c.get())
+            });
+            rest.push_str(&format!(
+                "data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{}{cost}}}}}\n",
+                u.prompt.get(),
+                u.completion.get()
+            ));
+        }
+        rest.push_str("data: [DONE]\n\n");
+        let relayed = self.feed(&mut wire, rest.as_bytes());
+        assert!(relayed.iter().all(|s| *s == Step::Relay));
+        let Step::Finish(seen) = wire.feed(Wire::End) else {
+            panic!("relay did not finish");
+        };
+        assert_eq!(seen, usage, "the relay misread the bill");
         let before = self.stats.overcharges;
         self.release(id);
         self.live.remove(&id);
         self.stats.finished += 1;
-        self.step(Input::Finished { id, usage });
+        self.step(Input::Finished { id, usage: seen });
         assert_eq!(
             self.stats.overcharges - before,
             u64::from(over),

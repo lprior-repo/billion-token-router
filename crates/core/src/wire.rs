@@ -331,7 +331,7 @@ pub enum Verdict {
     Failed,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Precommit {
     buf: Vec<u8>,
     scanned: usize,
@@ -369,7 +369,7 @@ impl Precommit {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Tail {
     buf: Vec<u8>,
 }
