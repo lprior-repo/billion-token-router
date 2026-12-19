@@ -12,8 +12,10 @@ pub const PRECOMMIT_LIMIT: usize = 256 * 1024;
 pub const TAIL: usize = 16 * 1024;
 const MAX_FIELDS: usize = 256;
 
-const CONTROLS: [&str; 13] = [
+const CONTROLS: [&str; 15] = [
     "model",
+    "provider_url",
+    "provider_base_url",
     "reasoning_effort",
     "reasoning",
     "enable_thinking",
@@ -122,7 +124,7 @@ impl Body {
     fn take(&mut self, key: &str, raw: &str) -> Result<(), BodyError> {
         match key {
             "model" => {
-                let local = serde_json::from_str::<&str>(raw)
+                let local = serde_json::from_str::<Cow<str>>(raw)
                     .is_ok_and(|m| m == "local" || m.ends_with("/local"));
                 self.lane = if local { Lane::Local } else { Lane::Auto };
             }
@@ -588,6 +590,12 @@ mod tests {
         );
         let local = Body::parse(br#"{"model":"local","messages":[]}"#).unwrap();
         assert_eq!((local.lane, local.stream), (Lane::Local, false));
+        let escaped = Body::parse(br#"{"model":"ai-deals/loc\u0061l","messages":[]}"#).unwrap();
+        assert_eq!(escaped.lane, Lane::Local);
+        let aliased =
+            Body::parse(br#"{"provider_url":"x","provider_base_url":"y","messages":[]}"#).unwrap();
+        let v = render(&aliased, Attempt::Local(Gpu::Rtx5090));
+        assert!(v.get("provider_url").is_none() && v.get("provider_base_url").is_none());
         let v = render(&local, Attempt::Local(Gpu::Rtx5090));
         assert!(v.get("stream_options").is_none() && v.get("chat_template_kwargs").is_none());
     }

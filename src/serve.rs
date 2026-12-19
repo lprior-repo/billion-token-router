@@ -2,7 +2,7 @@ use crate::heartbeat::{self, SpeedCache, now};
 use crate::plan::{self, ERROR_BODY, FULL_BODY, Tuning};
 use ai_deals_core::{
     book::Heartbeat,
-    core::{Attempt, Cause, Core, Dispatch, Effect, Input, MAX_TRIED, Refusal},
+    core::{Attempt, Cause, Core, Dispatch, Effect, Input, MAX_TRIED, Refusal, Usage},
     domain::{Millis, RequestId, SellerId, Tokens},
     wire::{Body as Request, Precommit, Tail, Verdict, usage},
 };
@@ -27,10 +27,13 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 pub const ADDR: &str = "127.0.0.1:11400";
 const MAX_STEPS: usize = MAX_TRIED + 4;
+const MAX_UPLOADS: usize = 32;
+const UPLOAD_WAIT: Duration = Duration::from_secs(30);
+const RELAY_BUFFER: usize = 8;
 
 pub struct Reply {
     pub status: StatusCode,
@@ -89,6 +92,7 @@ struct Hub<U> {
 struct Shell<U> {
     hub: Arc<Hub<U>>,
     tuning: Tuning,
+    uploads: Arc<Semaphore>,
 }
 
 impl<U> Hub<U> {
@@ -151,9 +155,17 @@ struct Committed {
     rest: Option<BoxStream<'static, io::Result<Bytes>>>,
 }
 
+type Bill = (Option<SellerId>, Usage);
+
 enum Outcome {
     Committed(Committed),
-    Failed(Cause, Option<(StatusCode, Bytes)>),
+    Failed(Cause, Option<(StatusCode, Bytes)>, Option<Bill>),
+}
+
+fn streamed_usage(bytes: &[u8]) -> Option<Usage> {
+    let mut tail = Tail::default();
+    tail.push(bytes);
+    tail.usage()
 }
 
 async fn capped(
@@ -188,17 +200,26 @@ async fn attempt<U: Upstream>(
     {
         Ok(Ok(reply)) => reply,
         Ok(Err(cause)) => {
-            return Outcome::Failed(cause, None);
+            return Outcome::Failed(cause, None, None);
         }
         Err(_) => {
-            return Outcome::Failed(Cause::Timeout, None);
+            return Outcome::Failed(Cause::Timeout, None, None);
         }
     };
     if !reply.status.is_success() {
-        let detail = capped(reply.stream, ERROR_BODY).await.unwrap_or_default();
+        let detail = tokio::time::timeout(
+            plan::first_wait(dispatch, tuning),
+            capped(reply.stream, ERROR_BODY),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+        let bill = usage(&detail).map(|u| (reply.seller, u));
         return Outcome::Failed(
             Cause::Status(reply.status.as_u16()),
             Some((reply.status, detail)),
+            bill,
         );
     }
     if body.stream {
@@ -211,7 +232,7 @@ async fn attempt<U: Upstream>(
 async fn whole(reply: Reply, tuning: &Tuning) -> Outcome {
     match tokio::time::timeout(tuning.local_first, capped(reply.stream, FULL_BODY)).await {
         Ok(Ok(bytes))
-            if ai_deals_core::wire::classify(&bytes) != ai_deals_core::wire::Event::Failed =>
+            if ai_deals_core::wire::classify(&bytes) == ai_deals_core::wire::Event::Visible =>
         {
             Outcome::Committed(Committed {
                 status: reply.status,
@@ -221,9 +242,12 @@ async fn whole(reply: Reply, tuning: &Tuning) -> Outcome {
                 rest: None,
             })
         }
-        Ok(Ok(bytes)) => Outcome::Failed(Cause::Stream, Some((StatusCode::BAD_GATEWAY, bytes))),
-        Ok(Err(c)) => Outcome::Failed(c, None),
-        Err(_) => Outcome::Failed(Cause::Timeout, None),
+        Ok(Ok(bytes)) => {
+            let bill = usage(&bytes).map(|u| (reply.seller, u));
+            Outcome::Failed(Cause::Stream, Some((StatusCode::BAD_GATEWAY, bytes)), bill)
+        }
+        Ok(Err(c)) => Outcome::Failed(c, None, None),
+        Err(_) => Outcome::Failed(Cause::Timeout, None, None),
     }
 }
 
@@ -249,12 +273,17 @@ async fn precommit(reply: Reply, dispatch: &Dispatch, tuning: &Tuning) -> Outcom
             head: Bytes::from(pre.into_bytes()),
             rest: Some(stream),
         }),
-        Ok(Ok(false)) => Outcome::Failed(
-            Cause::Stream,
-            Some((StatusCode::BAD_GATEWAY, Bytes::from(pre.into_bytes()))),
-        ),
-        Ok(Err(c)) => Outcome::Failed(c, None),
-        Err(_) => Outcome::Failed(Cause::Timeout, None),
+        Ok(Ok(false)) => {
+            let bytes = pre.into_bytes();
+            let bill = streamed_usage(&bytes).map(|u| (reply.seller, u));
+            Outcome::Failed(
+                Cause::Stream,
+                Some((StatusCode::BAD_GATEWAY, Bytes::from(bytes))),
+                bill,
+            )
+        }
+        Ok(Err(c)) => Outcome::Failed(c, None, None),
+        Err(_) => Outcome::Failed(Cause::Timeout, None, None),
     }
 }
 
@@ -310,7 +339,19 @@ impl<U: Upstream> Relay<U> {
     }
 
     fn stream(self) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
-        futures_util::stream::unfold(self, Relay::next)
+        let idle = self.idle;
+        let (tx, rx) = mpsc::channel(RELAY_BUFFER);
+        tokio::spawn(async move {
+            let mut upstream = std::pin::pin!(futures_util::stream::unfold(self, Relay::next));
+            while let Some(item) = upstream.next().await {
+                if tx.send_timeout(item, idle).await.is_err() {
+                    break;
+                }
+            }
+        });
+        futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        })
     }
 }
 
@@ -379,11 +420,32 @@ fn refused(refusal: Refusal, context: Tokens, last: Option<(StatusCode, Bytes)>)
     response
 }
 
+async fn upload(shell_uploads: &Semaphore, body: Body) -> Option<Bytes> {
+    let _permit = tokio::time::timeout(UPLOAD_WAIT, shell_uploads.acquire())
+        .await
+        .ok()?
+        .ok()?;
+    tokio::time::timeout(
+        UPLOAD_WAIT,
+        axum::body::to_bytes(body, ai_deals_core::wire::MAX_BODY),
+    )
+    .await
+    .ok()?
+    .ok()
+}
+
 async fn chat<U: Upstream>(
     State(shell): State<Shell<U>>,
     headers: HeaderMap,
-    raw: Bytes,
+    upload_body: Body,
 ) -> Response {
+    let Some(raw) = upload(&shell.uploads, upload_body).await else {
+        return error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request_error",
+            "ai-deals: request body too large, too slow, or too many concurrent uploads",
+        );
+    };
     let body = match Request::parse(&raw) {
         Ok(b) => b,
         Err(e) => {
@@ -420,8 +482,11 @@ async fn chat<U: Upstream>(
         };
         match attempt(&shell.hub, &body, &dispatch, &headers, &shell.tuning).await {
             Outcome::Committed(up) => return respond(lease, &dispatch, up, &shell.tuning),
-            Outcome::Failed(cause, detail) => {
+            Outcome::Failed(cause, detail, bill) => {
                 last = detail.or(last);
+                if let Some((seller, usage)) = bill {
+                    shell.hub.apply(Input::Billed { id, seller, usage });
+                }
                 shell.hub.apply(Input::Failed { id, cause });
             }
         }
@@ -505,6 +570,7 @@ pub fn app<U: Upstream>(
     let shell = Shell {
         hub: Arc::clone(&hub),
         tuning,
+        uploads: Arc::new(Semaphore::new(MAX_UPLOADS)),
     };
     let router = Router::new()
         .route("/v1/chat/completions", post(chat::<U>))

@@ -111,7 +111,10 @@ pub fn cause(e: &reqwest::Error) -> Cause {
 
 pub fn seller(headers: &reqwest::header::HeaderMap) -> Option<SellerId> {
     let raw = headers.get("x-si-provider-family")?.to_str().ok()?;
-    SellerId::try_from(raw.to_ascii_lowercase()).ok()
+    let family = raw.to_ascii_lowercase();
+    (family != "unknown")
+        .then(|| SellerId::try_from(family).ok())
+        .flatten()
 }
 
 pub fn route_label(dispatch: &Dispatch, seller: Option<&SellerId>) -> String {

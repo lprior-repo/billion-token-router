@@ -1,9 +1,14 @@
 use crate::{
     book::{Heartbeat, Route},
-    domain::{CAP, Gpu, Millis, ModelId, RequestId, SellerId, SessionId, Spend, Tokens},
+    domain::{
+        CAP, Gpu, Micro, Millis, ModelId, RequestId, Score, SellerId, SessionId, Spend, Tokens, Tps,
+    },
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, VecDeque},
+};
 
 pub const MAX_INFLIGHT: usize = 256;
 pub const MAX_WAITING: usize = 64;
@@ -65,6 +70,11 @@ pub enum Input {
     Failed {
         id: RequestId,
         cause: Cause,
+    },
+    Billed {
+        id: RequestId,
+        seller: Option<SellerId>,
+        usage: Usage,
     },
     Committed {
         id: RequestId,
@@ -256,6 +266,7 @@ impl Core {
             }
             Input::Arrive(a) => self.arrive(now, a, out),
             Input::Failed { id, cause } => self.failed(now, id, cause, out),
+            Input::Billed { id, seller, usage } => self.billed(now, id, seller, usage, out),
             Input::Committed { id, seller } => self.committed(id, seller),
             Input::Finished { id, usage } => self.finished(now, id, usage, out),
             Input::Cancelled { id } => self.cancelled(now, id, out),
@@ -356,11 +367,26 @@ impl Core {
             .get(req.session.as_ref())
             .and_then(|a| a.seller.as_ref());
         let blocked = |s: &SellerId| self.blocked.get(s).is_some_and(|&until| now < until);
-        self.beat
+        let mut best: Option<(Score, Option<Tps>, Reverse<Micro>, Route)> = None;
+        for m in self
+            .beat
             .as_ref()?
             .candidates(now)
             .filter(|m| !req.models.contains(&m.model) && !self.is_ejected(&m.model, now))
-            .find_map(|m| m.route(blocked, affinity))
+        {
+            if best.as_ref().is_some_and(|b| b.0 > m.score) {
+                break;
+            }
+            let Some(route) = m.route(blocked, affinity) else {
+                continue;
+            };
+            let (speed, cheapest) = m.reach(&route);
+            let key = (m.score, speed, Reverse(cheapest));
+            if best.as_ref().is_none_or(|b| key > (b.0, b.1, b.2)) {
+                best = Some((key.0, key.1, key.2, route));
+            }
+        }
+        best.map(|b| b.3)
     }
 
     fn is_ejected(&self, model: &ModelId, now: Millis) -> bool {
@@ -435,6 +461,23 @@ impl Core {
         }
         self.wake(now, out);
         self.advance(now, id, out);
+    }
+
+    fn billed(
+        &mut self,
+        now: Millis,
+        id: RequestId,
+        seller: Option<SellerId>,
+        usage: Usage,
+        out: &mut Vec<Effect>,
+    ) {
+        let Some(Phase::Trying(Attempt::Cloud(route))) = self.requests.get(&id).map(|r| &r.phase)
+        else {
+            return;
+        };
+        let route = route.clone();
+        let seller = seller.filter(|s| route.serves(s));
+        self.audit(now, &route, seller, usage, out);
     }
 
     fn penalize_cloud(&mut self, now: Millis, model: &ModelId, cause: Cause) {
@@ -1217,6 +1260,103 @@ mod tests {
         assert_eq!(
             (c.ledger.spend, c.ledger.overcharges),
             (Spend::new(1_000_000), 1)
+        );
+    }
+
+    #[test]
+    fn a_failed_attempt_that_was_billed_is_audited_before_failover() {
+        let mut c = Core::default();
+        run(
+            &mut c,
+            T0,
+            Input::Books(beat(&[("kimi-k3", 47.0), ("glm-5.4", 37.2)])),
+        );
+        run(&mut c, T0, arrive(1, "s", Lane::Auto));
+        let usage = Usage {
+            prompt: Tokens::new(1_000_000),
+            completion: Tokens::new(1_000_000),
+            charged: Some(Spend::new(1_000_000)),
+        };
+        let out = run(
+            &mut c,
+            T0,
+            Input::Billed {
+                id: RequestId::new(1),
+                seller: SellerId::try_from("s1").ok(),
+                usage,
+            },
+        );
+        assert_eq!(target(&out), ["over:kimi-k3"]);
+        let out = run(
+            &mut c,
+            T0,
+            Input::Failed {
+                id: RequestId::new(1),
+                cause: Cause::Stream,
+            },
+        );
+        assert_eq!(target(&out), ["1:glm-5.4"]);
+        assert!(c.blocked.contains_key(&SellerId::try_from("s1").unwrap()));
+        assert_eq!(
+            (c.ledger.spend, c.ledger.overcharges),
+            (Spend::new(1_000_000), 1)
+        );
+    }
+
+    #[test]
+    fn equal_scores_rank_by_the_speed_of_sellers_still_reachable() {
+        let model = |name: &str, offers: &[Offer], speeds: &Speeds| {
+            Market::new(
+                ModelId::try_from(name).unwrap(),
+                Score::try_from(40.0).unwrap(),
+                T0,
+                offers,
+                speeds,
+                T0,
+            )
+            .unwrap()
+        };
+        let speeds: Speeds = [
+            (
+                SellerId::try_from("fast").unwrap(),
+                Tps::measured(600.0, 100).unwrap(),
+            ),
+            (
+                SellerId::try_from("slow").unwrap(),
+                Tps::measured(20.0, 100).unwrap(),
+            ),
+            (
+                SellerId::try_from("mid").unwrap(),
+                Tps::measured(300.0, 100).unwrap(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let a = model(
+            "aaa",
+            &[offer("fast", 1_000), offer("slow", 1_000)],
+            &speeds,
+        );
+        let b = model("bbb", &[offer("mid", 1_000)], &speeds);
+        let mut c = Core::default();
+        run(
+            &mut c,
+            T0,
+            Input::Books(Heartbeat::new(
+                T0,
+                Score::try_from(24.0).unwrap(),
+                vec![a, b],
+            )),
+        );
+        assert_eq!(
+            target(&run(&mut c, T0, arrive(1, "x", Lane::Auto))),
+            ["1:aaa"]
+        );
+        c.blocked
+            .insert(SellerId::try_from("fast").unwrap(), T0.after(60_000));
+        assert_eq!(
+            target(&run(&mut c, T0, arrive(2, "y", Lane::Auto))),
+            ["2:bbb"]
         );
     }
 

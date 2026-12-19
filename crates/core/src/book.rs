@@ -98,8 +98,19 @@ struct Ask {
 impl Ask {
     fn read(o: &Offer) -> Option<Self> {
         let seller = SellerId::try_from(o.provider_id.as_deref()?).ok()?;
-        let input = micro(&o.effective_input_per_1m)?;
-        let output = micro(&o.effective_output_per_1m)?;
+        let (Some(input), Some(output)) = (
+            micro(&o.effective_input_per_1m),
+            micro(&o.effective_output_per_1m),
+        ) else {
+            return Some(Self {
+                seller,
+                input: Micro::default(),
+                output: Micro::new(u64::MAX),
+                floor: None,
+                exposure: Exposure::Total,
+                live: false,
+            });
+        };
         let list_in = micro(&o.direct_input_per_1m).unwrap_or_default();
         let list_out = micro(&o.direct_output_per_1m).unwrap_or_default();
         let write = micro(&o.cache_write_per_1m).unwrap_or_default();
@@ -252,6 +263,15 @@ impl Market {
 
     fn cheapest(&self) -> Option<Micro> {
         self.sellers.iter().map(|s| s.output).min()
+    }
+
+    pub fn reach(&self, route: &Route) -> (Option<Tps>, Micro) {
+        self.sellers
+            .iter()
+            .filter(|s| route.serves(&s.id))
+            .fold((None, Micro::new(u64::MAX)), |(tps, out), s| {
+                (tps.max(s.tps), out.min(s.output))
+            })
     }
 
     pub fn route(
@@ -487,6 +507,14 @@ mod tests {
             market(&[offer("ih", 210, 1_050), sick], &Speeds::new())
                 .sellers
                 .is_empty()
+        );
+        let mut unpriced = offer("ih", 900, 60_000);
+        unpriced.effective_output_per_1m = None;
+        assert!(
+            market(&[offer("ih", 210, 1_050), unpriced], &Speeds::new())
+                .sellers
+                .is_empty(),
+            "an ask with no price must not leave its seller listed"
         );
         let mut unknown = offer("ih", 900, 60_000);
         unknown.direct_input_per_1m = None;
