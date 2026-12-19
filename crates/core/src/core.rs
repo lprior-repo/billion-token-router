@@ -5,7 +5,13 @@ use crate::{
 };
 use queue::Queue;
 use serde::Serialize;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    hash::{BuildHasherDefault, DefaultHasher},
+    sync::Arc,
+};
+
+type Hasher = BuildHasherDefault<DefaultHasher>;
 
 pub const MAX_WAITING: usize = 10_000;
 const MAX_CLOUD: usize = 128;
@@ -195,37 +201,29 @@ struct Affinity {
     cloud: Option<(ModelId, Option<SellerId>)>,
     // A temporary local answer must not displace a session's cloud cache.
     fallback_gpu: Option<Gpu>,
-    stamp: u64,
 }
 
-#[derive(Debug, Default)]
-struct Sessions {
-    map: BTreeMap<SessionId, Affinity>,
-    order: BTreeMap<u64, SessionId>,
-    clock: u64,
+#[derive(Debug)]
+struct Sessions(hashlink::LruCache<SessionId, Affinity, Hasher>);
+
+impl Default for Sessions {
+    fn default() -> Self {
+        Self(hashlink::LruCache::with_hasher(
+            MAX_SESSIONS,
+            Hasher::default(),
+        ))
+    }
 }
 
 impl Sessions {
-    fn get(&self, id: Option<&SessionId>) -> Option<&Affinity> {
-        self.map.get(id?)
-    }
-
     fn touch(&mut self, id: SessionId, change: impl FnOnce(&mut Affinity)) {
-        self.clock = self.clock.wrapping_add(1);
-        let entry = if let Some(entry) = self.map.get_mut(&id) {
-            self.order.remove(&entry.stamp);
-            entry
+        if let Some(a) = self.0.get_mut(&id) {
+            change(a);
         } else {
-            if self.map.len() >= MAX_SESSIONS
-                && let Some((_, oldest)) = self.order.pop_first()
-            {
-                self.map.remove(&oldest);
-            }
-            self.map.entry(id.clone()).or_default()
-        };
-        entry.stamp = self.clock;
-        self.order.insert(self.clock, id);
-        change(entry);
+            let mut a = Affinity::default();
+            change(&mut a);
+            self.0.insert(id, a);
+        }
     }
 }
 
@@ -291,7 +289,9 @@ enum CloudFailure {
 fn cloud_failure(cause: Cause) -> CloudFailure {
     match cause {
         Cause::Status(401 | 402 | 403 | 429) => CloudFailure::LocalOnly,
-        Cause::Status(408) | Cause::Connect | Cause::Timeout | Cause::Stream => CloudFailure::EjectModel,
+        Cause::Status(408) | Cause::Connect | Cause::Timeout | Cause::Stream => {
+            CloudFailure::EjectModel
+        }
         Cause::Status(400..=499) => CloudFailure::SkipModel,
         Cause::Status(_) => CloudFailure::EjectModel,
     }
@@ -308,9 +308,7 @@ impl Core {
                 self.wake(now, out);
             }
             Input::SessionEnded(session) => {
-                if let Some(old) = self.sessions.map.remove(&session) {
-                    self.sessions.order.remove(&old.stamp);
-                }
+                self.sessions.0.remove(&session);
                 for req in self
                     .requests
                     .values_mut()
@@ -367,7 +365,7 @@ impl Core {
         if let Lane::Pinned(gpu) = req.lane {
             return self.available(now, req, gpu).then_some(Choice::Local(gpu));
         }
-        let cached = self.sessions.get(req.session.as_ref());
+        let cached = req.session.as_ref().and_then(|id| self.sessions.0.peek(id));
         if req.lane == Lane::Auto && self.cloud_busy < MAX_CLOUD && req.models.len() < MAX_TRIED {
             if let Some((model, seller)) = cached.and_then(|a| a.cloud.as_ref())
                 && !req.models.contains(model)
@@ -409,10 +407,12 @@ impl Core {
     }
 
     fn advance(&mut self, now: Millis, id: RequestId, out: &mut Vec<Effect>) {
-        let Some(req) = self.requests.get(&id) else { return };
+        let Some(req) = self.requests.get(&id) else {
+            return;
+        };
         match self.admission(now, req) {
             Admission::Dispatch(attempt) => self.launch(id, attempt, out),
-            Admission::Wait => self.waiting.push(req.root.as_ref(), id),
+            Admission::Wait => self.waiting.push(&req.root, id),
             Admission::Refuse(reason) => {
                 self.requests.remove(&id);
                 self.refuse(id, reason, out);
@@ -496,10 +496,13 @@ impl Core {
                 .iter()
                 .any(|c| c.busy < Gpu::SLOTS && c.down_until <= now)
         {
-            let Some(grant) = self.waiting.select(|id| {
-                self.next_attempt(now, self.requests.get(&id)?).map(Choice::dispatch)
-            }) else { break };
-            let (id, attempt) = self.waiting.apply(grant);
+            let Some((id, index, attempt)) = self.waiting.select(|id| {
+                self.next_attempt(now, self.requests.get(&id)?)
+                    .map(Choice::dispatch)
+            }) else {
+                break;
+            };
+            self.waiting.grant(&self.requests[&id].root, index);
             self.launch(id, attempt, out);
         }
     }
@@ -743,7 +746,7 @@ impl Core {
             return;
         };
         if matches!(req.phase, Phase::Waiting { .. }) {
-            self.waiting.cancel(req.root.as_ref(), id);
+            self.waiting.cancel(&req.root, id);
         } else {
             self.release(req.phase.gpu());
             self.wake(now, out);
@@ -800,8 +803,7 @@ impl Core {
             && self.cloud_busy <= MAX_CLOUD
             && queued + local + self.cloud_busy == self.requests.len()
             && self.waiting.len() <= MAX_WAITING
-            && self.sessions.map.len() <= MAX_SESSIONS
-            && self.sessions.order.len() == self.sessions.map.len()
+            && self.sessions.0.len() <= MAX_SESSIONS
             && self.ejected.len() <= MAX_PENALTIES;
         if !bounded {
             return Err(Violation::Bounds);
@@ -842,7 +844,7 @@ impl Core {
                 .map(|(m, s)| (m.clone(), s.until))
                 .collect(),
             ledger: self.ledger,
-            sessions: self.sessions.map.len(),
+            sessions: self.sessions.0.len(),
         }
     }
 
@@ -1914,13 +1916,13 @@ mod tests {
             Err(Violation::Slots(..))
         ));
         assert_eq!(
-            broken(|c| c.waiting.push(None, RequestId::new(100))),
+            broken(|c| c.waiting.push(&None, RequestId::new(100))),
             Err(Violation::Queue)
         );
         assert_eq!(
             broken(|c| {
-                c.waiting.cancel(None, RequestId::new(8));
-                c.waiting.push(None, RequestId::new(0));
+                c.waiting.cancel(&None, RequestId::new(8));
+                c.waiting.push(&None, RequestId::new(0));
             }),
             Err(Violation::Queue)
         );
@@ -1939,26 +1941,8 @@ mod tests {
                 for i in 0..MAX_WAITING as u64 {
                     let id = RequestId::new(5_000 + i);
                     c.requests.insert(id, w.clone());
-                    c.waiting.push(None, id);
+                    c.waiting.push(&None, id);
                 }
-            }),
-            Err(Violation::Bounds)
-        );
-        assert_eq!(
-            broken(|c| {
-                for i in 0..MAX_SESSIONS as u64 {
-                    let s = SessionId::try_from(format!("extra{i}").as_str()).unwrap();
-                    c.sessions.map.insert(s.clone(), Affinity::default());
-                    c.sessions.order.insert(u64::MAX - i, s);
-                }
-            }),
-            Err(Violation::Bounds)
-        );
-        assert_eq!(
-            broken(|c| {
-                c.sessions
-                    .order
-                    .insert(u64::MAX, SessionId::try_from("ghost").unwrap());
             }),
             Err(Violation::Bounds)
         );
@@ -1990,7 +1974,7 @@ mod tests {
         (0..MAX_SESSIONS).for_each(|i| s.touch(id(i), |a| a.fallback_gpu = Some(Gpu::Rtx3090)));
         s.touch(id(0), |_| ());
         s.touch(id(MAX_SESSIONS), |_| ());
-        assert_eq!(s.map.len(), MAX_SESSIONS);
-        assert!(s.get(Some(&id(0))).is_some() && s.get(Some(&id(1))).is_none());
+        assert_eq!(s.0.len(), MAX_SESSIONS);
+        assert!(s.0.peek(&id(0)).is_some() && s.0.peek(&id(1)).is_none());
     }
 }

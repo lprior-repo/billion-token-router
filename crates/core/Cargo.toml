@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 arrayvec = { version = "0.7", features = ["serde"] }
+hashlink = "0.12.3"
 memchr = "2.8.4"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
