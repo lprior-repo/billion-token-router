@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{FLOOR, FREE_GLM, LUNA, OCTOBER};
-use ai_deals_core::domain::LOCAL_MODEL;
+use ai_deals_core::domain::{LOCAL_MODEL, ModelId, Score as DomainScore};
 
 const AA: &str = "https://artificialanalysis.ai";
 
@@ -165,6 +165,57 @@ fn scores(page: &str, only: Option<&str>) -> Result<BTreeMap<String, Option<Scor
     Ok(out)
 }
 
+pub fn wanted_targets(scores: &Benchmarks, local: DomainScore) -> Vec<(ModelId, DomainScore)> {
+    crate::TARGETS
+        .into_iter()
+        .filter_map(|id| {
+            let s = scores
+                .worker_score(id)
+                .filter(|b| b.effort.eq_ignore_ascii_case("max"))?;
+            Some((
+                ModelId::try_from(id).ok()?,
+                DomainScore::try_from(s.score).ok()?,
+            ))
+        })
+        .filter(|(_, s)| *s > local)
+        .collect()
+}
+
+fn stale(now: f64, updated: f64) -> bool {
+    now - updated >= 86_400.0
+}
+
+fn fallback_ok(now: f64, updated: f64) -> bool {
+    now - updated < 7.0 * 86_400.0
+}
+
+fn missing_keys(cache: &Benchmarks, wanted: BTreeSet<String>) -> Vec<String> {
+    wanted
+        .into_iter()
+        .filter(|k| !cache.scores.contains_key(k) && cache.releases.contains(k))
+        .take(32)
+        .collect()
+}
+
+fn merge_scores(
+    cache: &mut Benchmarks,
+    keys: Vec<String>,
+    results: Vec<Result<Option<Score>>>,
+) -> (bool, Vec<String>) {
+    let mut changed = false;
+    let mut errors = Vec::new();
+    for (key, result) in keys.into_iter().zip(results) {
+        match result {
+            Ok(value) => {
+                cache.scores.insert(key, value);
+                changed = true;
+            }
+            Err(e) => errors.push(format!("AA {key}: {e}")),
+        }
+    }
+    (changed, errors)
+}
+
 fn refresh(http: &Http, now: f64) -> Result<Benchmarks> {
     let scores = scores(&http.get(&format!("{AA}/leaderboards/models"))?, None)?;
     ensure!(!scores.is_empty(), "empty intelligence leaderboard");
@@ -193,40 +244,30 @@ pub fn lookup(
     let mut cache: Benchmarks = load(dir, "benchmarks.json")?;
     let now = Utc::now().timestamp_millis() as f64 / 1000.0;
     let mut changed = false;
-    if now - cache.updated >= 86400.0 {
+    if stale(now, cache.updated) {
         match refresh(http, now) {
             Ok(fresh) => {
                 cache = fresh;
                 changed = true;
             }
-            Err(e) if now - cache.updated < 7.0 * 86400.0 => {
+            Err(e) if fallback_ok(now, cache.updated) => {
                 errors.push(format!("AA refresh: {e}; using cached scores"))
             }
             Err(e) => return Err(e.context("no recent benchmark scores")),
         }
     }
-    let missing: Vec<_> = wanted
-        .into_iter()
-        .filter(|k| !cache.scores.contains_key(k) && cache.releases.contains(k))
-        .take(32)
-        .collect();
+    let missing = missing_keys(&cache, wanted);
     let results: Vec<_> = missing
         .par_iter()
         .map(|key| {
             http.get(&format!("{AA}/models/{key}"))
                 .and_then(|page| scores(&page, Some(key)))
+                .map(|mut data| data.remove(key.as_str()).flatten())
         })
         .collect();
-    for (key, result) in missing.into_iter().zip(results) {
-        match result {
-            Ok(mut data) => {
-                let value = data.remove(&key).flatten();
-                cache.scores.insert(key, value);
-                changed = true;
-            }
-            Err(e) => errors.push(format!("AA {key}: {e}")),
-        }
-    }
+    let (merged, failed) = merge_scores(&mut cache, missing, results);
+    changed |= merged;
+    errors.extend(failed);
     if changed {
         save(dir, "benchmarks.json", &cache)?;
     }
@@ -236,6 +277,94 @@ pub fn lookup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(score: f64, effort: &str, name: &str, creator: &str) -> Option<Score> {
+        Some(Score {
+            score,
+            effort: effort.into(),
+            name: name.into(),
+            creator: creator.into(),
+        })
+    }
+
+    #[test]
+    fn refresh_staleness_and_fallback_boundaries() {
+        let day = 86_400.0;
+        let now = 1_000.0 * day;
+        assert!(!stale(now, now - day + 0.5));
+        assert!(stale(now, now - day));
+        assert!(!stale(now, now));
+        assert!(!fallback_ok(now, now - 7.0 * day));
+        assert!(fallback_ok(now, now - 7.0 * day + 1.0));
+        assert!(fallback_ok(now, now));
+    }
+
+    #[test]
+    fn missing_keys_only_releases_not_already_scored_capped_at_32() {
+        let mut b = Benchmarks::default();
+        b.scores.insert("known".into(), None);
+        b.releases.insert("known".into());
+        b.releases.insert("released".into());
+        let wanted: BTreeSet<String> = ["known", "released", "unreleased"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(missing_keys(&b, wanted), vec!["released".to_string()]);
+        let many: BTreeSet<String> = (0..40).map(|i| format!("k{i:02}")).collect();
+        for k in &many {
+            b.releases.insert(k.clone());
+        }
+        assert_eq!(missing_keys(&b, many).len(), 32);
+    }
+
+    #[test]
+    fn merge_scores_records_values_and_failures() {
+        let mut b = Benchmarks::default();
+        let keys = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let results = vec![
+            Ok(entry(40.0, "max", "A", "X")),
+            Err(anyhow::anyhow!("boom")),
+            Ok(None),
+        ];
+        let (changed, errors) = merge_scores(&mut b, keys, results);
+        assert!(changed);
+        assert_eq!(b.scores["a"].as_ref().unwrap().score, 40.0);
+        assert!(b.scores["c"].is_none());
+        assert_eq!(errors, vec!["AA b: boom".to_string()]);
+        let (unchanged, _) = merge_scores(&mut b, vec![], vec![]);
+        assert!(!unchanged);
+    }
+
+    #[test]
+    fn wanted_targets_need_max_effort_above_floor_and_local() -> Result<()> {
+        let mut b = Benchmarks::default();
+        b.scores
+            .insert(slug("glm-5.4"), entry(37.2, "MAX", "GLM-5.4", "zhipu"));
+        b.scores.insert(
+            slug("deepseek-v4.1-flash-1214"),
+            entry(
+                40.0,
+                "default",
+                "DeepSeek V4.1 Flash 1214 (Max)",
+                "DeepSeek",
+            ),
+        );
+        b.scores.insert(
+            slug(LUNA),
+            entry(60.0, "max", "GPT-6 Luna (High)", "OpenAI"),
+        );
+        let local = DomainScore::try_from(24.0)?;
+        let targets = wanted_targets(&b, local);
+        assert_eq!(
+            targets,
+            vec![(ModelId::try_from("glm-5.4")?, DomainScore::try_from(37.2)?)],
+            "LUNA worker name rule and default effort must filter"
+        );
+        let equal = DomainScore::try_from(37.2)?;
+        assert!(wanted_targets(&b, equal).is_empty());
+        Ok(())
+    }
+
     #[test]
     fn exact_release_creator_and_inclusive_floor() -> Result<()> {
         let mut b = Benchmarks::default();

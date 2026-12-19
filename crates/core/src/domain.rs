@@ -111,6 +111,7 @@ impl Micro {
 }
 
 pub const CAP: Micro = Micro(50_000);
+pub const AUDIT_CAP: Micro = Micro(150_000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
 pub struct Spend(u64);

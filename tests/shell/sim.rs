@@ -1,6 +1,6 @@
 pub use ai_deals::heartbeat::now;
 pub use ai_deals::plan::{Outbound, Tuning};
-pub use ai_deals::serve::{Reply, Upstream, app};
+pub use ai_deals::serve::{Reply, Upstream, app, upstream_ids};
 pub use ai_deals_core::{
     book::{Heartbeat, Market, Offer, Speeds},
     core::Cause,
@@ -134,6 +134,7 @@ pub const SSE_HEAD: &str =
 pub const JSON_HEAD: &str =
     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
 pub const JSON_503: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+pub const SSE_HEAD_TRUNC: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nx-si-truncated: true\r\nx-si-request-id: req-42\r\nConnection: close\r\n\r\n";
 
 pub async fn w_all(stream: &mut TcpStream, buf: &[u8]) {
     let mut off = 0;
@@ -245,7 +246,7 @@ pub async fn surplus_conn(
     match mode {
         SurplusMode::Normal => {
             if is_min50 {
-                respond(&mut stream, SSE_HEAD, &sse(SSE_OK)).await;
+                respond(&mut stream, SSE_HEAD_TRUNC, &sse(SSE_OK)).await;
             } else {
                 respond(
                     &mut stream,
@@ -404,6 +405,7 @@ impl Upstream for HyperUpstream {
             .map_err(|_| Cause::Connect)?;
         let status = response.status();
         let content_type = response.headers().get(header::CONTENT_TYPE).cloned();
+        let (truncated, request_id) = upstream_ids(response.headers());
         let collected = response
             .into_body()
             .collect()
@@ -414,6 +416,8 @@ impl Upstream for HyperUpstream {
             status,
             content_type,
             seller: None,
+            truncated,
+            request_id,
             stream: Box::pin(stream),
         })
     }
@@ -422,6 +426,8 @@ impl Upstream for HyperUpstream {
 pub struct Hit {
     pub status: StatusCode,
     pub route: Option<String>,
+    pub truncated: Option<String>,
+    pub request_id: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -471,6 +477,16 @@ pub async fn send_request(
         .get("x-ai-deals-route")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    let truncated = response
+        .headers()
+        .get("x-si-truncated")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let request_id = response
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let body = response
         .into_body()
         .collect()
@@ -481,6 +497,8 @@ pub async fn send_request(
     Hit {
         status,
         route,
+        truncated,
+        request_id,
         body,
     }
 }

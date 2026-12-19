@@ -144,25 +144,23 @@ impl Scan {
             {
                 scan.snapshot.capacity.insert(model.to_owned(), price);
             }
-            let Some(entry) = bench
-                .qualify(&quote.identity)
-                .filter(|s| beats_local(s.score, local))
-            else {
-                continue;
-            };
-            if quote.price.affordable() {
-                scan.snapshot.deals.insert(
-                    id,
-                    Deal {
-                        quote,
-                        score: entry.score,
-                        effort: entry.effort.clone(),
-                    },
-                );
-            } else if HOT.contains(&quote.identity.as_str()) {
-                scan.snapshot
-                    .above_limit
-                    .insert(quote.identity, quote.price);
+            match classify_quote(&quote, &bench, local) {
+                QuoteClass::Deal { score, effort } => {
+                    scan.snapshot.deals.insert(
+                        id,
+                        Deal {
+                            quote,
+                            score,
+                            effort,
+                        },
+                    );
+                }
+                QuoteClass::AboveLimit => {
+                    scan.snapshot
+                        .above_limit
+                        .insert(quote.identity, quote.price);
+                }
+                QuoteClass::Skip => {}
             }
         }
         scan.snapshot.checked = Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
@@ -170,25 +168,16 @@ impl Scan {
     }
     fn notify(&self, dir: &Path, previous: Active) -> Result<()> {
         save(dir, "offers.json", &self.snapshot)?;
-        let mut active = Active::new();
-        let mut lines = Vec::new();
-        for (id, deal) in &self.snapshot.deals {
-            let price = &deal.quote.price;
-            if let Some(old) = previous.get(id).filter(|old| !price.dropped(old)) {
-                active.insert(id.clone(), old.clone());
-            } else {
-                lines.push(format!(
-                    "{id} · AA {:.2} · {price}/M · {}",
-                    deal.score, deal.quote.route
-                ));
-                active.insert(id.clone(), price.clone());
-            }
-        }
-        for (id, price) in previous {
-            if self.failed.contains(&id) {
-                active.entry(id).or_insert(price);
-            }
-        }
+        let (active, notified) = notify_split(&self.snapshot.deals, &previous, &self.failed);
+        let mut lines: Vec<String> = notified
+            .iter()
+            .map(|(id, deal)| {
+                format!(
+                    "{id} · AA {:.2} · {}/M · {}",
+                    deal.score, deal.quote.price, deal.quote.route
+                )
+            })
+            .collect();
         if !lines.is_empty() {
             lines.push("Run ai-deals --status for access details.".into());
             let ok = Command::new("notify-send")
@@ -213,6 +202,79 @@ fn key_for(source: &str) -> Option<&'static str> {
 }
 fn missing_key(id: &str) -> Option<&'static str> {
     key_for(id.split_once('/')?.0).filter(|k| env::var_os(k).is_none_or(|v| v.is_empty()))
+}
+enum QuoteClass {
+    Deal { score: f64, effort: String },
+    AboveLimit,
+    Skip,
+}
+fn classify_quote(quote: &Quote, bench: &benchmark::Benchmarks, local: f64) -> QuoteClass {
+    let Some(entry) = bench
+        .qualify(&quote.identity)
+        .filter(|s| beats_local(s.score, local))
+    else {
+        return QuoteClass::Skip;
+    };
+    if quote.price.affordable() {
+        QuoteClass::Deal {
+            score: entry.score,
+            effort: entry.effort.clone(),
+        }
+    } else if HOT.contains(&quote.identity.as_str()) {
+        QuoteClass::AboveLimit
+    } else {
+        QuoteClass::Skip
+    }
+}
+fn notify_split<'a>(
+    deals: &'a BTreeMap<String, Deal>,
+    previous: &Active,
+    failed: &BTreeSet<String>,
+) -> (Active, Vec<(&'a String, &'a Deal)>) {
+    let mut active = Active::new();
+    let mut notified = Vec::new();
+    for (id, deal) in deals {
+        let price = &deal.quote.price;
+        if let Some(old) = previous.get(id).filter(|old| !price.dropped(old)) {
+            active.insert(id.clone(), old.clone());
+        } else {
+            notified.push((id, deal));
+            active.insert(id.clone(), price.clone());
+        }
+    }
+    for (id, price) in previous {
+        if failed.contains(id) {
+            active.entry(id.clone()).or_insert(price.clone());
+        }
+    }
+    (active, notified)
+}
+fn catalog_entry<'a>(catalog: &'a Value, id: &str) -> Result<&'a Value> {
+    catalog["models"]
+        .as_array()
+        .context("invalid OMP catalog")?
+        .iter()
+        .find(|m| m["selector"] == id)
+        .context("exact selector not available in OMP; check provider login and registration")
+}
+fn launch_args(id: &str, effort_raw: &str, entry: &Value) -> Result<Vec<String>> {
+    let effort = effort_raw
+        .split(',')
+        .next()
+        .context("missing effort")?
+        .trim()
+        .to_ascii_lowercase();
+    let mut args = vec!["--model".to_string(), id.to_string()];
+    if effort != "default" {
+        ensure!(
+            entry["thinking"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|e| e == &effort)),
+            "OMP does not list the measured effort {effort} for {id}"
+        );
+        args.extend(["--thinking".to_string(), effort]);
+    }
+    Ok(args)
 }
 impl Snapshot {
     fn display(&self) {
@@ -261,31 +323,8 @@ impl Snapshot {
             .output()?;
         ensure!(output.status.success(), "OMP catalog unavailable");
         let catalog: Value = serde_json::from_slice(&output.stdout)?;
-        let entry = catalog["models"]
-            .as_array()
-            .context("invalid OMP catalog")?
-            .iter()
-            .find(|m| m["selector"] == id)
-            .context(
-                "exact selector not available in OMP; check provider login and registration",
-            )?;
-        let effort = deal
-            .effort
-            .split(',')
-            .next()
-            .context("missing effort")?
-            .trim()
-            .to_ascii_lowercase();
-        let mut args = vec!["--model", id];
-        if effort != "default" {
-            ensure!(
-                entry["thinking"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|e| e == &effort)),
-                "OMP does not list the measured effort {effort} for {id}"
-            );
-            args.extend(["--thinking", &effort]);
-        }
+        let entry = catalog_entry(&catalog, id)?;
+        let args = launch_args(id, &deal.effort, entry)?;
         println!("omp {}", args.join(" "));
         if start {
             ensure!(
@@ -361,4 +400,110 @@ fn main() -> Result<()> {
         "partial scan; see warnings above"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn quote(identity: &str, price: &str) -> Quote {
+        serde_json::from_value(json!({
+            "identity": identity,
+            "price": price,
+            "route": "r",
+            "url": "u",
+        }))
+        .unwrap()
+    }
+
+    fn price(value: &str) -> Price {
+        serde_json::from_value(json!(value)).unwrap()
+    }
+
+    fn bench(score: f64) -> benchmark::Benchmarks {
+        serde_json::from_str(&format!(
+            r#"{{"updated":0.0,"scores":{{"glm-5-4":{{"score":{score},"effort":"max","name":"GLM-5.4","creator":"zhipu"}}}}}}"#
+        ))
+        .unwrap()
+    }
+
+    fn deal(identity: &str, price: &str, score: f64) -> Deal {
+        Deal {
+            quote: quote(identity, price),
+            score,
+            effort: "max".into(),
+        }
+    }
+
+    #[test]
+    fn quote_qualification_needs_floor_beats_local_and_budget() {
+        let strong = bench(37.2);
+        assert!(matches!(
+            classify_quote(&quote("glm-5.4", "0.04"), &strong, 24.0),
+            QuoteClass::Deal { score, effort } if score == 37.2 && effort == "max"
+        ));
+        assert!(matches!(
+            classify_quote(&quote("glm-5.4", "6"), &strong, 24.0),
+            QuoteClass::AboveLimit
+        ));
+        assert!(matches!(
+            classify_quote(&quote("other-model", "0.04"), &strong, 24.0),
+            QuoteClass::Skip
+        ));
+        assert!(matches!(
+            classify_quote(&quote("glm-5.4", "0.04"), &bench(34.9), 24.0),
+            QuoteClass::Skip
+        ));
+        assert!(matches!(
+            classify_quote(&quote("glm-5.4", "0.04"), &strong, 37.2),
+            QuoteClass::Skip
+        ));
+        assert!(matches!(
+            classify_quote(&quote("minimax-m4", "6"), &strong, 24.0),
+            QuoteClass::Skip
+        ));
+    }
+
+    #[test]
+    fn notify_diff_notifies_drops_retains_rest_and_recovers_failed() {
+        let mut deals = BTreeMap::new();
+        deals.insert("surplus/a".to_string(), deal("glm-5.4", "0.03", 40.0));
+        deals.insert("surplus/b".to_string(), deal("glm-5.4", "0.04", 38.0));
+        deals.insert("surplus/d".to_string(), deal("glm-5.4", "0.031", 38.0));
+        let mut previous = Active::new();
+        previous.insert("surplus/a".to_string(), price("0.04"));
+        previous.insert("surplus/b".to_string(), price("0.04"));
+        previous.insert("surplus/c".to_string(), price("0.05"));
+        previous.insert("surplus/d".to_string(), price("0.04"));
+        previous.insert("surplus/e".to_string(), price("0.02"));
+        let failed: BTreeSet<String> = ["surplus/c".to_string()].into_iter().collect();
+        let (active, notified) = notify_split(&deals, &previous, &failed);
+        let notified: Vec<&str> = notified.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(notified, ["surplus/a"]);
+        assert_eq!(active["surplus/a"], price("0.03"));
+        assert_eq!(active["surplus/b"], price("0.04"));
+        assert_eq!(active["surplus/d"], price("0.04"));
+        assert_eq!(active["surplus/c"], price("0.05"));
+        assert!(!active.contains_key("surplus/e"));
+    }
+
+    #[test]
+    fn launch_args_validate_effort_and_selector() {
+        let entry = json!({"selector": "glm-5.4", "thinking": ["max", "high"]});
+        assert_eq!(
+            launch_args("glm-5.4", "Max, high", &entry).unwrap(),
+            vec!["--model", "glm-5.4", "--thinking", "max"]
+        );
+        assert_eq!(
+            launch_args("glm-5.4", " default ", &entry).unwrap(),
+            vec!["--model", "glm-5.4"]
+        );
+        let bare = json!({"selector": "glm-5.4"});
+        assert!(launch_args("glm-5.4", "max", &bare).is_err());
+        let catalog = json!({"models": [entry, json!({"selector": "other"})]});
+        assert!(catalog_entry(&catalog, "other").is_ok());
+        assert!(catalog_entry(&catalog, "missing").is_err());
+        assert!(catalog_entry(&json!({}), "x").is_err());
+    }
 }

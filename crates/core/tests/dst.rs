@@ -10,7 +10,9 @@ use ai_deals_core::{
         Arrival, Attempt, BLOCK_MS, CLOUD_OFF_MS, Cause, Core, Dispatch, EJECT_MAX_MS, Effect,
         GPU_DOWN_MS, Input, Lane, REPLY, Refusal, Usage, WAIT_LIMIT_MS, reply_budget,
     },
-    domain::{CAP, Gpu, Millis, ModelId, RequestId, SellerId, SessionId, Spend, Tokens, Tps},
+    domain::{
+        AUDIT_CAP, CAP, Gpu, Millis, ModelId, RequestId, SellerId, SessionId, Spend, Tokens, Tps,
+    },
 };
 use rand::{Rng as _, RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -281,6 +283,24 @@ impl World {
             ai_deals_core::domain::Score::try_from(24.0 + self.rng.below(100) as f64 / 10.0)
                 .unwrap();
         let beat = Heartbeat::new(self.now, local, markets);
+        for m in beat.markets() {
+            if self
+                .fined
+                .get(&m.model)
+                .is_some_and(|&u| beat.at.since(u) > -EJECT_MAX_MS)
+            {
+                self.fined.remove(&m.model);
+            }
+            for s in &m.sellers {
+                if self
+                    .blocked
+                    .get(&s.id)
+                    .is_some_and(|&u| beat.at.since(u) > -BLOCK_MS)
+                {
+                    self.blocked.remove(&s.id);
+                }
+            }
+        }
         self.beat = Some(beat.clone());
         self.step(Input::Books(beat));
     }
@@ -652,7 +672,7 @@ impl World {
                 let completion =
                     Tokens::new(self.rng.below(u64::from(d.max_tokens.get()) + 1) as u32);
                 let limit = Spend::of(prompt, r.input_of(served.as_ref()))
-                    .plus(Spend::of(completion, CAP))
+                    .plus(Spend::of(completion, AUDIT_CAP))
                     .plus(Spend::new(1));
                 let charged = if self.faults && self.rng.chance(self.swarm.overcharge) {
                     limit.plus(Spend::new(1 + self.rng.below(1_000)))
@@ -673,7 +693,7 @@ impl World {
                 Attempt::Cloud(r) => {
                     let u = usage.unwrap();
                     c > Spend::of(u.prompt, r.input_of(served.as_ref()))
-                        .plus(Spend::of(u.completion, CAP))
+                        .plus(Spend::of(u.completion, AUDIT_CAP))
                         .plus(Spend::new(1))
                 }
                 Attempt::Local(_) => false,

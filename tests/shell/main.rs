@@ -37,6 +37,8 @@ fn cloud_sse_success() {
         .await;
         assert_eq!(hit.status, StatusCode::OK);
         assert_eq!(hit.route.as_deref(), Some("surplus/gpt-6.2-sol@s1"));
+        assert_eq!(hit.truncated.as_deref(), Some("true"));
+        assert_eq!(hit.request_id.as_deref(), Some("req-42"));
         assert!(String::from_utf8_lossy(&hit.body).contains("hi"));
         let st = status_json_by(router).await;
         assert_u64(&st, "/ledger/cloud", 1);
@@ -336,9 +338,9 @@ fn partition_routes_local() {
         assert_eq!(hit.status, StatusCode::OK);
         assert_eq!(hit.route.as_deref(), Some("local/RTX 5090"));
         let st = status_json_by(router).await;
-        assert_u64(&st, "/ledger/failovers", 1);
+        assert_u64(&st, "/ledger/failovers", 2);
         assert_u64(&st, "/ledger/local", 1);
-        assert_u64(&st, "/ledger/cloud", 2);
+        assert_u64(&st, "/ledger/cloud", 3);
         assert_eq!(gpu_hits.load(Ordering::SeqCst), 1);
         Ok(())
     };

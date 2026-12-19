@@ -1,7 +1,8 @@
 use crate::{
     book::{Heartbeat, Route},
     domain::{
-        CAP, Gpu, Micro, Millis, ModelId, RequestId, Score, SellerId, SessionId, Spend, Tokens, Tps,
+        AUDIT_CAP, Gpu, Micro, Millis, ModelId, RequestId, Score, SellerId, SessionId, Spend,
+        Tokens, Tps,
     },
 };
 use serde::Serialize;
@@ -261,6 +262,7 @@ impl Core {
     pub fn step(&mut self, now: Millis, input: Input, out: &mut Vec<Effect>) {
         match input {
             Input::Books(beat) => {
+                self.forgive(&beat);
                 self.beat = Some(beat);
                 self.wake(now, out);
             }
@@ -480,6 +482,28 @@ impl Core {
         self.audit(now, &route, seller, usage, out);
     }
 
+    fn forgive(&mut self, beat: &Heartbeat) {
+        let fresh = |until: Millis, length: i64| beat.at.since(until) > -length;
+        for m in beat.markets() {
+            if self
+                .ejected
+                .get(&m.model)
+                .is_some_and(|s| s.blame == Blame::Overcharge && fresh(s.until, EJECT_MAX_MS))
+            {
+                self.ejected.remove(&m.model);
+            }
+            for s in &m.sellers {
+                if self
+                    .blocked
+                    .get(&s.id)
+                    .is_some_and(|&until| fresh(until, BLOCK_MS))
+                {
+                    self.blocked.remove(&s.id);
+                }
+            }
+        }
+    }
+
     fn penalize_cloud(&mut self, now: Millis, model: &ModelId, cause: Cause) {
         match cause {
             Cause::Status(401 | 402) => self.cloud_off_until = now.after(CLOUD_OFF_MS),
@@ -623,7 +647,7 @@ impl Core {
         };
         self.ledger.spend = self.ledger.spend.plus(charged);
         let limit = Spend::of(u.prompt, route.input_of(seller.as_ref()))
-            .plus(Spend::of(u.completion, CAP))
+            .plus(Spend::of(u.completion, AUDIT_CAP))
             .plus(Spend::new(1));
         if charged <= limit {
             return;
@@ -1067,7 +1091,7 @@ mod tests {
         let usage = Usage {
             prompt: Tokens::new(1_000_000),
             completion: Tokens::new(1_000_000),
-            charged: Some(Spend::new(50_102)),
+            charged: Some(Spend::new(150_102)),
         };
         let out = run(
             &mut c,
@@ -1107,7 +1131,7 @@ mod tests {
         assert_eq!(r.model.as_str(), "glm-5.4");
         assert_eq!(r.ids().map(SellerId::as_str).collect::<Vec<_>>(), ["s2"]);
         let fine = Usage {
-            charged: Some(Spend::new(50_101)),
+            charged: Some(Spend::new(150_101)),
             ..usage
         };
         run(
@@ -1358,6 +1382,49 @@ mod tests {
             target(&run(&mut c, T0, arrive(2, "y", Lane::Auto))),
             ["2:bbb"]
         );
+    }
+
+    #[test]
+    fn small_overcharges_pass_and_a_relisted_seller_is_forgiven() {
+        let mut c = Core::default();
+        let glm = ModelId::try_from("glm-5.4").unwrap();
+        let s1 = SellerId::try_from("s1").unwrap();
+        run(&mut c, T0, Input::Books(beat(&[("glm-5.4", 37.2)])));
+        let charge = |c: &mut Core, id: u64, charged: u64| {
+            run(c, T0, arrive(id, "s", Lane::Auto));
+            run(
+                c,
+                T0,
+                Input::Committed {
+                    id: RequestId::new(id),
+                    seller: Some(SellerId::try_from("s1").unwrap()),
+                },
+            );
+            run(
+                c,
+                T0,
+                Input::Finished {
+                    id: RequestId::new(id),
+                    usage: Some(Usage {
+                        prompt: Tokens::new(0),
+                        completion: Tokens::new(1_000_000),
+                        charged: Some(Spend::new(charged)),
+                    }),
+                },
+            )
+        };
+        assert!(charge(&mut c, 1, 150_001).is_empty());
+        assert_eq!(target(&charge(&mut c, 2, 150_002)), ["over:glm-5.4"]);
+        assert!(c.blocked.contains_key(&s1) && c.is_ejected(&glm, T0));
+        run(&mut c, T0, Input::Books(beat(&[("glm-5.4", 37.2)])));
+        assert!(
+            c.blocked.contains_key(&s1),
+            "a book from before the overcharge must not forgive it"
+        );
+        let mut relisted = beat(&[("glm-5.4", 37.2)]);
+        relisted.at = T0.after(1);
+        run(&mut c, T0.after(1), Input::Books(relisted));
+        assert!(!c.blocked.contains_key(&s1) && !c.is_ejected(&glm, T0.after(1)));
     }
 
     #[test]

@@ -176,62 +176,66 @@ pub fn book(id: &str, page: &str, now: i64) -> Result<Option<Quote>> {
     }))
 }
 
-fn catalog(data: &Value, mart: bool, out: &mut Listings) -> Result<()> {
-    let today = Utc::now().date_naive().to_string();
+fn catalog_row<'a>(row: &'a Value, mart: bool, today: &str) -> Option<(&'a str, Price)> {
+    let id = row["id"].as_str()?;
+    if row["expiration_date"].as_str().is_some_and(|d| d <= today) {
+        return None;
+    }
+    if !row["architecture"]["output_modalities"]
+        .as_array()
+        .is_some_and(|v| v.iter().any(|s| s == "text"))
+    {
+        return None;
+    }
+    let p = &row["pricing"];
+    if mart {
+        if row["available"] != true
+            || row["supports_tools"] != true
+            || p["price_basis"] != "offers_now"
+            || p["unit"] != "1M tokens"
+        {
+            return None;
+        }
+        if id == MART
+            && (Price::parse(&p["input_usd"], 0)
+                .and_then(|p| p.micros())
+                .is_none_or(|v| v > MART_INPUT_MICRO)
+                || Price::parse(&p["output_usd"], 0)
+                    .and_then(|p| p.micros())
+                    .is_none_or(|v| v > MART_OUTPUT_MICRO))
+        {
+            return None;
+        }
+        Some((id, Price::parse(&p["output_usd"], 0)?))
+    } else {
+        let price = Price::parse(&p["completion"], -6)?;
+        if id == FREE_GLM
+            && (price.micros() != Some(0)
+                || Price::parse(&p["prompt"], -6).and_then(|p| p.micros()) != Some(0)
+                || !row["supported_parameters"]
+                    .as_array()
+                    .is_some_and(|v| v.iter().any(|s| s == "tools")))
+        {
+            return None;
+        }
+        Some((id, price))
+    }
+}
+fn catalog(data: &Value, mart: bool, out: &mut Listings, now: DateTime<Utc>) -> Result<()> {
+    let today = now.date_naive().to_string();
     for row in rows(data, "data")? {
-        let Some(id) = row["id"].as_str() else {
+        let Some((id, price)) = catalog_row(row, mart, &today) else {
             continue;
         };
-        if row["expiration_date"]
-            .as_str()
-            .is_some_and(|d| d <= today.as_str())
-        {
-            continue;
-        }
-        if !row["architecture"]["output_modalities"]
-            .as_array()
-            .is_some_and(|v| v.iter().any(|s| s == "text"))
-        {
-            continue;
-        }
-        let p = &row["pricing"];
         if mart {
-            if row["available"] != true
-                || row["supports_tools"] != true
-                || p["price_basis"] != "offers_now"
-                || p["unit"] != "1M tokens"
-            {
-                continue;
-            }
-            if id == MART
-                && (Price::parse(&p["input_usd"], 0)
-                    .and_then(|p| p.micros())
-                    .is_none_or(|v| v > MART_INPUT_MICRO)
-                    || Price::parse(&p["output_usd"], 0)
-                        .and_then(|p| p.micros())
-                        .is_none_or(|v| v > MART_OUTPUT_MICRO))
-            {
-                continue;
-            }
-            if let Some(price) = Price::parse(&p["output_usd"], 0) {
-                out.add(
-                    id,
-                    id,
-                    price,
-                    "market ask; unverified sellers possible",
-                    format!("https://martllm.com/models/{id}"),
-                );
-            }
-        } else if let Some(price) = Price::parse(&p["completion"], -6) {
-            if id == FREE_GLM
-                && (price.micros() != Some(0)
-                    || Price::parse(&p["prompt"], -6).and_then(|p| p.micros()) != Some(0)
-                    || !row["supported_parameters"]
-                        .as_array()
-                        .is_some_and(|v| v.iter().any(|s| s == "tools")))
-            {
-                continue;
-            }
+            out.add(
+                id,
+                id,
+                price,
+                "market ask; unverified sellers possible",
+                format!("https://martllm.com/models/{id}"),
+            );
+        } else {
             let note = if id.ends_with(":free") {
                 "free tier, limits apply"
             } else {
@@ -242,16 +246,13 @@ fn catalog(data: &Value, mart: bool, out: &mut Listings) -> Result<()> {
     }
     Ok(())
 }
-fn pooled(data: &Value, out: &mut Listings) -> Result<()> {
+fn pooled(data: &Value, out: &mut Listings, now: i64) -> Result<()> {
     let generated = DateTime::parse_from_rfc3339(
         data["generated_at"]
             .as_str()
             .context("missing pool timestamp")?,
     )?;
-    ensure!(
-        fresh(generated.timestamp_millis(), Utc::now().timestamp_millis()),
-        "stale pool"
-    );
+    ensure!(fresh(generated.timestamp_millis(), now), "stale pool");
     for row in rows(data, "markets")? {
         let Some(id) = row["id"].as_str() else {
             continue;
@@ -298,7 +299,7 @@ fn hub(page: &str, out: &mut Listings) -> Result<()> {
     }
     Ok(())
 }
-fn harbor(page: &str, out: &mut Listings) -> Result<()> {
+fn harbor(page: &str, out: &mut Listings, now: DateTime<Utc>) -> Result<()> {
     let data = chunks(page)?;
     for field in ["\"rows\":", "\"otherRows\":", "\"freeRows\":"] {
         for row in table(&data, field)? {
@@ -307,10 +308,10 @@ fn harbor(page: &str, out: &mut Listings) -> Result<()> {
             };
             if row["availableAt"]
                 .as_str()
-                .is_some_and(|s| !DateTime::parse_from_rfc3339(s).is_ok_and(|t| t <= Utc::now()))
+                .is_some_and(|s| !DateTime::parse_from_rfc3339(s).is_ok_and(|t| t <= now))
                 || row["freeUntil"]
                     .as_str()
-                    .is_some_and(|s| !DateTime::parse_from_rfc3339(s).is_ok_and(|t| t > Utc::now()))
+                    .is_some_and(|s| !DateTime::parse_from_rfc3339(s).is_ok_and(|t| t > now))
             {
                 continue;
             }
@@ -328,11 +329,16 @@ fn harbor(page: &str, out: &mut Listings) -> Result<()> {
 }
 pub fn fetch(http: &Http, source: &str, url: &str) -> Result<Listings> {
     let page = http.get(url)?;
+    let now = Utc::now();
     let mut out = Listings::default();
     match source {
         "deals-hub" => hub(&page, &mut out)?,
-        "deals-harbor" => harbor(&page, &mut out)?,
-        "deals-pool" => pooled(&serde_json::from_str(&page)?, &mut out)?,
+        "deals-harbor" => harbor(&page, &mut out, now)?,
+        "deals-pool" => pooled(
+            &serde_json::from_str(&page)?,
+            &mut out,
+            now.timestamp_millis(),
+        )?,
         "surplus" => surplus(&serde_json::from_str(&page)?, &mut out)?,
         "deals-nim" => {
             let data: Value = serde_json::from_str(&page)?;
@@ -352,6 +358,7 @@ pub fn fetch(http: &Http, source: &str, url: &str) -> Result<Listings> {
             &serde_json::from_str(&page)?,
             source == "deals-mart",
             &mut out,
+            now,
         )?,
         _ => anyhow::bail!("unknown market"),
     }
@@ -429,7 +436,7 @@ mod tests {
             data["data"][3]["supports_tools"] = json!(false);
             data["data"][3]["supported_parameters"] = json!([]);
             let mut out = Listings::default();
-            catalog(&data, mart, &mut out)?;
+            catalog(&data, mart, &mut out, Utc::now())?;
             assert_eq!(out.offers.len(), 1);
             assert_eq!(
                 out.offers[0].1.price.micros(),
@@ -447,9 +454,56 @@ mod tests {
         data["data"][1]["pricing"]["price_basis"] = json!("paid_7d");
         data["data"][2]["id"] = json!("deepseek/deepseek-v4.1-flash-1214");
         let mut out = Listings::default();
-        catalog(&data, true, &mut out)?;
+        catalog(&data, true, &mut out, Utc::now())?;
         let ids: Vec<_> = out.offers.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, ["deepseek/deepseek-v4.1-flash-1214"]);
         Ok(())
+    }
+
+    #[test]
+    fn catalog_expiry_is_inclusive_on_today() -> Result<()> {
+        let now = Utc::now();
+        let today = now.date_naive().to_string();
+        let row = |expiration: Option<String>| {
+            json!({"id":"z-ai/glm-5.4",
+                "architecture":{"output_modalities":["text"]},
+                "pricing":{"completion":0.01},
+                "expiration_date": expiration})
+        };
+        assert!(catalog_row(&row(Some(today.clone())), false, &today).is_none());
+        assert!(
+            catalog_row(
+                &row(Some(
+                    (now + chrono::Duration::days(1)).date_naive().to_string()
+                )),
+                false,
+                &today
+            )
+            .is_some()
+        );
+        assert!(
+            catalog_row(
+                &row(Some(
+                    (now - chrono::Duration::days(1)).date_naive().to_string()
+                )),
+                false,
+                &today
+            )
+            .is_none()
+        );
+        let data = json!({"data":[row(Some(today))]});
+        let mut out = Listings::default();
+        catalog(&data, false, &mut out, now)?;
+        assert!(out.offers.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn pool_freshness_window_boundaries() {
+        let now = 2_000_000_000_000i64;
+        assert!(fresh(now - 1_200_000, now));
+        assert!(!fresh(now - 1_200_001, now));
+        assert!(fresh(now + 60_000, now));
+        assert!(!fresh(now + 60_001, now));
     }
 }

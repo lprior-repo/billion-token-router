@@ -6,6 +6,17 @@ const contextWindow = 131_072;
 const maxTokens = 16_384;
 const sessions = new Map<string, ExtensionContext>();
 
+function dealsHeaders(sessionId: string | undefined, used: number | undefined): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (sessionId) headers['x-ai-deals-session'] = sessionId;
+  if (used !== undefined) headers['x-ai-deals-context'] = String(used);
+  return headers;
+}
+
+function routeLocally(selected: {id: string}): boolean {
+  return selected.id === 'local';
+}
+
 export default function deals(pi: ExtensionAPI) {
   pi.on('session_start', (_event, ctx) => { sessions.set(ctx.sessionManager.getSessionId(), ctx); });
   pi.on('session_shutdown', (_event, ctx) => {
@@ -33,14 +44,12 @@ export default function deals(pi: ExtensionAPI) {
       const {sessionId, signal} = options;
       const owner = sessionId ? sessions.get(sessionId) : undefined;
       const used = owner?.getContextUsage()?.tokens;
-      const headers: Record<string, string> = {};
-      if (sessionId) headers['x-ai-deals-session'] = sessionId;
-      if (used !== undefined) headers['x-ai-deals-context'] = String(used);
+      const headers = dealsHeaders(sessionId, used);
       const model: Model<'openai-completions'> = {
         ...selected, api:'openai-completions', baseUrl:`${daemon}/v1`, headers:{...selected.headers, ...headers},
       };
       const registry = owner?.modelRegistry;
-      if (selected.id === 'local' || !registry) {
+      if (!registry || routeLocally(selected)) {
         return streamSimple(model, context, {...options, apiKey:'local', maxHttpAttempts:1});
       }
       const out = createAssistantMessageEventStream();
