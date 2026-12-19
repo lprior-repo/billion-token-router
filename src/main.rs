@@ -12,6 +12,7 @@ use ai_deals_core::domain::LOCAL_MODEL;
 use anyhow::{Context, Result, bail, ensure};
 use benchmark::slug;
 use chrono::{Local, Utc};
+use clap::{ArgGroup, arg};
 use futures_util::{StreamExt, stream};
 use markets::{FEEDS, Price, Quote, SI};
 use reqwest::Client;
@@ -35,7 +36,6 @@ const HOT: [&str; 7] = [
     "gpt-6-sol",
     "minimax-m4",
 ];
-const USAGE: &str = "ai-deals [--status | --notify | --serve | --route | --check PROVIDER/MODEL | --use PROVIDER/MODEL]\nDefault: live scan (AA ≥ 35, at most $0.05/M output). --status: last scheduled scan.\n--serve runs the OMP router on 127.0.0.1:11400. --route shows its live plan, GPUs and spend.\n--check verifies live eligibility and local OMP registration. --use starts OMP after checking.\n--notify updates the snapshot and alerts on entry, return or a further 25% drop.";
 type Active = BTreeMap<String, Price>;
 
 #[derive(Serialize, Deserialize)]
@@ -346,37 +346,49 @@ fn state_dir() -> Result<PathBuf> {
         .create(&dir)?;
     Ok(dir)
 }
+fn cli() -> clap::Command {
+    let client_actions = ["route", "metrics", "status", "notify", "check", "use"];
+    clap::Command::new("ai-deals")
+        .about("Scan live deals (AA ≥ 35, at most $0.05/M output) or run the OMP router")
+        .arg(arg!(--serve "Serve the router on 127.0.0.1:11400"))
+        .arg(arg!(--"no-local" "Disable GPU fallback and explicit local requests")
+            .requires("serve").conflicts_with_all(client_actions))
+        .arg(arg!(--route "Show the live routing plan, capacity and spend"))
+        .arg(arg!(--metrics "Print live router metrics as JSON (spend in microdollars)"))
+        .arg(arg!(--status "Show the last scheduled scan"))
+        .arg(arg!(--notify "Update the scan snapshot and notify on new or improved deals"))
+        .arg(arg!(--check <SELECTOR> "Verify live eligibility and OMP registration for PROVIDER/MODEL"))
+        .arg(arg!(--"use" <SELECTOR> "Start OMP after checking PROVIDER/MODEL"))
+        .group(ArgGroup::new("action").arg("serve").args(client_actions))
+}
+
 fn main() -> Result<()> {
-    let args: Vec<_> = env::args().skip(1).collect();
+    let args = cli().get_matches();
     let dir = state_dir()?;
     let runtime = || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
     };
-    match args.as_slice() {
-        [flag] if flag == "--help" || flag == "-h" => {
-            println!("{USAGE}");
-            return Ok(());
+    if args.get_flag("serve") {
+        return serve::run(dir, serve::ADDR, args.get_flag("no-local"));
+    }
+    let metrics = args.get_flag("metrics");
+    if metrics || args.get_flag("route") {
+        let http = client().timeout(PAGE_TIMEOUT).build()?;
+        let path = if metrics { "status.json" } else { "status" };
+        let page = runtime()?.block_on(get(&http, &format!("http://{}/{path}", serve::ADDR)))?;
+        print!("{}", str::from_utf8(&page)?);
+        if metrics {
+            println!();
         }
-        [flag] if flag == "--serve" => return serve::run(dir, serve::ADDR),
-        [flag] if flag == "--route" => {
-            let http = client().timeout(PAGE_TIMEOUT).build()?;
-            let page =
-                runtime()?.block_on(get(&http, &format!("http://{}/status", serve::ADDR)))?;
-            print!("{}", str::from_utf8(&page)?);
-            return Ok(());
-        }
-        [flag] if flag == "--status" => {
-            let snapshot: Snapshot = load(&dir, "offers.json")?;
-            ensure!(!snapshot.checked.is_empty(), "no scheduled scan yet");
-            snapshot.display();
-            return Ok(());
-        }
-        [] => (),
-        [flag] if flag == "--notify" => (),
-        [flag, _] if flag == "--use" || flag == "--check" => (),
-        _ => bail!("{USAGE}"),
+        return Ok(());
+    }
+    if args.get_flag("status") {
+        let snapshot: Snapshot = load(&dir, "offers.json")?;
+        ensure!(!snapshot.checked.is_empty(), "no scheduled scan yet");
+        snapshot.display();
+        return Ok(());
     }
     let lock = fs::File::options()
         .create(true)
@@ -387,14 +399,15 @@ fn main() -> Result<()> {
     let previous: Active = load(&dir, "notified.json")?;
     let scan = runtime()?.block_on(Scan::run(&dir, &previous))?;
     scan.snapshot.display();
-    if let [flag] = args.as_slice()
-        && flag == "--notify"
-    {
+    if args.get_flag("notify") {
         scan.notify(&dir, previous)?;
     }
     drop(lock);
-    if let [flag, id] = args.as_slice() {
-        return scan.snapshot.launch(id, flag == "--use");
+    if let Some(id) = args.get_one::<String>("check") {
+        return scan.snapshot.launch(id, false);
+    }
+    if let Some(id) = args.get_one::<String>("use") {
+        return scan.snapshot.launch(id, true);
     }
     ensure!(
         scan.snapshot.errors.is_empty(),
@@ -407,6 +420,32 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn service_policy_cannot_be_mistaken_for_a_scan_or_status_request() {
+        for flags in [
+            vec!["--no-local"],
+            vec!["--serve", "--metrics"],
+            vec!["--route", "--no-local"],
+            vec!["--use", "provider/model", "--notify"],
+            vec!["--check"],
+        ] {
+            assert!(
+                cli()
+                    .try_get_matches_from(std::iter::once("ai-deals").chain(flags.iter().copied()))
+                    .is_err(),
+                "accepted invalid flags: {flags:?}"
+            );
+        }
+        let serve = cli()
+            .try_get_matches_from(["ai-deals", "--no-local", "--serve"])
+            .unwrap();
+        assert!(serve.get_flag("serve") && serve.get_flag("no-local"));
+        let check = cli()
+            .try_get_matches_from(["ai-deals", "--check", "provider/model"])
+            .unwrap();
+        assert_eq!(check.get_one::<String>("check").unwrap(), "provider/model");
+    }
 
     fn quote(identity: &str, price: &str) -> Quote {
         serde_json::from_value(json!({

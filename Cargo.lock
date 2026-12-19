@@ -35,6 +35,7 @@ dependencies = [
  "bigdecimal",
  "bytes",
  "chrono",
+ "clap",
  "dirs",
  "futures-util",
  "http-body-util",

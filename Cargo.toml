@@ -13,6 +13,7 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "toki
 bigdecimal = { version = "0.4", features = ["serde"] }
 bytes = "1.12.2"
 chrono = "0.4"
+clap = { version = "4.6", default-features = false, features = ["std", "help", "usage", "error-context"] }
 dirs = "7"
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "io"] }
 memchr = "2.8.4"
