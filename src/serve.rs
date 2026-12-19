@@ -30,7 +30,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 
 pub const ADDR: &str = "127.0.0.1:11400";
 const MAX_STEPS: usize = MAX_TRIED + 4;
@@ -100,6 +100,7 @@ struct Ledger {
     core: Core,
     inbox: HashMap<RequestId, mpsc::Sender<Effect>>,
     effects: Vec<Effect>,
+    rearm: Arc<Notify>,
 }
 
 struct Hub<U> {
@@ -130,7 +131,14 @@ impl<U> Hub<U> {
 
 impl Ledger {
     fn step(&mut self, at: Millis, input: Input) {
+        let armed = self.core.alarm();
         self.core.step(at, input, &mut self.effects);
+        // A permit is kept if the timer is busy, so an earlier deadline is never lost.
+        if let Some(next) = self.core.alarm()
+            && armed.is_none_or(|a| next < a)
+        {
+            self.rearm.notify_one();
+        }
         for effect in self.effects.drain(..) {
             match effect {
                 Effect::Dispatch { id, .. } | Effect::Reject { id, .. } => {
@@ -692,11 +700,17 @@ async fn poll_books<U: Upstream>(hub: &Hub<U>, dir: PathBuf, tuning: &Tuning, se
     }
 }
 
-async fn tick<U: Upstream>(hub: &Hub<U>, tuning: &Tuning) {
-    let mut every = tokio::time::interval(tuning.tick);
+// The core names its next deadline; sleep until then instead of polling.
+// `tuning.tick` only caps the sleep, as a guard against wall-clock jumps.
+async fn tick<U: Upstream>(hub: &Hub<U>, tuning: &Tuning, rearm: &Notify) {
     loop {
-        every.tick().await;
-        hub.apply(Input::Tick);
+        let wait = hub.with(|l| l.core.alarm()).map_or(tuning.tick, |at| {
+            Duration::from_millis(at.since(now()).max(0).unsigned_abs()).min(tuning.tick)
+        });
+        tokio::select! {
+            () = tokio::time::sleep(wait) => hub.apply(Input::Tick),
+            () = rearm.notified() => (),
+        }
     }
 }
 
@@ -708,12 +722,14 @@ pub fn app<U: Upstream>(
     books: Option<Heartbeat>,
 ) -> (Router, impl Future<Output = ()>, Drain) {
     let drain = Drain::new();
+    let rearm = Arc::new(Notify::new());
     let hub = Arc::new(Hub {
         drain: drain.clone(),
         ledger: Mutex::new(Ledger {
             core: Core::default(),
             inbox: HashMap::new(),
             effects: Vec::with_capacity(16),
+            rearm: Arc::clone(&rearm),
         }),
         upstream,
         http,
@@ -728,7 +744,10 @@ pub fn app<U: Upstream>(
         let hub = Arc::clone(&hub);
         let tuning = Arc::clone(&tuning);
         async move {
-            tokio::join!(poll_books(&hub, dir, &tuning, seeded), tick(&hub, &tuning));
+            tokio::join!(
+                poll_books(&hub, dir, &tuning, seeded),
+                tick(&hub, &tuning, &rearm)
+            );
         }
     };
     let shell = Shell {

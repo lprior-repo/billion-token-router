@@ -16,6 +16,7 @@ pub struct Tuning {
     pub cloud_first: Duration,
     pub local_first: Duration,
     pub idle: Duration,
+    /// Longest sleep between ticks. The core's own deadlines set the rest.
     pub tick: Duration,
     pub poll: Duration,
 }
@@ -27,7 +28,7 @@ impl Default for Tuning {
             cloud_first: Duration::from_secs(120),
             local_first: Duration::from_secs(300),
             idle: Duration::from_secs(300),
-            tick: Duration::from_secs(1),
+            tick: Duration::from_secs(30),
             poll: Duration::from_secs(30),
         }
     }

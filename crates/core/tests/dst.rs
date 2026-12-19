@@ -152,6 +152,7 @@ struct World {
     faults: bool,
     trace: DefaultHasher,
     stats: Stats,
+    armed: Option<Millis>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -194,9 +195,9 @@ impl World {
             faults: true,
             trace: DefaultHasher::new(),
             stats: Stats::default(),
+            armed: None,
         };
         w.schedule(0, Event::Books);
-        w.schedule(1_000, Event::Tick);
         w.schedule(0, Event::Arrive);
         w
     }
@@ -378,6 +379,12 @@ impl World {
             assert!(route.output <= CAP, "status plans over cap");
         }
         self.effects = out;
+        if let Some(at) = self.core.alarm()
+            && self.armed != Some(at)
+        {
+            self.armed = Some(at);
+            self.schedule(at.since(self.now).max(0), Event::Tick);
+        }
     }
 
     fn usable(&self, l: &Live, g: Gpu) -> bool {
@@ -835,10 +842,9 @@ impl World {
                     self.schedule(next, Event::Books);
                 }
             }
-            Event::Tick => {
-                self.step(Input::Tick);
-                self.schedule(1_000, Event::Tick);
-            }
+            // Sans-IO timers: the core names its next deadline and the world
+            // ticks only then. A missed deadline strands requests at drain.
+            Event::Tick => self.step(Input::Tick),
             Event::Fail { id, attempt, cause } => self.fail(id, attempt, cause),
             Event::Commit {
                 id,

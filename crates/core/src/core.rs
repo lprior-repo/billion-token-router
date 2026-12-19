@@ -3,7 +3,7 @@ use crate::{
     book::{Heartbeat, Market, Route},
     domain::{CAP, Gpu, Millis, ModelId, RequestId, SellerId, SessionId, Spend, Tokens},
 };
-use queue::Queue;
+use queue::{Class, Queue};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -262,6 +262,10 @@ pub struct Core {
     requests: BTreeMap<RequestId, Request>,
     sessions: Sessions,
     ledger: Ledger,
+    // Sans-IO timer: no later than the next moment a Tick changes anything.
+    // It may run early, never late. Exact again after every Tick.
+    alarm: Option<Millis>,
+    ticked: Millis,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -272,6 +276,8 @@ pub enum Violation {
     Queue,
     #[error("bounds exceeded")]
     Bounds,
+    #[error("alarm {0:?} is later than a pending deadline {1:?}")]
+    Alarm(Option<Millis>, Millis),
 }
 
 enum Admission {
@@ -412,7 +418,13 @@ impl Core {
         };
         match self.admission(now, req) {
             Admission::Dispatch(attempt) => self.launch(id, attempt, out),
-            Admission::Wait => self.waiting.push(&req.root, id),
+            Admission::Wait => {
+                let Phase::Waiting { since } = req.phase else {
+                    return;
+                };
+                self.waiting.push(&req.root, Self::class(req), id);
+                self.arm(since.after(WAIT_LIMIT_MS));
+            }
             Admission::Refuse(reason) => {
                 self.requests.remove(&id);
                 self.refuse(id, reason, out);
@@ -482,6 +494,31 @@ impl Core {
         }
     }
 
+    // Static while waiting: lane, tried models and tried cards only change
+    // on a failed attempt, which leaves the queue first.
+    fn class(req: &Request) -> Class {
+        let cloud = req.lane == Lane::Auto && req.models.len() < MAX_TRIED;
+        Gpu::ALL
+            .into_iter()
+            .filter(|&g| {
+                !matches!(req.lane, Lane::Pinned(pin) if pin != g) && req.gpus & g.bit() == 0
+            })
+            .fold(Class::from(cloud), |c, g| c | g.bit() << 1)
+    }
+
+    // What could start now. A waiter outside these lanes has no attempt.
+    fn free(&self, now: Millis, cloud: bool) -> Class {
+        Gpu::ALL
+            .into_iter()
+            .filter(|g| {
+                let c = &self.cards[g.index()];
+                c.busy < Gpu::SLOTS && c.down_until <= now
+            })
+            .fold(Class::from(cloud && self.cloud_busy < MAX_CLOUD), |c, g| {
+                c | g.bit() << 1
+            })
+    }
+
     fn wake(&mut self, now: Millis, out: &mut Vec<Effect>) {
         if self.waiting.len() == 0 {
             return;
@@ -490,21 +527,45 @@ impl Core {
             .beat
             .as_ref()
             .is_some_and(|b| b.routes(now).any(|(m, _)| !self.is_ejected(&m.model, now)));
-        while (cloud && self.cloud_busy < MAX_CLOUD)
-            || self
-                .cards
-                .iter()
-                .any(|c| c.busy < Gpu::SLOTS && c.down_until <= now)
-        {
-            let Some((id, index, attempt)) = self.waiting.select(|id| {
+        loop {
+            let free = self.free(now, cloud);
+            if free == 0 {
+                break;
+            }
+            let Some(grant) = self.waiting.select(free, |id| {
                 self.next_attempt(now, self.requests.get(&id)?)
                     .map(Choice::dispatch)
             }) else {
                 break;
             };
-            self.waiting.grant(&self.requests[&id].root, index);
-            self.launch(id, attempt, out);
+            self.waiting.grant(&grant);
+            self.launch(grant.id, grant.value, out);
         }
+    }
+
+    fn arm(&mut self, at: Millis) {
+        self.alarm = Some(self.alarm.map_or(at, |a| a.min(at)));
+    }
+
+    /// The next time a Tick can change anything. The shell sleeps until then.
+    pub fn alarm(&self) -> Option<Millis> {
+        self.alarm
+    }
+
+    fn deadlines(&self) -> impl Iterator<Item = Millis> + '_ {
+        let waits = self
+            .waiting
+            .fronts()
+            .filter_map(|id| match self.requests.get(&id)?.phase {
+                Phase::Waiting { since } => Some(since.after(WAIT_LIMIT_MS)),
+                _ => None,
+            });
+        let cards = self.cards.iter().map(|c| c.down_until);
+        let strikes = self
+            .ejected
+            .values()
+            .flat_map(|s| [s.until, s.until.after(EJECT_MAX_MS + 1)]);
+        waits.chain(cards).chain(strikes)
     }
 
     fn failed(&mut self, now: Millis, id: RequestId, cause: Cause, out: &mut Vec<Effect>) {
@@ -537,6 +598,7 @@ impl Core {
                 self.release(Some(g));
                 if matches!(cause, Cause::Connect | Cause::Timeout) {
                     self.cards[g.index()].down_until = now.after(GPU_DOWN_MS);
+                    self.arm(now.after(GPU_DOWN_MS));
                 }
             }
         }
@@ -595,6 +657,7 @@ impl Core {
             until: now.after(wait),
             blame: Blame::Fault,
         };
+        self.arm(now.after(wait));
     }
 
     fn fine(&mut self, now: Millis, model: &ModelId) {
@@ -616,6 +679,7 @@ impl Core {
                 blame: Blame::Overcharge,
             },
         );
+        self.arm(now.after(EJECT_MAX_MS));
     }
 
     fn committed(
@@ -771,6 +835,8 @@ impl Core {
         self.ejected
             .retain(|_, s| now.since(s.until) <= EJECT_MAX_MS);
         self.wake(now, out);
+        self.alarm = self.deadlines().filter(|&d| d > now).min();
+        self.ticked = now;
     }
 
     pub fn check(&self) -> Result<(), Violation> {
@@ -807,6 +873,13 @@ impl Core {
             && self.ejected.len() <= MAX_PENALTIES;
         if !bounded {
             return Err(Violation::Bounds);
+        }
+        if let Some(late) = self
+            .deadlines()
+            .filter(|&d| d > self.ticked)
+            .find(|&d| self.alarm.is_none_or(|a| a > d))
+        {
+            return Err(Violation::Alarm(self.alarm, late));
         }
         Ok(())
     }
@@ -1915,14 +1988,18 @@ mod tests {
             broken(|c| c.cards[0].busy -= 1),
             Err(Violation::Slots(..))
         ));
+        assert!(matches!(
+            broken(|c| c.cards[0].down_until = T0.after(1)),
+            Err(Violation::Alarm(..))
+        ));
         assert_eq!(
-            broken(|c| c.waiting.push(&None, RequestId::new(100))),
+            broken(|c| c.waiting.push(&None, 0b111, RequestId::new(100))),
             Err(Violation::Queue)
         );
         assert_eq!(
             broken(|c| {
                 c.waiting.cancel(&None, RequestId::new(8));
-                c.waiting.push(&None, RequestId::new(0));
+                c.waiting.push(&None, 0b111, RequestId::new(0));
             }),
             Err(Violation::Queue)
         );
@@ -1941,7 +2018,7 @@ mod tests {
                 for i in 0..MAX_WAITING as u64 {
                     let id = RequestId::new(5_000 + i);
                     c.requests.insert(id, w.clone());
-                    c.waiting.push(&None, id);
+                    c.waiting.push(&None, 0b111, id);
                 }
             }),
             Err(Violation::Bounds)
@@ -1955,6 +2032,86 @@ mod tests {
             }),
             Err(Violation::Bounds)
         );
+    }
+
+    fn dispatched(effects: &[Effect]) -> Vec<(u64, Attempt)> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Dispatch { id, dispatch } => Some((id.get(), dispatch.attempt.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_freed_card_skips_waiters_it_cannot_serve_and_keeps_arrival_order() {
+        let mut c = Core::default();
+        for i in 0..8 {
+            run(&mut c, T0, arrive(i, &format!("busy{i}"), Lane::Local));
+        }
+        for (id, lane) in [
+            (10, Lane::Pinned(Gpu::Rtx3090)),
+            (11, Lane::Local),
+            (12, Lane::Pinned(Gpu::Rtx5090)),
+            (13, Lane::Pinned(Gpu::Rtx3090)),
+        ] {
+            assert!(run(&mut c, T0, arrive(id, "w", lane)).is_empty());
+        }
+        let finish = |c: &mut Core, id| {
+            dispatched(&run(
+                c,
+                T0,
+                Input::Finished {
+                    id: RequestId::new(id),
+                    usage: None,
+                },
+            ))
+        };
+        assert_eq!(finish(&mut c, 0), [(11, Attempt::Local(Gpu::Rtx5090))]);
+        assert_eq!(finish(&mut c, 1), [(12, Attempt::Local(Gpu::Rtx5090))]);
+        assert_eq!(finish(&mut c, 2), []);
+        assert_eq!(finish(&mut c, 4), [(10, Attempt::Local(Gpu::Rtx3090))]);
+        assert_eq!(finish(&mut c, 5), [(13, Attempt::Local(Gpu::Rtx3090))]);
+        assert_eq!(c.waiting.len(), 0);
+    }
+
+    #[test]
+    fn the_alarm_names_the_next_moment_a_tick_matters() {
+        let mut c = Core::default();
+        assert_eq!(c.alarm(), None);
+        for i in 0..9 {
+            run(&mut c, T0, arrive(i, &format!("s{i}"), Lane::Local));
+        }
+        assert_eq!(c.alarm(), Some(T0.after(WAIT_LIMIT_MS)));
+        let failed_at = T0.after(5);
+        run(
+            &mut c,
+            failed_at,
+            Input::Failed {
+                id: RequestId::new(0),
+                cause: Cause::Timeout,
+            },
+        );
+        let back = failed_at.after(GPU_DOWN_MS);
+        assert_eq!(c.alarm(), Some(back));
+        assert!(dispatched(&run(&mut c, back.after(-1), Input::Tick)).is_empty());
+        assert_eq!(c.alarm(), Some(back), "an early tick keeps the deadline");
+        assert_eq!(
+            dispatched(&run(&mut c, back, Input::Tick)),
+            [(8, Attempt::Local(Gpu::Rtx5090))]
+        );
+        // Request 0 already failed on the 5090, so only its wait limit is left.
+        assert_eq!(c.alarm(), Some(failed_at.after(WAIT_LIMIT_MS)));
+        let expired = run(&mut c, failed_at.after(WAIT_LIMIT_MS), Input::Tick);
+        assert!(matches!(
+            expired.as_slice(),
+            [Effect::Reject {
+                refusal: Refusal::Waited,
+                ..
+            }]
+        ));
+        assert_eq!(c.alarm(), None);
     }
 
     #[test]
