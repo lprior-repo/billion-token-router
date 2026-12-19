@@ -125,8 +125,8 @@ export default function deals(pi: ExtensionAPI) {
       if (selected.id === 'local') {
         return streamSimple(model, context, {...request, apiKey:'local'});
       }
-      const registry = owner?.modelRegistry
-        ?? (sessionId && parentSessionId ? sessions.get(sessionId)?.modelRegistry : undefined)
+      const registry = (sessionId ? sessions.get(sessionId)?.modelRegistry : undefined)
+        ?? owner?.modelRegistry
         ?? sharedRegistry();
       const out = createAssistantMessageEventStream();
       if (!registry) {

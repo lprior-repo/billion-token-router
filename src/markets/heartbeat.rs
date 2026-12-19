@@ -59,7 +59,7 @@ impl SpeedCache {
             .filter(|m| {
                 self.0
                     .get(*m)
-                    .is_none_or(|(t, _)| at.since(*t) >= SPEED_TTL_MS)
+                    .is_none_or(|(t, _)| !(0..SPEED_TTL_MS).contains(&at.since(*t)))
             })
             .collect()
     }
@@ -67,7 +67,7 @@ impl SpeedCache {
     fn cached(&self, model: &str, at: Millis) -> Option<&Speeds> {
         self.0
             .get(model)
-            .filter(|(t, _)| at.since(*t) < SPEED_TTL_MS * 3)
+            .filter(|(t, _)| (0..SPEED_TTL_MS * 3).contains(&at.since(*t)))
             .map(|(_, s)| s)
     }
 
@@ -136,8 +136,9 @@ pub async fn poll(
     let models = wanted.iter().map(|(m, _)| m.as_str()).collect();
     cache.refresh(http, at, base, &models).await;
     let empty = Speeds::new();
+    let lookup = now();
     let books = join_all(wanted.into_iter().map(|(model, score)| {
-        let speeds = cache.cached(model.as_str(), at).map_or(&empty, |s| s);
+        let speeds = cache.cached(model.as_str(), lookup).map_or(&empty, |s| s);
         let name = model.clone();
         async move { (name, market(http, model, score, speeds, base).await) }
     }))
@@ -164,6 +165,8 @@ mod tests {
         let mut cache = SpeedCache::default();
         cache.0.insert("glm-5.4".into(), (base, speeds.clone()));
         let models = BTreeSet::from(["glm-5.4"]);
+        assert!(cache.cached("glm-5.4", base.after(-1)).is_none());
+        assert_eq!(cache.due(base.after(-1), &models), ["glm-5.4"]);
         assert!(
             cache
                 .due(Millis::new(base.get() + SPEED_TTL_MS), &models)

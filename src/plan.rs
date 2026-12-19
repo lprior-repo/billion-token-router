@@ -40,9 +40,10 @@ pub fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
-    header_str(headers, header::AUTHORIZATION.as_str())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .filter(|k| !k.is_empty() && *k != "local")
+    let (scheme, token) = header_str(headers, header::AUTHORIZATION.as_str())?.split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() && token != "local")
+        .then_some(token)
 }
 
 pub(crate) fn session(headers: &HeaderMap) -> Option<SessionId> {
@@ -123,10 +124,10 @@ pub fn cause(e: &reqwest::Error) -> Cause {
 
 pub fn seller(headers: &reqwest::header::HeaderMap) -> Option<SellerId> {
     let raw = headers.get("x-si-provider-family")?.to_str().ok()?;
-    let family = raw.to_ascii_lowercase();
-    (family != "unknown")
-        .then(|| SellerId::try_from(family).ok())
-        .flatten()
+    if raw.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+    SellerId::try_from(raw).ok()
 }
 
 pub fn route_label(dispatch: &Dispatch, seller: Option<&SellerId>) -> String {
@@ -203,7 +204,7 @@ pub fn render(s: &Status, at: Millis) -> String {
         let sellers: Vec<&str> = r.ids().map(SellerId::as_str).collect();
         let _ = writeln!(
             out,
-            "{}. {} AA {} · ≤${:.6}/M out · gate min{} · {}",
+            "{}. {} AA {} · quote ${:.6}/M out · gate min{} · {}",
             i + 1,
             r.model,
             r.score,
@@ -227,6 +228,9 @@ pub fn render(s: &Status, at: Millis) -> String {
         "Queue {} across {} roots · in flight {} · cloud busy {}/{} · sessions {}",
         s.waiting, s.waiting_roots, s.inflight, s.cloud_busy, s.cloud_limit, s.sessions
     );
+    for (m, until) in &s.supply_paused {
+        let _ = writeln!(out, "Supply: {m} paused for {}", when(*until, at));
+    }
     for (m, until) in &s.ejected {
         let _ = writeln!(
             out,
@@ -272,6 +276,18 @@ pub fn render(s: &Status, at: Millis) -> String {
         l.spend.get() as f64 / 1e6
     );
     out
+}
+
+#[test]
+fn adapter_preserves_seller_and_token_case() -> anyhow::Result<()> {
+    let mut h = HeaderMap::new();
+    h.insert(header::AUTHORIZATION, "bearer  MiXeD".parse()?);
+    h.insert("x-si-provider-family", "FastCo".parse()?);
+    assert_eq!(bearer(&h), Some("MiXeD"));
+    assert_eq!(seller(&h).as_ref().map(SellerId::as_str), Some("FastCo"));
+    h.insert(header::AUTHORIZATION, "BEARER local".parse()?);
+    assert_eq!(bearer(&h), None);
+    Ok(())
 }
 
 fn when(at: Millis, now: Millis) -> String {

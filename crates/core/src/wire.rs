@@ -43,6 +43,8 @@ pub enum BodyError {
     Fields,
     #[error("request body has an invalid string escape at byte {0}")]
     Escape(usize),
+    #[error("output token limits must be matching positive integers")]
+    Limit,
 }
 
 #[derive(Debug)]
@@ -63,8 +65,16 @@ pub struct Body<'a> {
     pub requested: Option<Tokens>,
 }
 
-fn tokens(raw: &str) -> Option<Tokens> {
-    raw.trim().parse::<u32>().ok().map(Tokens::new)
+fn tokens(raw: &str, prior: Option<Tokens>) -> Result<Option<Tokens>, BodyError> {
+    let raw = raw.trim();
+    if raw == "null" {
+        return Ok(prior);
+    }
+    let count = raw.parse::<u32>().map_err(|_| BodyError::Limit)?;
+    if count == 0 || prior.is_some_and(|n| n.get() != count) {
+        return Err(BodyError::Limit);
+    }
+    Ok(Some(Tokens::new(count)))
 }
 
 fn hex4(json: &[u8], at: usize) -> Option<u16> {
@@ -163,7 +173,7 @@ impl<'a> Body<'a> {
             }
             "stream" => self.stream = raw.trim() == "true",
             "max_tokens" | "max_completion_tokens" => {
-                self.requested = self.requested.or(tokens(raw));
+                self.requested = tokens(raw, self.requested)?;
             }
             "chat_template_kwargs" => {
                 self.kwargs.clear();
@@ -301,6 +311,27 @@ impl Delta<'_> {
     }
 }
 
+pub fn supply_unavailable(data: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Failure<'a> {
+        #[serde(borrow)]
+        error: Detail<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Detail<'a> {
+        code: &'a str,
+    }
+    serde_json::from_slice::<Failure<'_>>(data).is_ok_and(|f| {
+        matches!(
+            f.error.code,
+            "minimum_discount_supply_cooldown"
+                | "no_healthy_sellers"
+                | "no_healthy_trusted_sellers"
+                | "privacy_level_capacity_unavailable"
+        )
+    })
+}
+
 pub fn classify(data: &[u8]) -> Event {
     let data = data.trim_ascii();
     if data == b"[DONE]" {
@@ -369,27 +400,75 @@ impl Precommit {
     }
 }
 
+fn is_done(line: &[u8]) -> bool {
+    line.strip_prefix(b"data:")
+        .is_some_and(|data| data.trim_ascii() == b"[DONE]")
+}
+
 #[derive(Debug, Default)]
 pub struct Tail {
     buf: Vec<u8>,
+    done: bool,
+    pending_done: bool,
 }
 
 impl Tail {
     pub fn push(&mut self, chunk: &[u8]) {
         const KEEP: usize = TAIL + 1;
-        if chunk.len() >= KEEP {
+        let chunk = if chunk.len() >= KEEP {
             self.buf.clear();
-            self.buf.extend_from_slice(&chunk[chunk.len() - KEEP..]);
-            return;
-        }
-        if self.buf.len() + chunk.len() > 2 * TAIL {
-            let cut = self.buf.len() - (KEEP - chunk.len());
-            self.buf.drain(..cut);
-        }
+            self.pending_done = false;
+            &chunk[chunk.len() - KEEP..]
+        } else {
+            if self.buf.len() + chunk.len() > 2 * TAIL {
+                let cut = self.buf.len() - (KEEP - chunk.len());
+                self.buf.drain(..cut);
+            }
+            chunk
+        };
+        let old = self.buf.len();
         self.buf.extend_from_slice(chunk);
+        let mut start = None;
+        for end in memchr::memchr_iter(b'\n', chunk).map(|i| old + i) {
+            let begin = match start {
+                Some(i) => i,
+                None => memchr::memrchr(b'\n', &self.buf[..old]).map_or(0, |i| i + 1),
+            };
+            let line = &self.buf[begin..end];
+            if self.pending_done && line.trim_ascii().is_empty() {
+                self.done = true;
+                break;
+            }
+            self.pending_done = is_done(line);
+            start = Some(end + 1);
+        }
+    }
+
+    pub fn terminated(&self) -> bool {
+        self.done
+    }
+
+    pub fn failed(&self) -> bool {
+        self.lines().any(|data| {
+            memchr::memmem::find(data, b"\"error\"").is_some() && classify(data) == Event::Failed
+        })
+    }
+
+    pub fn completed(&self) -> bool {
+        self.lines().any(|data| {
+            let data = data.trim_ascii();
+            data == b"[DONE]"
+                || (memchr::memmem::find(data, b"\"finish_reason\"").is_some()
+                    && serde_json::from_slice::<Chunk>(data)
+                        .is_ok_and(|chunk| chunk.choices.iter().any(|c| c.finish_reason.is_some())))
+        })
     }
 
     pub fn usage(&self) -> Option<Usage> {
+        self.lines().find_map(usage)
+    }
+
+    fn lines(&self) -> impl Iterator<Item = &[u8]> {
         let start = self.buf.len().saturating_sub(TAIL);
         let window = &self.buf[start..];
         let whole = start == 0 || self.buf[start - 1] == b'\n';
@@ -397,10 +476,7 @@ impl Tail {
         if !whole {
             lines.next();
         }
-        lines
-            .rev()
-            .filter_map(|line| line.strip_prefix(b"data:"))
-            .find_map(usage)
+        lines.rev().filter_map(|line| line.strip_prefix(b"data:"))
     }
 }
 
@@ -641,6 +717,35 @@ mod tests {
         assert!(v.get("provider_url").is_none() && v.get("provider_base_url").is_none());
         let v = render(&local, Attempt::Local(Gpu::Rtx5090));
         assert!(v.get("stream_options").is_none() && v.get("chat_template_kwargs").is_none());
+    }
+
+    #[test]
+    fn bad_or_conflicting_limits_do_not_expand_the_budget() -> Result<(), BodyError> {
+        for input in [
+            r#"{"max_tokens":1e2}"#,
+            r#"{"max_tokens":0}"#,
+            r#"{"max_tokens":-1}"#,
+            r#"{"max_completion_tokens":1,"max_tokens":2}"#,
+            r#"{"max_tokens":2,"max_completion_tokens":1}"#,
+        ] {
+            assert_eq!(Body::parse(input.as_bytes()).err(), Some(BodyError::Limit));
+        }
+        let body = Body::parse(br#"{"max_completion_tokens":12,"max_tokens":12}"#)?;
+        assert_eq!(body.requested, Some(Tokens::new(12)));
+        Ok(())
+    }
+
+    #[test]
+    fn split_terminal_events_complete_the_stream() {
+        for marker in ["[DONE]", r#"{"choices":[{"finish_reason":"stop"}]}"#] {
+            let mut tail = Tail::default();
+            tail.push(b"data: {\"choices\":[{\"finish_reason\":null}]}\n\n");
+            assert!(!tail.completed());
+            for b in format!("data: {marker}\r\n\r\n").bytes() {
+                tail.push(&[b]);
+            }
+            assert!(tail.completed());
+        }
     }
 
     #[test]

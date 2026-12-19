@@ -1,3 +1,4 @@
+mod relay;
 mod sim;
 
 use sim::*;
@@ -59,7 +60,7 @@ async fn status_json_by(router: SocketAddr) -> serde_json::Value {
 }
 
 #[test]
-fn cloud_503_then_timeout_then_local() {
+fn cloud_503_retries_but_an_unknown_timeout_is_not_replayed() {
     let fixture = fixture(
         "503",
         (11406, 11000, 11001, 18449),
@@ -83,23 +84,23 @@ fn cloud_503_then_timeout_then_local() {
             &[],
         )
         .await;
-        assert_eq!(hit.status, StatusCode::OK);
-        assert_eq!(hit.route.as_deref(), Some("local/RTX 5090"));
+        assert_eq!(hit.status, StatusCode::GATEWAY_TIMEOUT);
+        assert!(String::from_utf8_lossy(&hit.body).contains("outcome_unknown"));
         let st = status_json_by(router).await;
-        assert_u64(&st, "/ledger/failovers", 4);
-        assert_u64(&st, "/ledger/local", 1);
-        assert_u64(&st, "/ledger/cloud", 4);
+        assert_u64(&st, "/ledger/failovers", 2);
+        assert_u64(&st, "/ledger/local", 0);
+        assert_u64(&st, "/ledger/cloud", 3);
+        assert_u64(&st, "/inflight", 0);
         assert_eq!(sol.load(Ordering::SeqCst), 2);
-        assert_eq!(glm.load(Ordering::SeqCst), 2);
+        assert_eq!(glm.load(Ordering::SeqCst), 1);
         assert_eq!(st["ejected"], serde_json::json!([]));
         assert_eq!(st["recent_failures"][0]["cause"]["Status"], 503);
-        assert_eq!(st["recent_failures"][3]["cause"], "Timeout");
         let text = send_request(router, "GET", "/status", None, None, &[]).await;
         assert!(
             String::from_utf8_lossy(&text.body)
                 .contains("gpt-6.2-sol · HTTP 503 · seller unknown (first choice s1)")
         );
-        assert_eq!(gpu_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(gpu_hits.load(Ordering::SeqCst), 0);
         Ok(())
     };
     run_case(fixture, case);
@@ -218,6 +219,82 @@ fn failure_after_first_byte_is_not_replayed() {
         Ok(())
     };
     run_case(fixture, case);
+}
+
+#[test]
+fn local_stream_drains_before_cloud_only_cutover() -> turmoil::Result {
+    use axum::body::{Body, to_bytes};
+    use tower::ServiceExt;
+
+    let f = fixture(
+        "cutover",
+        (11420, 11000, 11001, 18463),
+        GpuMode::Hold(10),
+        SurplusMode::Normal,
+        true,
+        vec![sol_market()],
+        None,
+    );
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(60))
+        .build();
+    sim.client(ROUTER_IP, async move {
+        let gpu = gpu_in_router(f.clone());
+        let scenario = async move {
+            let build = |no_local| {
+                app(
+                    f.dir.clone(),
+                    ai_deals::net::client().build()?,
+                    HyperUpstream,
+                    Tuning {
+                        no_local,
+                        ..f.tuning.clone()
+                    },
+                    f.books.clone(),
+                )
+            };
+            let post = |model| {
+                Request::post("/v1/chat/completions")
+                    .header(header::AUTHORIZATION, "Bearer local")
+                    .body(Body::from(chat_body(model, true)))
+            };
+            let (mut old, _, drain) = build(false)?;
+            let in_flight = old.as_service().oneshot(post("local")?).await?;
+            assert_eq!(in_flight.status(), StatusCode::OK);
+            drain.begin();
+            let refused = old.oneshot(post("local")?).await?;
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(refused.headers()[header::RETRY_AFTER], "1");
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), drain.drained())
+                    .await
+                    .is_err()
+            );
+            let body = to_bytes(in_flight.into_body(), 4096).await?;
+            assert!(String::from_utf8_lossy(&body).contains("[DONE]"));
+            drain.drained().await;
+            let (mut new, _, _) = build(true)?;
+            for (model, status, code) in [
+                ("auto", StatusCode::UNAUTHORIZED, "missing_credentials"),
+                ("local", StatusCode::BAD_REQUEST, "local_disabled"),
+            ] {
+                let response = new.as_service().oneshot(post(model)?).await?;
+                assert_eq!(response.status(), status);
+                assert!(!response.headers().contains_key(header::RETRY_AFTER));
+                let body = to_bytes(response.into_body(), 4096).await?;
+                let error: serde_json::Value = serde_json::from_slice(&body)?;
+                assert_eq!(error["error"]["code"], code);
+            }
+            assert_eq!(f.gpu_hits.load(Ordering::SeqCst), 1);
+            Ok(())
+        };
+        tokio::select! {
+            biased;
+            result = gpu => result,
+            result = scenario => result,
+        }
+    });
+    sim.run()
 }
 
 #[test]
@@ -485,6 +562,10 @@ fn disconnect_frees_gpu_slot() {
         .await;
         assert!(first.is_err(), "first request should be dropped mid-stream");
         tokio::time::sleep(Duration::from_secs(1)).await;
+        let released = status_json_by(router).await;
+        assert_u64(&released, "/inflight", 0);
+        assert_u64(&released, "/cards/0/busy", 0);
+        assert_u64(&released, "/cards/1/busy", 0);
         let second = send_request(
             router,
             "POST",
@@ -553,12 +634,12 @@ fn partition_routes_local() {
 }
 
 #[test]
-fn latency_times_out_to_local() {
+fn ambiguous_timeout_does_not_duplicate_work_locally() {
     latency_timeout(false);
 }
 
 #[test]
-fn cloud_only_timeout_returns_unavailable_without_a_gpu_attempt() {
+fn cloud_only_timeout_does_not_resend() {
     latency_timeout(true);
 }
 
@@ -585,25 +666,20 @@ fn latency_timeout(no_local: bool) {
             &[],
         )
         .await;
-        if no_local {
-            assert_eq!(hit.status, StatusCode::SERVICE_UNAVAILABLE);
-            assert!(String::from_utf8_lossy(&hit.body).contains("cloud_unavailable"));
-        } else {
-            assert_eq!(hit.status, StatusCode::OK);
-            assert_eq!(hit.route.as_deref(), Some("local/RTX 5090"));
-        }
+        assert_eq!(hit.status, StatusCode::GATEWAY_TIMEOUT);
+        assert!(String::from_utf8_lossy(&hit.body).contains("outcome_unknown"));
         let st = status_json_by(router).await;
-        assert_u64(&st, "/ledger/failovers", 2);
-        assert_u64(&st, "/ledger/local", u64::from(!no_local));
-        assert_u64(&st, "/ledger/cloud", 2);
-        assert_eq!(gpu_hits.load(Ordering::SeqCst), usize::from(!no_local));
+        assert_u64(&st, "/ledger/failovers", 0);
+        assert_u64(&st, "/ledger/local", 0);
+        assert_u64(&st, "/ledger/cloud", 1);
+        assert_u64(&st, "/inflight", 0);
+        assert_eq!(gpu_hits.load(Ordering::SeqCst), 0);
         Ok(())
     };
     let mut builder = turmoil::Builder::new();
     builder.tick_duration(Duration::from_secs(1));
     builder.simulation_duration(Duration::from_secs(1200));
     builder.max_message_latency(Duration::from_secs(10));
-    // Both cloud attempts must exceed the five-second first-response deadline.
     builder.min_message_latency(Duration::from_secs(6));
     let mut sim = builder.build();
     let router_fixture = fixture.clone();

@@ -46,10 +46,9 @@ impl Queue {
 
     pub(super) fn expire(&mut self, mut expired: impl FnMut(RequestId) -> bool) {
         self.roots.retain_with_order(|_, jobs| {
-            while jobs.front().is_some_and(|&id| expired(id)) {
-                jobs.pop_front();
-                self.len -= 1;
-            }
+            let before = jobs.len();
+            jobs.retain(|&id| !expired(id));
+            self.len -= before - jobs.len();
             !jobs.is_empty()
         });
     }
@@ -64,6 +63,16 @@ impl Queue {
                 .enumerate()
                 .find_map(|(i, &id)| choose(id).map(|t| (id, i, t)))
         })
+    }
+
+    pub(super) fn start(&mut self, root: &Option<SessionId>, id: RequestId) {
+        if let Some(index) = self
+            .roots
+            .get(root)
+            .and_then(|jobs| jobs.iter().position(|&job| job == id))
+        {
+            self.grant(root, index);
+        }
     }
 
     pub(super) fn grant(&mut self, root: &Option<SessionId>, index: usize) {

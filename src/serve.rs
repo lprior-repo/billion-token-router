@@ -1,4 +1,15 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
+mod cloud;
 mod drain;
+#[cfg(test)]
+mod grants;
+mod ingress;
+pub mod retry;
+mod telemetry;
 use crate::heartbeat::{self, SpeedCache, now};
 use crate::net::{capped, client};
 use crate::plan::{self, ERROR_BODY, FULL_BODY, Tuning};
@@ -10,7 +21,7 @@ use ai_deals_core::{
 };
 use axum::{
     Extension, Router,
-    body::{Body, HttpBody},
+    body::Body,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -19,30 +30,28 @@ use axum::{
 use bytes::Bytes;
 use drain::Drain;
 use futures_util::{Stream, StreamExt, stream::BoxStream};
+use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     future::Future,
     io,
     path::PathBuf,
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::AtomicU64},
     time::Duration,
 };
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 pub const ADDR: &str = "127.0.0.1:11400";
 const MAX_STEPS: usize = MAX_TRIED + 4;
-const MAX_UPLOADS: usize = 32;
-// Charge before reading. A chunked upload reserves the whole per-body limit.
-// The queue holds borrowed fields; it must never imply 10,000 x 64 MiB of RAM.
 const UPLOAD_BYTES: usize = 1024 * 1024 * 1024;
-const UPLOAD_WAIT: Duration = Duration::from_secs(30);
 const RELAY_BUFFER: usize = 8;
+const REQUEST_LIMIT: Duration = Duration::from_secs(19 * 60);
 
 pub struct Reply {
     pub status: StatusCode,
+    pub retry_after: Option<Duration>,
     pub content_type: Option<HeaderValue>,
     pub seller: Option<SellerId>,
     pub truncated: Option<HeaderValue>,
@@ -84,6 +93,7 @@ impl Upstream for ReqwestUpstream {
         let (truncated, request_id) = upstream_ids(response.headers());
         Ok(Reply {
             status: response.status(),
+            retry_after: retry::retry_after(response.headers()),
             content_type: response.headers().get(header::CONTENT_TYPE).cloned(),
             seller: plan::seller(response.headers()),
             truncated,
@@ -98,39 +108,57 @@ impl Upstream for ReqwestUpstream {
 
 struct Ledger {
     core: Core,
+    feedback: cloud::Feedback,
+    demand: Arc<tokio::sync::Notify>,
     inbox: HashMap<RequestId, mpsc::Sender<Effect>>,
     effects: Vec<Effect>,
 }
 
 struct Hub<U> {
     ledger: Mutex<Ledger>,
+    limiter: ratewise::RateLimiter,
+    diagnostics: telemetry::Diagnostics,
     upstream: U,
     http: reqwest::Client,
     next: AtomicU64,
     drain: Drain,
+    ready: CancellationToken,
+    epoch: Millis,
+    boot: Instant,
 }
 
 #[derive(Clone)]
 struct Shell<U> {
     hub: Arc<Hub<U>>,
     tuning: Arc<Tuning>,
-    uploads: Arc<Semaphore>,
-    bytes: Arc<Semaphore>,
+    uploads: ingress::Uploads,
 }
 
 impl<U> Hub<U> {
+    fn at(&self) -> Millis {
+        self.epoch
+            .after(self.boot.elapsed().as_millis().min(i64::MAX as u128) as i64)
+    }
+
     fn apply(&self, input: Input) {
-        self.with(|l| l.step(now(), input));
+        self.with(|l| l.step(self.at(), input));
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut Ledger) -> T) -> T {
-        f(&mut self.ledger.lock().unwrap_or_else(PoisonError::into_inner))
+        f(&mut self.ledger.lock())
     }
 }
 
 impl Ledger {
     fn step(&mut self, at: Millis, input: Input) {
         self.core.step(at, input, &mut self.effects);
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        if self.core.needs_permit() {
+            self.demand.notify_one();
+        }
         for effect in self.effects.drain(..) {
             match effect {
                 Effect::Dispatch { id, .. } | Effect::Reject { id, .. } => {
@@ -158,7 +186,8 @@ impl Ledger {
 struct Lease<U> {
     hub: Arc<Hub<U>>,
     id: RequestId,
-    _active: tokio::sync::watch::Receiver<bool>,
+    deadline: Instant,
+    _active: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl<U> Drop for Lease<U> {
@@ -166,7 +195,7 @@ impl<U> Drop for Lease<U> {
         let id = self.id;
         self.hub.with(|l| {
             l.inbox.remove(&id);
-            l.step(now(), Input::Cancelled { id });
+            l.step(self.hub.at(), Input::Cancelled { id });
         });
     }
 }
@@ -183,14 +212,27 @@ struct Committed {
 
 type Bill = (Option<SellerId>, Usage);
 
+struct FailureDetail {
+    status: StatusCode,
+    body: Bytes,
+    throttled: bool,
+}
+
+impl FailureDetail {
+    fn plain((status, body): (StatusCode, Bytes)) -> Self {
+        Self {
+            status,
+            body,
+            throttled: false,
+        }
+    }
+}
+
 enum Outcome {
+    Revoked,
     Committed(Committed),
-    Failed(
-        Cause,
-        Option<(StatusCode, Bytes)>,
-        Option<Bill>,
-        Option<SellerId>,
-    ),
+    Uncertain(Cause, Option<Bill>),
+    Failed(Cause, Option<FailureDetail>, Option<Bill>, Option<SellerId>),
 }
 
 enum Decision {
@@ -280,21 +322,29 @@ fn streamed_usage(bytes: &[u8]) -> Option<Usage> {
 }
 
 async fn attempt<U: Upstream>(
-    hub: &Hub<U>,
+    lease: &Lease<U>,
     body: &Request<'_>,
     dispatch: &Dispatch,
     headers: &HeaderMap,
     tuning: &Tuning,
 ) -> Outcome {
+    let hub = &lease.hub;
+    let id = lease.id;
     let mut outbound = plan::outbound(dispatch, headers, tuning);
     body.render(dispatch, &mut outbound.body);
-    let reply = match tokio::time::timeout(
-        plan::first_wait(dispatch, tuning),
-        hub.upstream.send(outbound),
-    )
-    .await
-    {
+    let cloud = matches!(dispatch.attempt, Attempt::Cloud(_));
+    if cloud && !hub.allow_start(id) {
+        return Outcome::Revoked;
+    }
+    let first = lease
+        .deadline
+        .min(Instant::now() + plan::first_wait(dispatch, tuning));
+    let reply = match tokio::time::timeout_at(first, hub.upstream.send(outbound)).await {
         Ok(Ok(reply)) => reply,
+        Ok(Err(cause @ (Cause::Timeout | Cause::Stream))) if cloud => {
+            return Outcome::Uncertain(cause, None);
+        }
+        Err(_) if cloud => return Outcome::Uncertain(Cause::Timeout, None),
         Ok(Err(cause)) => {
             return Outcome::Failed(cause, None, None, None);
         }
@@ -303,14 +353,16 @@ async fn attempt<U: Upstream>(
         }
     };
     if !reply.status.is_success() {
-        let detail = tokio::time::timeout(
-            plan::first_wait(dispatch, tuning),
-            capped(reply.stream, ERROR_BODY),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+        let limited = cloud
+            && reply.status == StatusCode::TOO_MANY_REQUESTS
+            && hub.throttled(reply.status, reply.retry_after);
+        let detail = match tokio::time::timeout_at(first, capped(reply.stream, ERROR_BODY)).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) | Err(_) => Bytes::new(),
+        };
+        let throttled = limited
+            || (reply.status == StatusCode::SERVICE_UNAVAILABLE
+                && hub.service_unavailable(&dispatch.attempt, reply.retry_after, &detail));
         let seller = reply.seller.clone();
         return match classify(reply.status, seller, false, detail, None) {
             Decision::Commit(bytes) => Outcome::Committed(Committed {
@@ -326,23 +378,36 @@ async fn attempt<U: Upstream>(
                 cause,
                 detail,
                 bill,
-            } => Outcome::Failed(cause, detail, bill, reply.seller),
+            } => Outcome::Failed(
+                cause,
+                detail.map(|(status, body)| FailureDetail {
+                    status,
+                    body,
+                    throttled,
+                }),
+                bill,
+                reply.seller,
+            ),
         };
     }
     if body.stream {
-        precommit(reply, dispatch, tuning).await
+        precommit(reply, cloud.then_some(lease), first).await
     } else {
-        whole(reply, tuning).await
+        whole(reply, cloud, first).await
     }
 }
 
-async fn whole(reply: Reply, tuning: &Tuning) -> Outcome {
-    let bytes =
-        match tokio::time::timeout(tuning.local_first, capped(reply.stream, FULL_BODY)).await {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(_)) => return Outcome::Failed(Cause::Stream, None, None, reply.seller),
-            Err(_) => return Outcome::Failed(Cause::Timeout, None, None, reply.seller),
-        };
+async fn whole(reply: Reply, cloud: bool, first: Instant) -> Outcome {
+    let bytes = match tokio::time::timeout_at(first, capped(reply.stream, FULL_BODY)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) if cloud => return Outcome::Uncertain(Cause::Stream, None),
+        Err(_) if cloud => return Outcome::Uncertain(Cause::Timeout, None),
+        Ok(Err(_)) => return Outcome::Failed(Cause::Stream, None, None, reply.seller),
+        Err(_) => return Outcome::Failed(Cause::Timeout, None, None, reply.seller),
+    };
+    if cloud && ai_deals_core::wire::classify(&bytes) == ai_deals_core::wire::Event::Quiet {
+        return Outcome::Uncertain(Cause::Stream, usage(&bytes).map(|u| (reply.seller, u)));
+    }
     match classify(reply.status, reply.seller.clone(), false, bytes, None) {
         Decision::Commit(bytes) => Outcome::Committed(Committed {
             status: reply.status,
@@ -357,16 +422,45 @@ async fn whole(reply: Reply, tuning: &Tuning) -> Outcome {
             cause,
             detail,
             bill,
-        } => Outcome::Failed(cause, detail, bill, reply.seller),
+        } => Outcome::Failed(cause, detail.map(FailureDetail::plain), bill, reply.seller),
     }
 }
 
-async fn precommit(reply: Reply, dispatch: &Dispatch, tuning: &Tuning) -> Outcome {
+struct PendingBill<'a, U> {
+    lease: Option<&'a Lease<U>>,
+    seller: &'a Option<SellerId>,
+    pre: Precommit,
+}
+
+impl<U> Drop for PendingBill<'_, U> {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease
+            && let Some(usage) = std::mem::take(&mut self.pre)
+                .into_bytes()
+                .split(|&b| b == b'\n')
+                .rev()
+                .filter_map(|line| line.strip_prefix(b"data:"))
+                .find_map(usage)
+        {
+            lease.hub.apply(Input::Billed {
+                id: lease.id,
+                seller: self.seller.clone(),
+                usage,
+            });
+        }
+    }
+}
+
+async fn precommit<U>(reply: Reply, lease: Option<&Lease<U>>, first: Instant) -> Outcome {
     let mut stream = reply.stream;
-    let mut pre = Precommit::default();
+    let mut pending = PendingBill {
+        lease,
+        seller: &reply.seller,
+        pre: Precommit::default(),
+    };
     let scan = async {
         while let Some(chunk) = stream.next().await {
-            match pre.push(&chunk.map_err(|_| Cause::Stream)?) {
+            match pending.pre.push(&chunk.map_err(|_| Cause::Stream)?) {
                 Verdict::Pending => (),
                 Verdict::Commit => return Ok(Verdict::Commit),
                 Verdict::Failed => return Ok(Verdict::Failed),
@@ -374,12 +468,24 @@ async fn precommit(reply: Reply, dispatch: &Dispatch, tuning: &Tuning) -> Outcom
         }
         Err(Cause::Stream)
     };
-    let scanned = tokio::time::timeout(plan::first_wait(dispatch, tuning), scan).await;
+    let scanned = tokio::time::timeout_at(first, scan).await;
     let verdict = match scanned {
         Ok(Ok(v)) => Some(v),
-        Ok(Err(c)) => return Outcome::Failed(c, None, None, reply.seller),
-        Err(_) => return Outcome::Failed(Cause::Timeout, None, None, reply.seller),
+        failure => {
+            let cause = match failure {
+                Ok(Err(cause)) => cause,
+                _ => Cause::Timeout,
+            };
+            drop(pending);
+            if lease.is_some() {
+                return Outcome::Uncertain(cause, None);
+            }
+            return Outcome::Failed(cause, None, None, reply.seller);
+        }
     };
+    let pre = std::mem::take(&mut pending.pre);
+    pending.lease = None;
+    drop(pending);
     match classify(
         reply.status,
         reply.seller.clone(),
@@ -400,7 +506,7 @@ async fn precommit(reply: Reply, dispatch: &Dispatch, tuning: &Tuning) -> Outcom
             cause,
             detail,
             bill,
-        } => Outcome::Failed(cause, detail, bill, reply.seller),
+        } => Outcome::Failed(cause, detail.map(FailureDetail::plain), bill, reply.seller),
     }
 }
 
@@ -445,45 +551,100 @@ impl<U: Upstream> Relay<U> {
         self.lease.hub.apply(Input::Finished { id, usage });
     }
 
-    async fn next(mut self) -> Option<(io::Result<Bytes>, Self)> {
+    async fn next(&mut self) -> Option<io::Result<Bytes>> {
         if let Some(head) = self.head.take() {
-            self.tail.push(&head);
-            return Some((Ok(head), self));
+            return Some(Ok(head));
+        }
+        if self.tail.terminated() {
+            if self.tail.failed() {
+                self.lease
+                    .hub
+                    .diagnostics
+                    .stream_failed(self.lease.id, telemetry::Direction::Upstream);
+            }
+            return None;
         }
         let stream = self.rest.as_mut()?;
-        match tokio::time::timeout(self.idle, stream.next()).await {
+        let until = self.lease.deadline.min(Instant::now() + self.idle);
+        match tokio::time::timeout_at(until, stream.next()).await {
             Ok(Some(Ok(chunk))) => {
                 self.tail.push(&chunk);
-                Some((Ok(chunk), self))
+                Some(Ok(chunk))
             }
-            Ok(None) => {
-                self.finish();
+            Ok(None) if self.tail.failed() => {
+                self.lease
+                    .hub
+                    .diagnostics
+                    .stream_failed(self.lease.id, telemetry::Direction::Upstream);
                 None
             }
-            Ok(Some(Err(_))) | Err(_) => {
-                self.finish();
-                Some((Err(io::Error::other("upstream stream ended early")), self))
-            }
+            Ok(None) if self.tail.completed() => None,
+            Ok(None) => Some(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "missing stream terminator",
+            ))),
+            Ok(Some(Err(_))) | Err(_) => Some(Err(io::Error::other("upstream stream ended early"))),
         }
     }
 
-    fn stream(self) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
-        let idle = self.idle;
-        let (tx, rx) = mpsc::channel(RELAY_BUFFER);
-        tokio::spawn(async move {
-            let mut upstream = std::pin::pin!(futures_util::stream::unfold(self, Relay::next));
-            loop {
-                let item = tokio::select! {
-                    biased;
-                    _ = tx.closed() => break,
-                    item = upstream.next() => item,
-                };
-                let Some(item) = item else { break };
-                if tx.send_timeout(item, idle).await.is_err() {
-                    break;
+    async fn forward(mut self, tx: mpsc::Sender<io::Result<Bytes>>) {
+        let Ok(terminal) = tx.reserve().await else {
+            return;
+        };
+        let (error, direction) = loop {
+            let item = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                item = self.next() => item,
+            };
+            let chunk = match item {
+                None => {
+                    self.finish();
+                    return;
+                }
+                Some(Err(e)) => break (e, telemetry::Direction::Upstream),
+                Some(Ok(bytes)) => bytes,
+            };
+            let remaining = self
+                .lease
+                .deadline
+                .saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break (
+                    io::Error::new(io::ErrorKind::TimedOut, "request deadline"),
+                    telemetry::Direction::Deadline,
+                );
+            }
+            match tx.send_timeout(Ok(chunk), self.idle.min(remaining)).await {
+                Ok(()) => (),
+                Err(mpsc::error::SendTimeoutError::Closed(_)) => return,
+                Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
+                    break (
+                        io::Error::new(io::ErrorKind::TimedOut, "downstream stalled"),
+                        telemetry::Direction::Downstream,
+                    );
                 }
             }
-        });
+        };
+        let direction = if Instant::now() >= self.lease.deadline {
+            telemetry::Direction::Deadline
+        } else {
+            direction
+        };
+        self.lease
+            .hub
+            .diagnostics
+            .stream_failed(self.lease.id, direction);
+        self.finish();
+        terminal.send(Err(error));
+    }
+
+    fn stream(mut self) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
+        if let Some(head) = &self.head {
+            self.tail.push(head);
+        }
+        let (tx, rx) = mpsc::channel(RELAY_BUFFER + 1);
+        tokio::spawn(self.forward(tx));
         futures_util::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
         })
@@ -499,8 +660,13 @@ fn respond<U: Upstream>(
     let id = lease.id;
     let seller = attributed(&dispatch.attempt, up.seller);
     let route = plan::route_label(dispatch, seller.as_ref());
-    lease.hub.apply(Input::Committed { id, seller });
     let cloud = matches!(dispatch.attempt, Attempt::Cloud(_));
+    lease.hub.with(|l| {
+        if cloud {
+            l.feedback.committed(&lease.hub.limiter);
+        }
+        l.step(lease.hub.at(), Input::Committed { id, seller });
+    });
     let body = match up.rest {
         Some(rest) => Body::from_stream(
             Relay {
@@ -541,10 +707,7 @@ fn error(status: StatusCode, kind: &str, message: &str) -> Response {
     (status, axum::Json(plan::error_json(kind, message))).into_response()
 }
 
-fn refused(refusal: Refusal, context: Tokens, last: Option<(StatusCode, Bytes)>) -> Response {
-    if let (Refusal::Exhausted, Some((status, body))) = (refusal, last) {
-        return (status, [(header::CONTENT_TYPE, "application/json")], body).into_response();
-    }
+fn refused(refusal: Refusal, context: Tokens) -> Response {
     let r = plan::refusal(refusal, context);
     let mut response = (r.status, axum::Json(r.body)).into_response();
     if r.retry_after {
@@ -555,20 +718,6 @@ fn refused(refusal: Refusal, context: Tokens, last: Option<(StatusCode, Bytes)>)
     response
 }
 
-async fn upload(shell_uploads: &Semaphore, body: Body) -> Option<Bytes> {
-    let _permit = tokio::time::timeout(UPLOAD_WAIT, shell_uploads.acquire())
-        .await
-        .ok()?
-        .ok()?;
-    tokio::time::timeout(
-        UPLOAD_WAIT,
-        axum::body::to_bytes(body, ai_deals_core::wire::MAX_BODY),
-    )
-    .await
-    .ok()?
-    .ok()
-}
-
 async fn end_session<U: Upstream>(State(shell): State<Shell<U>>, headers: HeaderMap) -> StatusCode {
     let Some(session) = plan::session(&headers) else {
         return StatusCode::BAD_REQUEST;
@@ -577,35 +726,73 @@ async fn end_session<U: Upstream>(State(shell): State<Shell<U>>, headers: Header
     StatusCode::NO_CONTENT
 }
 
+fn unavailable(local_request: bool, missing_credentials: bool) -> Response {
+    if !local_request {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "cloud_unavailable",
+            "ai-deals: no eligible cloud route available; local models are disabled",
+        );
+    }
+    if missing_credentials {
+        return error(
+            StatusCode::UNAUTHORIZED,
+            "missing_credentials",
+            "ai-deals: Auto requires cloud credentials while local models are disabled",
+        );
+    }
+    error(
+        StatusCode::BAD_REQUEST,
+        "local_disabled",
+        "ai-deals: local models are disabled; use Auto with cloud credentials",
+    )
+}
+
+impl<U> Hub<U> {
+    async fn failed(
+        &self,
+        id: RequestId,
+        cause: Cause,
+        seller: Option<SellerId>,
+        backoff: &mut Option<backon::ExponentialBackoff>,
+    ) {
+        if !matches!(cause, Cause::Status(500..=599)) {
+            self.apply(Input::Failed { id, cause, seller });
+            return;
+        }
+        let deferred = self.with(|l| {
+            let retry = l
+                .core
+                .defer_failure(self.at(), id, cause, seller, &mut l.effects);
+            l.flush();
+            retry
+        });
+        if deferred {
+            retry::wait(backoff).await;
+            self.with(|l| {
+                l.core.retry_ready(self.at(), id, &mut l.effects);
+                l.flush();
+            });
+        }
+    }
+}
+
 async fn chat<U: Upstream>(
-    State(shell): State<Shell<U>>,
+    shell: &Shell<U>,
+    id: RequestId,
     pin: Option<Extension<Gpu>>,
     headers: HeaderMap,
     upload_body: Body,
 ) -> Response {
-    let Some(active) = shell.hub.drain.enter() else {
-        return Drain::unavailable();
+    let deadline = Instant::now() + REQUEST_LIMIT;
+    let active = match shell.hub.drain.enter() {
+        Ok(guard) => guard,
+        Err(drain::Admission::Draining) => return Drain::unavailable(),
+        Err(drain::Admission::Full) => return refused(Refusal::Busy, Tokens::new(0)),
     };
-    let size = upload_body
-        .size_hint()
-        .upper()
-        .unwrap_or(ai_deals_core::wire::MAX_BODY as u64);
-    if size > ai_deals_core::wire::MAX_BODY as u64 {
-        return error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "invalid_request_error",
-            "ai-deals: request body too large",
-        );
-    }
-    let Ok(_bytes) = shell.bytes.try_acquire_many(size as u32) else {
-        return refused(Refusal::Busy, Tokens::new(0), None);
-    };
-    let Some(raw) = upload(&shell.uploads, upload_body).await else {
-        return error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "invalid_request_error",
-            "ai-deals: request body too large, too slow, or too many concurrent uploads",
-        );
+    let (raw, _bytes) = match ingress::admit(shell.uploads.clone(), upload_body).await {
+        Ok(upload) => upload,
+        Err(e) => return ingress::failure(e),
     };
     let body = match Request::parse(&raw) {
         Ok(b) => b,
@@ -617,63 +804,111 @@ async fn chat<U: Upstream>(
             );
         }
     };
-    let id = RequestId::new(shell.hub.next.fetch_add(1, Ordering::Relaxed));
-    let (tx, mut rx) = mpsc::channel(4);
-    let mut arrival = plan::arrival(id, &headers, &body, raw.len());
+    let lease = Lease {
+        hub: Arc::clone(&shell.hub),
+        id,
+        _active: active,
+        deadline,
+    };
+    let work = execute(shell, lease, pin, &headers, &body, raw.len());
+    match tokio::time::timeout_at(deadline, work).await {
+        Ok(response) => response,
+        Err(_) => error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "timeout",
+            "ai-deals: request deadline reached",
+        ),
+    }
+}
+
+async fn execute<U: Upstream>(
+    shell: &Shell<U>,
+    lease: Lease<U>,
+    pin: Option<Extension<Gpu>>,
+    headers: &HeaderMap,
+    body: &Request<'_>,
+    len: usize,
+) -> Response {
+    let id = lease.id;
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut arrival = plan::arrival(id, headers, body, len);
     if let Some(Extension(gpu)) = pin {
         arrival.lane = Lane::Pinned(gpu);
     }
     let local_request = arrival.lane != Lane::Auto;
     let context = arrival.context;
+    if !local_request {
+        shell.hub.ready.cancelled().await;
+    }
     shell.hub.with(|l| {
         l.inbox.insert(id, tx);
-        l.step(now(), Input::Arrive(arrival));
+        l.step(shell.hub.at(), Input::Arrive(arrival));
     });
-    let lease = Lease {
-        hub: Arc::clone(&shell.hub),
-        id,
-        _active: active,
-    };
-    let mut last = None;
-    for _ in 0..MAX_STEPS {
-        let Ok(Some(effect)) = tokio::time::timeout(plan::recv_wait(), rx.recv()).await else {
+    let mut last: Option<FailureDetail> = None;
+    let mut backoff = None;
+    let mut failures = 0;
+    let mut deadline = tokio::time::Instant::now() + plan::recv_wait();
+    while failures < MAX_STEPS && tokio::time::Instant::now() < deadline {
+        let Ok(Some(effect)) = tokio::time::timeout_at(deadline, rx.recv()).await else {
             break;
         };
         let Effect::Dispatch { dispatch, .. } = effect else {
             if let Effect::Reject { refusal, .. } = effect {
-                if shell.tuning.no_local && refusal == Refusal::Exhausted && last.is_none() {
-                    if local_request {
-                        if pin.is_none() && body.lane == Lane::Auto {
-                            return error(
-                                StatusCode::UNAUTHORIZED,
-                                "missing_credentials",
-                                "ai-deals: Auto requires cloud credentials while local models are disabled",
-                            );
+                if refusal == Refusal::Exhausted {
+                    if let Some(detail) = last {
+                        let mut response = (
+                            detail.status,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            detail.body,
+                        )
+                            .into_response();
+                        if detail.throttled {
+                            shell.hub.retry_hint(&mut response);
                         }
-                        return error(
-                            StatusCode::BAD_REQUEST,
-                            "local_disabled",
-                            "ai-deals: local models are disabled; use Auto with cloud credentials",
+                        return response;
+                    }
+                    if shell.tuning.no_local {
+                        return unavailable(
+                            local_request,
+                            pin.is_none() && body.lane == Lane::Auto,
                         );
                     }
-                    return error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "cloud_unavailable",
-                        "ai-deals: no eligible cloud route available; local models are disabled",
-                    );
                 }
-                return refused(refusal, context, last);
+                return refused(refusal, context);
             }
             continue;
         };
-        match attempt(&shell.hub, &body, &dispatch, &headers, &shell.tuning).await {
+        match attempt(&lease, body, &dispatch, headers, &shell.tuning).await {
+            Outcome::Revoked => shell.hub.with(|l| {
+                l.core.revoke_cloud(shell.hub.at(), id, &mut l.effects);
+                l.flush();
+            }),
             Outcome::Committed(up) => return respond(lease, &dispatch, up, &shell.tuning),
+            Outcome::Uncertain(cause, bill) => {
+                shell.hub.failed_attempt(id, &dispatch.attempt, cause);
+                if let Some((seller, usage)) = bill {
+                    shell.hub.apply(Input::Billed { id, seller, usage });
+                }
+                let status = if cause == Cause::Timeout {
+                    StatusCode::GATEWAY_TIMEOUT
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                return error(
+                    status,
+                    "outcome_unknown",
+                    "ai-deals: cloud outcome unknown; request not replayed",
+                );
+            }
             Outcome::Failed(cause, detail, bill, seller) => {
+                shell.hub.failed_attempt(id, &dispatch.attempt, cause);
                 last = detail.or(last);
                 if let Some((seller, usage)) = bill {
                     shell.hub.apply(Input::Billed { id, seller, usage });
                 }
-                shell.hub.apply(Input::Failed { id, cause, seller });
+                failures += 1;
+                deadline = tokio::time::Instant::now() + plan::recv_wait();
+                shell.hub.failed(id, cause, seller, &mut backoff).await;
             }
         }
     }
@@ -683,16 +918,6 @@ async fn chat<U: Upstream>(
         "timeout",
         "ai-deals: no route completed",
     )
-}
-
-async fn status<U: Upstream>(State(shell): State<Shell<U>>) -> String {
-    let at = now();
-    plan::render(&shell.hub.with(|l| l.core.status(at)), at)
-}
-
-async fn status_json<U: Upstream>(State(shell): State<Shell<U>>) -> Response {
-    let at = now();
-    axum::Json(shell.hub.with(|l| l.core.status(at))).into_response()
 }
 
 async fn models<U: Upstream>(State(shell): State<Shell<U>>) -> Response {
@@ -717,6 +942,7 @@ async fn poll_books<U: Upstream>(hub: &Hub<U>, dir: PathBuf, tuning: &Tuning, se
             Ok(beat) => hub.apply(Input::Books(beat)),
             Err(e) => eprintln!("ai-deals: books unavailable: {e:#}"),
         }
+        hub.ready.cancel();
     }
 }
 
@@ -728,64 +954,78 @@ async fn tick<U: Upstream>(hub: &Hub<U>, tuning: &Tuning) {
     }
 }
 
-pub fn app<U: Upstream>(
-    dir: PathBuf,
-    http: reqwest::Client,
-    upstream: U,
-    tuning: Tuning,
-    books: Option<Heartbeat>,
-) -> (Router, impl Future<Output = ()>, Drain) {
-    let drain = Drain::new();
-    let hub = Arc::new(Hub {
-        drain: drain.clone(),
+fn new_hub<U>(http: reqwest::Client, upstream: U, no_local: bool) -> anyhow::Result<Arc<Hub<U>>> {
+    Ok(Arc::new(Hub {
+        drain: Drain::new(),
+        ready: CancellationToken::new(),
+        epoch: now(),
+        boot: Instant::now(),
+        limiter: cloud::limiter()?,
+        diagnostics: telemetry::Diagnostics::default(),
         ledger: Mutex::new(Ledger {
-            core: if tuning.no_local {
-                Core::cloud_only()
-            } else {
-                Core::default()
-            },
+            core: Core::paced(no_local),
+            feedback: cloud::Feedback::default(),
+            demand: Arc::new(tokio::sync::Notify::new()),
             inbox: HashMap::new(),
             effects: Vec::with_capacity(16),
         }),
         upstream,
         http,
         next: AtomicU64::new(1),
-    });
+    }))
+}
+
+pub fn app<U: Upstream>(
+    dir: PathBuf,
+    http: reqwest::Client,
+    upstream: U,
+    tuning: Tuning,
+    books: Option<Heartbeat>,
+) -> anyhow::Result<(Router, impl Future<Output = ()>, Drain)> {
+    let hub = new_hub(http, upstream, tuning.no_local)?;
+    let drain = hub.drain.clone();
+    let demand = hub.with(|l| Arc::clone(&l.demand));
     let seeded = books.is_some();
     if let Some(beat) = books {
         hub.apply(Input::Books(beat));
+        hub.ready.cancel();
     }
     let tuning = Arc::new(tuning);
     let background = {
         let hub = Arc::clone(&hub);
         let tuning = Arc::clone(&tuning);
         async move {
-            tokio::join!(poll_books(&hub, dir, &tuning, seeded), tick(&hub, &tuning));
+            tokio::join!(
+                poll_books(&hub, dir, &tuning, seeded),
+                tick(&hub, &tuning),
+                cloud::run(&hub, &demand)
+            );
         }
     };
     let shell = Shell {
         hub,
         tuning,
-        uploads: Arc::new(Semaphore::new(MAX_UPLOADS)),
-        bytes: Arc::new(Semaphore::new(UPLOAD_BYTES)),
+        uploads: ingress::uploads(),
     };
     let router = Router::new()
-        .route("/v1/chat/completions", post(chat::<U>))
+        .route("/v1/chat/completions", post(telemetry::chat::<U>))
         .route(
             "/gpu/5090/v1/chat/completions",
-            post(chat::<U>).layer(Extension(Gpu::Rtx5090)),
+            post(telemetry::chat::<U>).layer(Extension(Gpu::Rtx5090)),
         )
         .route(
             "/gpu/3090/v1/chat/completions",
-            post(chat::<U>).layer(Extension(Gpu::Rtx3090)),
+            post(telemetry::chat::<U>).layer(Extension(Gpu::Rtx3090)),
         )
         .route("/v1/session", delete(end_session::<U>))
         .route("/v1/models", get(models::<U>))
-        .route("/status", get(status::<U>))
-        .route("/status.json", get(status_json::<U>))
+        .route("/status", get(cloud::status::<U>))
+        .route("/status.json", get(cloud::status_json::<U>))
+        .route("/metrics", get(telemetry::metrics::<U>))
+        .route("/logs", get(telemetry::logs::<U>))
         .layer(DefaultBodyLimit::max(ai_deals_core::wire::MAX_BODY))
         .with_state(shell);
-    (router, background, drain)
+    Ok((router, background, drain))
 }
 
 pub fn run(dir: PathBuf, addr: &str, no_local: bool) -> anyhow::Result<()> {
@@ -804,7 +1044,7 @@ pub fn run(dir: PathBuf, addr: &str, no_local: bool) -> anyhow::Result<()> {
                 ..Tuning::default()
             },
             None,
-        );
+        )?;
         let background = tokio::spawn(background);
         eprintln!("ai-deals: routing on http://{addr}/v1");
         let served = drain.serve(listener, router).await;

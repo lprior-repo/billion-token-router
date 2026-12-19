@@ -1,0 +1,404 @@
+use ai_deals::{
+    heartbeat::now,
+    plan::{Outbound, Tuning},
+    serve::{Reply, Upstream, app},
+};
+use ai_deals_core::{
+    book::{Heartbeat, Market, Speeds},
+    core::Cause,
+    domain::{Millis, ModelId, Score},
+};
+use anyhow::{Context, Result, bail, ensure};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode, header},
+};
+use bytes::Bytes;
+use futures_util::{StreamExt, future::join_all, stream};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use std::{io, sync::Arc, time::Duration};
+use tokio::time::Instant;
+use tower::ServiceExt;
+
+const REQUESTS: usize = 200;
+const COOLDOWN: Duration = Duration::from_secs(2);
+const PACE: Duration = Duration::from_millis(50);
+const RATE_LIMIT_BODY: &[u8] = br#"{"error":{"message":"rate limited"}}"#;
+const HEALTHY_BODY: &[u8] = br#"{"choices":[{"message":{"content":"healthy"}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"buyer_cost_micro":0}}"#;
+
+struct Call {
+    at: Instant,
+    request: String,
+    model: String,
+}
+
+#[derive(Clone, Default)]
+struct ScriptedUpstream(Arc<Mutex<Vec<Call>>>, Option<&'static [u8]>);
+
+impl Upstream for ScriptedUpstream {
+    async fn send(&self, outbound: Outbound<'_>) -> Result<Reply, Cause> {
+        let mut body: Value = serde_json::from_slice(&outbound.body).map_err(|_| Cause::Stream)?;
+        let mut field = |path: &str| match body.pointer_mut(path).map(Value::take) {
+            Some(Value::String(text)) => Ok(text),
+            _ => Err(Cause::Stream),
+        };
+        let call = Call {
+            at: Instant::now(),
+            request: field("/messages/0/content")?,
+            model: field("/model")?,
+        };
+        let first = {
+            let mut calls = self.0.lock();
+            calls.push(call);
+            calls.len() == 1
+        };
+        if !first && self.1.is_some() {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+        }
+        let (status, bytes, retry_after) = if first {
+            match self.1 {
+                Some(error) => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    error,
+                    Some(Duration::from_secs(30)),
+                ),
+                None => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    RATE_LIMIT_BODY,
+                    Some(COOLDOWN),
+                ),
+            }
+        } else {
+            (StatusCode::OK, HEALTHY_BODY, None)
+        };
+        Ok(Reply {
+            status,
+            content_type: Some(header::HeaderValue::from_static("application/json")),
+            seller: None,
+            truncated: None,
+            request_id: None,
+            stream: stream::iter([Ok(Bytes::from_static(bytes))]).boxed(),
+            retry_after,
+        })
+    }
+}
+
+fn market(model: &str, score: f64, seller: &str, at: Millis) -> Result<Market> {
+    let offer = serde_json::from_value(json!({
+        "provider_id": seller,
+        "healthy": true,
+        "available": true,
+        "pricing_mode": "per_token",
+        "direct_input_per_1m": 200_000,
+        "direct_output_per_1m": 500_000,
+        "effective_input_per_1m": 20_000,
+        "effective_output_per_1m": 10_000,
+    }))?;
+    Market::new(
+        ModelId::try_from(model)?,
+        Score::try_from(score)?,
+        at,
+        &[offer],
+        &Speeds::new(),
+        at,
+    )
+    .context("seed fresh market")
+}
+
+async fn serve(router: &Router, request: Request<Body>, limit: usize) -> Result<Bytes> {
+    let response = router.clone().oneshot(request).await?;
+    ensure!(response.status() == StatusCode::OK, "{}", response.status());
+    Ok(to_bytes(response.into_body(), limit).await?)
+}
+
+async fn upload(router: &Router, id: usize) -> Result<()> {
+    let body = serde_json::to_vec(&json!({
+        "model": "auto",
+        "messages": [{"role": "user", "content": format!("request-{id}")}],
+        "max_tokens": 1,
+    }))?;
+    let chunks = stream::once(async move { Ok::<_, io::Error>(Bytes::from(body)) });
+    let request = Request::post("/v1/chat/completions")
+        .header("x-ai-deals-root", format!("root-{}", id % 15))
+        .header("x-ai-deals-session", format!("worker-{id}"))
+        .header(header::AUTHORIZATION, "Bearer test-key")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::TRANSFER_ENCODING, "chunked")
+        .body(Body::from_stream(chunks))?;
+    let reply: Value = serde_json::from_slice(&serve(router, request, 64 * 1024).await?)?;
+    ensure!(
+        reply
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            == Some("healthy"),
+        "request {id} did not receive a healthy reply"
+    );
+    Ok(())
+}
+
+fn check_calls(calls: &[Call]) -> Result<()> {
+    ensure!(calls.len() == REQUESTS + 1, "one 429 must be retried once");
+    let (first, rest) = calls.split_first().context("missing initial attempt")?;
+    let mut seen = [false; REQUESTS];
+    for call in rest {
+        let id = call
+            .request
+            .strip_prefix("request-")
+            .context("unexpected request")?
+            .parse::<usize>()?;
+        let slot = seen.get_mut(id).context("out-of-range request")?;
+        ensure!(!*slot, "duplicate successful attempt for request {id}");
+        *slot = true;
+    }
+    let retry = rest
+        .iter()
+        .find(|call| call.request == first.request)
+        .context("the request that received 429 was not retried")?;
+    ensure!(
+        retry.at.duration_since(first.at) >= COOLDOWN,
+        "retry started before the Retry-After cooldown"
+    );
+    ensure!(
+        rest.iter()
+            .all(|call| call.at.duration_since(first.at) >= COOLDOWN),
+        "a new upstream attempt bypassed the global cooldown"
+    );
+    ensure!(
+        calls.iter().all(|call| call.model == "model-a"),
+        "a shared quota must not eject the best affordable model"
+    );
+    for (previous, next) in calls.iter().zip(rest) {
+        let gap = next.at.duration_since(previous.at);
+        ensure!(gap >= PACE, "upstream burst gap was only {gap:?}");
+    }
+    Ok(())
+}
+
+async fn redacted(router: &Router, path: &str) -> Result<Bytes> {
+    let request = Request::get(path).body(Body::empty())?;
+    let body = serve(router, request, 256 * 1024).await?;
+    let text = std::str::from_utf8(&body)?;
+    for sensitive in ["test-key", "request-", "healthy"] {
+        ensure!(!text.contains(sensitive), "sensitive data in {path}");
+    }
+    Ok(body)
+}
+
+async fn diagnostics(router: &Router) -> Result<()> {
+    let metrics = redacted(router, "/metrics").await?;
+    let text = std::str::from_utf8(&metrics)?;
+    for metric in [
+        "ai_deals_cloud_429_total 1\n",
+        "ai_deals_cloud_attempts_total 201\n",
+        "ai_deals_response_headers_seconds_count 200\n",
+        "ai_deals_waiting 0\n",
+    ] {
+        ensure!(text.contains(metric), "missing metric: {metric}");
+    }
+    ensure!(text.ends_with("# EOF\n"), "missing metrics terminator");
+
+    let entries: Vec<Value> = serde_json::from_slice(&redacted(router, "/logs").await?)?;
+    let failed = entries
+        .iter()
+        .find(|e| e.get("event").and_then(Value::as_str) == Some("attempt_failed"))
+        .context("missing failed attempt")?;
+    ensure!(
+        failed.pointer("/cause/Status").and_then(Value::as_u64) == Some(429),
+        "not a 429"
+    );
+    let cooldown = failed
+        .get("cooldown_ms")
+        .and_then(Value::as_u64)
+        .context("missing cooldown")?;
+    ensure!(
+        Duration::from_millis(cooldown) >= COOLDOWN,
+        "short cooldown"
+    );
+    let id = failed.get("request_id").context("missing request id")?;
+    ensure!(
+        entries.iter().any(|e| {
+            e.get("request_id") == Some(id) && e.get("status").and_then(Value::as_u64) == Some(200)
+        }),
+        "missing successful retry log"
+    );
+
+    let request = Request::get("/status.json").body(Body::empty())?;
+    let status: Value = serde_json::from_slice(&serve(router, request, 64 * 1024).await?)?;
+    ensure!(
+        status.get("no_local") == Some(&Value::Bool(true)),
+        "local enabled"
+    );
+    for (path, value) in [
+        ("/rate_limit/responses_429", 1),
+        ("/inflight", 0),
+        ("/waiting", 0),
+        ("/cloud_busy", 0),
+        ("/ledger/cloud", 201),
+        ("/ledger/local", 0),
+        ("/ledger/failovers", 1),
+        ("/ledger/spend", 0),
+        ("/ledger/overcharges", 0),
+    ] {
+        ensure!(
+            status.pointer(path).and_then(Value::as_u64) == Some(value),
+            "wrong status at {path}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn supply_hints_pause_only_the_affected_model_but_unknown_hints_pause_everyone() -> Result<()>
+{
+    let supply: &[u8] = br#"{"error":{"code":"no_healthy_sellers"}}"#;
+    let shared: &[u8] = br#"{"error":{"code":"buyer_balance_catching_up"}}"#;
+    for (detail, alternative, shared_pause) in [
+        (supply, true, false),
+        (supply, false, false),
+        (shared, true, true),
+    ] {
+        let upstream = ScriptedUpstream(Arc::default(), Some(detail));
+        let at = now();
+        let mut markets = vec![market("model-a", 50.0, "seller-a", at)?];
+        if alternative {
+            markets.push(market("model-b", 40.0, "seller-b", at)?);
+        }
+        let books = Heartbeat::new(at, Score::try_from(24.0)?, markets);
+        let (router, background, _) = app(
+            std::env::temp_dir(),
+            reqwest::Client::new(),
+            upstream.clone(),
+            Tuning {
+                no_local: true,
+                poll: Duration::from_secs(3600),
+                ..Tuning::default()
+            },
+            Some(books),
+        )?;
+        tokio::select! {
+            () = background => bail!("background stopped"),
+            result = async {
+                let (one, two) = tokio::join!(upload(&router, 1), upload(&router, 2));
+                one?;
+                two?;
+                let status: Value = serde_json::from_slice(&serve(&router, Request::get("/status.json").body(Body::empty())?, 65536).await?)?;
+                ensure!(status["rate_limit"]["cooldowns"] == u64::from(shared_pause), "wrong global cooldown count");
+                ensure!(status["ledger"]["supply_cooldowns"] == u64::from(!shared_pause), "wrong supply cooldown count");
+                let calls = upstream.0.lock();
+                let [first, next, last] = calls.as_slice() else { bail!("unexpected replay count") };
+                ensure!(first.model == "model-a", "wrong initial route");
+                if alternative && !shared_pause {
+                    ensure!(next.model == "model-b" && last.model == "model-b", "failed supply retried");
+                    ensure!(last.at.duration_since(first.at) < Duration::from_secs(2), "unrelated supply stalled");
+                } else {
+                    ensure!(next.at.duration_since(first.at) >= Duration::from_secs(30), "early restart");
+                    ensure!(next.model == "model-a" && last.model == "model-a", "top model did not recover");
+                }
+                Ok(())
+            } => result?,
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn five_hundred_queued_clients_probe_failed_supply_before_ramping() -> Result<()> {
+    let upstream = ScriptedUpstream(
+        Arc::default(),
+        Some(br#"{"error":{"code":"minimum_discount_supply_cooldown"}}"#),
+    );
+    let at = now();
+    let books = Heartbeat::new(
+        at,
+        Score::try_from(24.0)?,
+        vec![
+            market("model-a", 50.0, "seller-a", at)?,
+            market("model-b", 40.0, "seller-b", at)?,
+        ],
+    );
+    let (router, background, _) = app(
+        std::env::temp_dir(),
+        reqwest::Client::new(),
+        upstream.clone(),
+        Tuning {
+            no_local: true,
+            poll: Duration::from_secs(3600),
+            ..Tuning::default()
+        },
+        Some(books),
+    )?;
+    let requests = join_all((0..500).map(|id| upload(&router, id)));
+    tokio::pin!(requests);
+    tokio::select! {
+        () = background => bail!("background stopped"),
+        result = async {
+            tokio::select! {
+                _ = &mut requests => bail!("completed before the first reply"),
+                () = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+            let mid: Value = serde_json::from_slice(&serve(&router, Request::get("/status.json").body(Body::empty())?, 65536).await?)?;
+            ensure!(mid["inflight"] == 500 && mid["waiting_roots"] == 15, "lost waiting clients");
+            ensure!(mid["cloud_busy"] == 1 && mid["ledger"]["cloud"] == 2, "fallback burst before probe completed");
+            let metrics = redacted(&router, "/metrics").await?;
+            let text = std::str::from_utf8(&metrics)?;
+            for metric in ["ai_deals_supply_cooldowns_total 1", "ai_deals_cooldowns_total 0", "ai_deals_waiting 499", "ai_deals_waiting_roots 15"] {
+                ensure!(text.lines().any(|line| line == metric), "missing {metric}");
+            }
+            let logs: Vec<Value> = serde_json::from_slice(&redacted(&router, "/logs").await?)?;
+            ensure!(logs.iter().any(|e| e["event"] == "attempt_failed" && e["cause"]["Status"] == 503 && e["model"] == "model-a"), "missing capacity failure");
+            let summary = redacted(&router, "/status").await?;
+            ensure!(std::str::from_utf8(&summary)?.contains("Supply: model-a paused"), "missing supply pause");
+            for reply in requests.await { reply?; }
+            let end: Value = serde_json::from_slice(&serve(&router, Request::get("/status.json").body(Body::empty())?, 65536).await?)?;
+            ensure!(end["inflight"] == 0 && end["waiting"] == 0 && end["ledger"]["local"] == 0, "did not drain cloud-only burst");
+            let calls = upstream.0.lock();
+            let (first, rest) = calls.split_first().context("no calls")?;
+            ensure!(first.model == "model-a" && rest.len() == 500, "unexpected retry count");
+            ensure!(rest.iter().all(|c| c.model == "model-b" && c.at.duration_since(first.at) < Duration::from_secs(30)), "fallback stalled or retried blocked model");
+            ensure!(rest.iter().map(|c| &c.request).collect::<std::collections::BTreeSet<_>>().len() == 500, "duplicate delivery");
+            ensure!(calls.windows(2).all(|pair| pair[1].at.duration_since(pair[0].at) >= PACE), "unpaced fallback");
+            Ok(())
+        } => result,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn simultaneous_cloud_burst_backs_off_globally_and_recovers_without_a_burst() -> Result<()> {
+    let upstream = ScriptedUpstream::default();
+    let at = now();
+    let books = Heartbeat::new(
+        at,
+        Score::try_from(24.0)?,
+        vec![
+            market("model-a", 50.0, "seller-a", at)?,
+            market("model-b", 40.0, "seller-b", at)?,
+        ],
+    );
+    let (router, background, _drain) = app(
+        std::env::temp_dir(),
+        reqwest::Client::new(),
+        upstream.clone(),
+        Tuning {
+            no_local: true,
+            tick: Duration::from_secs(3_600),
+            poll: Duration::from_secs(86_400),
+            ..Tuning::default()
+        },
+        Some(books),
+    )?;
+    tokio::select! {
+        biased;
+        () = background => bail!("background stopped during burst"),
+        result = async {
+            let replies = join_all((0..REQUESTS).map(|id| upload(&router, id))).await;
+            ensure!(replies.len() == REQUESTS, "incomplete burst");
+            for reply in replies {
+                reply?;
+            }
+            check_calls(&upstream.0.lock())?;
+            diagnostics(&router).await
+        } => result,
+    }
+}

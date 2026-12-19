@@ -10,20 +10,27 @@ members = ["crates/core"]
 ai-deals-core = { path = "crates/core" }
 anyhow = "1"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json"] }
+backon = { version = "1.7.1", default-features = false, features = ["std"] }
 bigdecimal = { version = "0.4", features = ["serde"] }
 bytes = "1.12.2"
 chrono = "0.4"
 clap = { version = "4.6", default-features = false, features = ["std", "help", "usage", "error-context"] }
 dirs = "7"
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "io"] }
+httpdate = "1"
 memchr = "2.8.4"
 mimalloc = "0.1.52"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2"] }
+parking_lot = "0.12.5"
+prometheus-client = "0.26"
+ratewise = "0.1.0"
+reqwest = { version = "0.13", features = ["stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
 sonic-rs = "0.5.12"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tower = { version = "0.5.3", features = ["buffer", "limit", "load-shed", "timeout", "util"] }
 
 [profile.release]
 lto = "fat"
@@ -41,6 +48,7 @@ debug = 0
 http-body-util = "0.1.5"
 hyper = { version = "1.13", features = ["client", "http1"] }
 hyper-util = { version = "0.1.22", features = ["client", "http1", "server", "tokio"] }
+tokio = { version = "1.54.2", features = ["test-util"] }
 turmoil = "0.7.2"
 
 [profile.profiling]

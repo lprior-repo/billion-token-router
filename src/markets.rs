@@ -154,12 +154,18 @@ pub fn book(id: &str, page: &str, now: i64) -> Result<Option<Quote>> {
     let best = offers
         .iter()
         .filter(|o| available(o))
-        .filter_map(|o| Some((Price::parse(&o["effective_output_per_1m"], 6)?, o)))
+        .filter_map(|o| {
+            Some((
+                Price::parse(&o["effective_output_per_1m"], 6)?,
+                o,
+                o["provider"].as_str()?.trim(),
+            ))
+        })
+        .filter(|(_, _, provider)| !provider.is_empty())
         .min_by(|a, b| a.0.cmp(&b.0));
-    let Some((price, o)) = best else {
+    let Some((price, o, provider)) = best else {
         return Ok(None);
     };
-    let provider = o["provider"].as_str().context("missing provider")?;
     let trust = if o["trusted"] == true {
         "trusted"
     } else {
@@ -408,6 +414,7 @@ mod tests {
             data["offers"][i]["effective_output_per_1m"] = json!(1);
             data["offers"][i][*field] = if i == 2 { json!(0) } else { json!(false) };
         }
+        data["offers"].as_array_mut().context("offers")?.push(json!({"healthy":true,"available":true,"pricing_mode":"per_token","effective_output_per_1m":1}));
         let id = "deepseek-v4.1-flash-1214";
         let text = data.to_string();
         assert_eq!(

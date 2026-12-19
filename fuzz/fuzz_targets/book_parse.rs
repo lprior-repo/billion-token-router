@@ -41,7 +41,7 @@ fuzz_target!(|data| {
                     .iter()
                     .find(|s| s.id == pick.id)
                     .expect("route picked an unlisted seller");
-                assert_eq!(seller.input, pick.input);
+                assert_eq!(seller.input_at(open.floor), pick.input);
                 assert!(seller.floor >= open.floor);
                 assert!(!seller.exposure.admits(open.floor));
             }

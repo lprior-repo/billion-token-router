@@ -95,6 +95,9 @@ test('an untracked parent does not hide the worker registry or borrow another lo
   expect(await request('child', new Map(), 'auto', 'untracked')).toEqual({
     key:'child-cloud', headers:{},
   });
+  expect(await request('child', new Map(), 'auto', 'main')).toEqual({
+    key:'child-cloud', headers:{'x-ai-deals-root':'main-root'},
+  });
   child.modelRegistry.getApiKeyForProvider = async () => undefined;
   await expect(request('child', new Map())).rejects.toThrow('missing Surplus credentials');
   expect((await request('child', new Map(), 'local')).key).toBe('local');

@@ -286,6 +286,7 @@ impl Upstream for HyperUpstream {
         let content_type = response.headers().get(header::CONTENT_TYPE).cloned();
         let (truncated, request_id) = upstream_ids(response.headers());
         let seller = ai_deals::plan::seller(response.headers());
+        let retry_after = ai_deals::serve::retry::retry_after(response.headers());
         let stream = response
             .into_body()
             .into_data_stream()
@@ -296,6 +297,7 @@ impl Upstream for HyperUpstream {
             seller,
             truncated,
             request_id,
+            retry_after,
             stream: Box::pin(stream),
         })
     }
@@ -442,11 +444,11 @@ pub fn fixture(
 pub async fn router_host(fixture: Fixture) -> turmoil::Result {
     let (router, background, _) = app(
         fixture.dir,
-        ai_deals::net::client().build().unwrap(),
+        ai_deals::net::client().build()?,
         HyperUpstream,
-        fixture.tuning.clone(),
+        fixture.tuning,
         fixture.books,
-    );
+    )?;
     let listener = TurmoilListener::bind(addr(0, 0, 0, 0, fixture.router.port())).await?;
     let (served, _) = tokio::join!(axum::serve(listener, router), background);
     served?;

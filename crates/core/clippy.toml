@@ -8,6 +8,7 @@ disallowed-types = [
     { path = "std::net::TcpStream", reason = "pure core: no network" },
     { path = "std::net::TcpListener", reason = "pure core: no network" },
     { path = "std::net::UdpSocket", reason = "pure core: no network" },
+    { path = "std::time::Duration", reason = "pure core: use logical Millis" },
     { path = "std::time::Instant", reason = "pure core: time is an input" },
     { path = "std::time::SystemTime", reason = "pure core: time is an input" },
     { path = "std::process::Command", reason = "pure core: no processes" },
