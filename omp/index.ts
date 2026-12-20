@@ -57,7 +57,19 @@ function sharedRegistry() {
   return shared;
 }
 
-export default function deals(pi: ExtensionAPI) {
+async function localAvailable(): Promise<boolean> {
+  try {
+    const response = await fetch(`${daemon}/v1/models`, {signal:AbortSignal.timeout(1000)});
+    if (!response.ok) return false;
+    const {data} = await response.json() as {data: {id:string}[]};
+    return data.some(model => model.id === 'local');
+  } catch (error) {
+    console.warn(`ai-deals: could not discover local model: ${error}`);
+    return false;
+  }
+}
+
+export default async function deals(pi: ExtensionAPI) {
   const opened = (_event: unknown, ctx: ExtensionContext) => track(ctx, ctx.sessionManager.getSessionId());
   pi.on('session_start', opened);
   pi.on('session_switch', opened);
@@ -91,8 +103,8 @@ export default function deals(pi: ExtensionAPI) {
   pi.registerProvider('ai-deals', {
     api:'ai-deals-router', baseUrl:`${daemon}/v1`, apiKey:'unused-by-extension',
     models:[
-      {id:'auto', name:'Smartest model at most $0.05/M output, else local Qwen'},
-      {id:'local', name:'Local Qwen (5090 max, 3090 high)'},
+      {id:'auto', name:'Smartest eligible model at most $0.05/M output'},
+      ...await localAvailable() ? [{id:'local', name:'Local Qwen (5090 max, 3090 high)'}] : [],
     ].map(model => ({
       ...model, input:['text'], contextWindow, maxTokens,
       reasoning:true, thinking:{mode:'effort', efforts:[Effort.Max], defaultLevel:Effort.Max, requiresEffort:true},

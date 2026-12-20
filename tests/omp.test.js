@@ -15,23 +15,29 @@ mock.module('@oh-my-pi/pi-ai', () => ({
 const {default:deals} = await import('../omp/index.ts');
 afterEach(() => mock.restore());
 
-function host() {
+async function host(ids = ['auto', 'local']) {
   const hooks = new Map();
+  const released = [];
+  spyOn(globalThis, 'fetch').mockImplementation(async (url, opts) => {
+    if (url.endsWith('/v1/models')) return Response.json({data:ids.map(id => ({id}))});
+    if (opts.method === 'DELETE') released.push(opts.headers['x-ai-deals-session']);
+    return new Response(null, {status:204});
+  });
   let provider;
-  deals({
+  await deals({
     on: (name, handler) => hooks.set(name, handler),
     registerCommand() {},
     registerProvider(_name, config) { provider = config; },
   });
-  const released = [];
-  spyOn(globalThis, 'fetch').mockImplementation(async (_url, opts) => {
-    if (opts.method === 'DELETE') released.push(opts.headers['x-ai-deals-session']);
-    return new Response(null, {status:204});
-  });
-  return {released, emit: (event, ctx, payload) => hooks.get(event)({payload}, ctx),
+  return {released, models:provider.models, emit: (event, ctx, payload) => hooks.get(event)({payload}, ctx),
     request: (sessionId, providerSessionState, id='auto', parentSessionId) =>
       provider.streamSimple({id}, {}, {sessionId, providerSessionState, parentSessionId}).result};
 }
+
+test.each([['auto'], ['auto', 'local']])('picker follows router availability: %s', async (...ids) => {
+  const {models} = await host(ids);
+  expect(models.map(model => model.id)).toEqual(ids);
+});
 
 function worker(root, id) {
   return {
@@ -43,7 +49,7 @@ function worker(root, id) {
 }
 
 test('a switched, forked or reset worker remains eligible for cloud and releases only its own affinity', async () => {
-  const {emit, request, released} = host();
+  const {emit, request, released} = await host();
   const ctx = worker('root-1', 'original');
   const state = new Map();
   for (const [event, id] of [['session_start','original'], ['session_switch','new'], ['session_branch','fork']]) {
@@ -64,7 +70,7 @@ test('a switched, forked or reset worker remains eligible for cloud and releases
 });
 
 test('thread workers use their own auth identity without inheriting host context or cache', async () => {
-  const {emit, request, released} = host();
+  const {emit, request, released} = await host();
   const ctx = worker('host-root', 'host');
   ctx.getContextUsage = () => ({tokens:200000});
   ctx.modelRegistry.getApiKeyForProvider = async (provider, id) => `${provider}:${id}`;
@@ -86,7 +92,7 @@ test('thread workers use their own auth identity without inheriting host context
 });
 
 test('an untracked parent does not hide the worker registry or borrow another login', async () => {
-  const {emit, request} = host();
+  const {emit, request} = await host();
   const main = worker('main-root', 'main');
   const child = worker('worker-root', 'child');
   child.modelRegistry.getApiKeyForProvider = async () => 'child-cloud';
@@ -106,7 +112,7 @@ test('an untracked parent does not hide the worker registry or borrow another lo
 });
 
 test('only an unambiguous shared registry can serve an untracked worker', async () => {
-  const {emit, request} = host();
+  const {emit, request} = await host();
   const first = worker('one', 'first');
   const second = worker('two', 'second');
   await emit('session_start', first);
@@ -121,7 +127,7 @@ test('only an unambiguous shared registry can serve an untracked worker', async 
 });
 
 test('a completion probe sharing provider state cannot reset the parent cache', async () => {
-  const {emit, request, released} = host();
+  const {emit, request, released} = await host();
   const ctx = worker('root-3', 'parent');
   const state = new Map();
   await emit('session_start', ctx);
@@ -137,7 +143,7 @@ test('a completion probe sharing provider state cannot reset the parent cache', 
 });
 
 test('GPU pins and Auto share a root across descendants but never leak IDs to another endpoint', async () => {
-  const {emit, request} = host();
+  const {emit, request} = await host();
   for (const [root, id] of [['first','worker-a'], ['first','worker-b'], ['second','worker-c']]) {
     const ctx = worker(root, id);
     await emit('session_start', ctx);
