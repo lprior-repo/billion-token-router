@@ -2,7 +2,7 @@
 use ai_deals_core::{
     book::{Pick, Route},
     core::{Attempt, Dispatch},
-    domain::{Effort, Floor, Gpu, LOCAL_MODEL, Micro, ModelId, Score, SellerId, Tokens},
+    domain::{Floor, Gpu, LOCAL_MODEL, Micro, ModelId, Score, SellerId, Tokens},
     wire::Body,
 };
 use libfuzzer_sys::fuzz_target;
@@ -42,7 +42,7 @@ fuzz_target!(|data| {
     let cloud = fields(&out);
     assert_eq!(cloud["max_tokens"], "500");
     assert_eq!(cloud["model"], format!("\"{}\"", route.model.as_str()));
-    assert_eq!(cloud["reasoning_effort"], "\"max\"");
+    assert_eq!(cloud["reasoning_effort"], "\"medium\"");
     assert_eq!(cloud["si_route"], r#"{"objective":"price"}"#);
     let sellers = format!(
         "[{}]",
@@ -67,20 +67,12 @@ fuzz_target!(|data| {
         let local = fields(&out);
         assert_eq!(local["max_tokens"], "500");
         assert_eq!(local["model"], format!("\"{LOCAL_MODEL}\""));
-        assert_eq!(
-            local["reasoning_effort"],
-            format!("\"{}\"", gpu.effort().as_str())
-        );
+        assert_eq!(local["reasoning_effort"], "\"medium\"");
         check_stream(&local, body.stream);
         assert!(!local.contains_key("provider") && !local.contains_key("si_route"));
-        if gpu.effort() != Effort::Max {
-            let kwargs = fields(local["chat_template_kwargs"].as_bytes());
-            assert_eq!(kwargs["enable_thinking"], "true");
-            assert_eq!(
-                kwargs["reasoning_effort"],
-                format!("\"{}\"", gpu.effort().as_str())
-            );
-        }
+        let kwargs = fields(local["chat_template_kwargs"].as_bytes());
+        assert_eq!(kwargs["enable_thinking"], "true");
+        assert_eq!(kwargs["reasoning_effort"], "\"medium\"");
     }
 });
 

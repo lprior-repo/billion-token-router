@@ -1,7 +1,7 @@
 use crate::{
     book::Route,
     core::{Attempt, Dispatch, Lane, Usage},
-    domain::{Effort, LOCAL_MODEL, SessionId, Spend, Tokens},
+    domain::{LOCAL_MODEL, SessionId, Spend, Tokens},
 };
 use memchr::memchr;
 use serde::{Deserialize, de::IgnoredAny};
@@ -202,10 +202,12 @@ impl<'a> Body<'a> {
         if self.stream {
             out.extend_from_slice(br#","stream_options":{"include_usage":true}"#);
         }
+        out.extend_from_slice(br#","reasoning_effort":"medium","model":"#);
         match &dispatch.attempt {
-            Attempt::Cloud(route) => self.cloud(route, out),
-            Attempt::Local(gpu) => self.local(gpu.effort(), out),
+            Attempt::Cloud(route) => Self::cloud(route, out),
+            Attempt::Local(_) => write_str(out, LOCAL_MODEL),
         }
+        self.template(matches!(dispatch.attempt, Attempt::Local(_)), out);
         for field in &self.shared {
             out.push(b',');
             write_str(out, &field.key);
@@ -215,10 +217,9 @@ impl<'a> Body<'a> {
         out.push(b'}');
     }
 
-    fn cloud(&self, route: &Route, out: &mut Vec<u8>) {
-        out.extend_from_slice(b",\"model\":");
+    fn cloud(route: &Route, out: &mut Vec<u8>) {
         write_str(out, route.model.as_str());
-        out.extend_from_slice(br#","reasoning_effort":"max","si_route":{"objective":"price"}"#);
+        out.extend_from_slice(br#","si_route":{"objective":"price"}"#);
         for key in ["provider", "provider_order"] {
             out.extend_from_slice(b",\"");
             out.extend_from_slice(key.as_bytes());
@@ -231,29 +232,19 @@ impl<'a> Body<'a> {
             }
             out.push(b']');
         }
-        self.template(None, out);
     }
 
-    fn local(&self, effort: Effort, out: &mut Vec<u8>) {
-        out.extend_from_slice(b",\"model\":");
-        write_str(out, LOCAL_MODEL);
-        out.extend_from_slice(b",\"reasoning_effort\":");
-        write_str(out, effort.as_str());
-        self.template((effort != Effort::Max).then_some(effort), out);
-    }
-
-    fn template(&self, effort: Option<Effort>, out: &mut Vec<u8>) {
-        if self.kwargs.is_empty() && effort.is_none() {
+    fn template(&self, local: bool, out: &mut Vec<u8>) {
+        if self.kwargs.is_empty() && !local {
             return;
         }
         out.extend_from_slice(b",\"chat_template_kwargs\":{");
         out.extend_from_slice(self.kwargs.get(1..).unwrap_or_default());
-        if let Some(e) = effort {
+        if local {
             if !self.kwargs.is_empty() {
                 out.push(b',');
             }
-            out.extend_from_slice(br#""enable_thinking":true,"reasoning_effort":"#);
-            write_str(out, e.as_str());
+            out.extend_from_slice(br#""enable_thinking":true,"reasoning_effort":"medium""#);
         }
         out.push(b'}');
     }
@@ -565,31 +556,20 @@ mod tests {
             render(&body, Attempt::Cloud(route().into())),
             serde_json::json!({"model":"glm-5.4","messages":[{"role":"user","content":"hi \"there\""}],
                 "stream":true,"stream_options":{"include_usage":true},"max_tokens":500,
-                "reasoning_effort":"max","provider":["a","b"],"provider_order":["a","b"],
+                "reasoning_effort":"medium","provider":["a","b"],"provider_order":["a","b"],
                 "si_route":{"objective":"price"},"tools":[{"type":"function"}],
                 "chat_template_kwargs":{"keep":1}})
         );
-        let high = render(&body, Attempt::Local(Gpu::Rtx3090));
-        assert_eq!(
-            (&high["model"], &high["reasoning_effort"]),
-            (
-                &serde_json::Value::from(LOCAL_MODEL),
-                &serde_json::Value::from("high")
-            )
-        );
-        assert_eq!(
-            high["chat_template_kwargs"],
-            serde_json::json!({"keep":1,"enable_thinking":true,"reasoning_effort":"high"})
-        );
-        assert!(high.get("provider").is_none() && high.get("si_route").is_none());
-        let max = render(&body, Attempt::Local(Gpu::Rtx5090));
-        assert_eq!(
-            (&max["reasoning_effort"], &max["chat_template_kwargs"]),
-            (
-                &serde_json::Value::from("max"),
-                &serde_json::json!({"keep":1})
-            )
-        );
+        for gpu in Gpu::ALL {
+            let local = render(&body, Attempt::Local(gpu));
+            assert_eq!(local["model"], LOCAL_MODEL);
+            assert_eq!(local["reasoning_effort"], "medium");
+            assert_eq!(
+                local["chat_template_kwargs"],
+                serde_json::json!({"keep":1,"enable_thinking":true,"reasoning_effort":"medium"})
+            );
+            assert!(local.get("provider").is_none() && local.get("si_route").is_none());
+        }
     }
 
     #[test]
@@ -619,7 +599,7 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(
             text.ends_with(
-                r#","chat_template_kwargs":{"a\"b":1.50,"$serde_json::private::Number":"7","enable_thinking":true,"reasoning_effort":"high"}}"#
+                r#","chat_template_kwargs":{"a\"b":1.50,"$serde_json::private::Number":"7","enable_thinking":true,"reasoning_effort":"medium"}}"#
             ),
             "{text}"
         );
@@ -716,7 +696,11 @@ mod tests {
         let v = render(&aliased, Attempt::Local(Gpu::Rtx5090));
         assert!(v.get("provider_url").is_none() && v.get("provider_base_url").is_none());
         let v = render(&local, Attempt::Local(Gpu::Rtx5090));
-        assert!(v.get("stream_options").is_none() && v.get("chat_template_kwargs").is_none());
+        assert!(v.get("stream_options").is_none());
+        assert_eq!(
+            v["chat_template_kwargs"],
+            serde_json::json!({"enable_thinking":true,"reasoning_effort":"medium"})
+        );
     }
 
     #[test]

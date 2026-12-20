@@ -940,18 +940,17 @@ proptest! {
         match &dispatch.attempt {
             ai_deals_core::core::Attempt::Cloud(route) => {
                 prop_assert_eq!(&rendered["model"], &Value::from(route.model.as_str()));
-                prop_assert_eq!(&rendered["reasoning_effort"], &Value::from("max"));
                 prop_assert_eq!(&rendered["si_route"]["objective"], &Value::from("price"));
                 let sellers: Vec<Value> = route.ids().map(|s| Value::from(s.as_str())).collect();
                 prop_assert_eq!(&rendered["provider"], &Value::Array(sellers.clone()));
                 prop_assert_eq!(&rendered["provider_order"], &Value::Array(sellers));
             }
-            ai_deals_core::core::Attempt::Local(gpu) => {
+            ai_deals_core::core::Attempt::Local(_) => {
                 prop_assert_eq!(&rendered["model"], &Value::from(LOCAL_MODEL));
-                prop_assert_eq!(&rendered["reasoning_effort"], &Value::from(gpu.effort().as_str()));
                 prop_assert!(rendered.get("si_route").is_none());
             }
         }
+        prop_assert_eq!(&rendered["reasoning_effort"], &Value::from("medium"));
         prop_assert_eq!(rendered.get("stream_options").is_some(), body.stream);
         if let Some(messages) = original.get("messages") {
             prop_assert_eq!(&rendered["messages"], messages);
@@ -963,11 +962,10 @@ proptest! {
         for key in ["enable_thinking", "reasoning_effort", "thinking"] {
             expected_kwargs.remove(key);
         }
-        if let ai_deals_core::core::Attempt::Local(gpu) = &dispatch.attempt
-            && gpu.effort() != ai_deals_core::domain::Effort::Max {
-                expected_kwargs.insert("enable_thinking".into(), Value::Bool(true));
-                expected_kwargs.insert("reasoning_effort".into(), Value::from(gpu.effort().as_str()));
-            }
+        if let ai_deals_core::core::Attempt::Local(_) = &dispatch.attempt {
+            expected_kwargs.insert("enable_thinking".into(), Value::Bool(true));
+            expected_kwargs.insert("reasoning_effort".into(), Value::from("medium"));
+        }
         if expected_kwargs.is_empty() {
             prop_assert!(rendered.get("chat_template_kwargs").is_none());
         } else {

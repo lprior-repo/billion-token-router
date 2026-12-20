@@ -2,7 +2,7 @@ import {afterEach, expect, mock, spyOn, test} from 'bun:test';
 
 // Capture the transport boundary without loading a user's OMP profile or keys.
 mock.module('@oh-my-pi/pi-ai', () => ({
-  Effort: {Max:'max'},
+  Effort: {Medium:'medium'},
   createAssistantMessageEventStream() {
     const {promise, resolve, reject} = Promise.withResolvers();
     return {result:promise, push:resolve, fail:reject};
@@ -37,6 +37,10 @@ async function host(ids = ['auto', 'local']) {
 test.each([['auto'], ['auto', 'local']])('picker follows router availability: %s', async (...ids) => {
   const {models} = await host(ids);
   expect(models.map(model => model.id)).toEqual(ids);
+  for (const model of models) {
+    expect(model.thinking.efforts).toEqual(['medium']);
+    expect(model.thinking.defaultLevel).toBe('medium');
+  }
 });
 
 function worker(root, id) {

@@ -104,10 +104,10 @@ export default async function deals(pi: ExtensionAPI) {
     api:'ai-deals-router', baseUrl:`${daemon}/v1`, apiKey:'unused-by-extension',
     models:[
       {id:'auto', name:'Smartest eligible model at most $0.05/M output'},
-      ...await localAvailable() ? [{id:'local', name:'Local Qwen (5090 max, 3090 high)'}] : [],
+      ...await localAvailable() ? [{id:'local', name:'Local Qwen (5090, 3090)'}] : [],
     ].map(model => ({
       ...model, input:['text'], contextWindow, maxTokens,
-      reasoning:true, thinking:{mode:'effort', efforts:[Effort.Max], defaultLevel:Effort.Max, requiresEffort:true},
+      reasoning:true, thinking:{mode:'effort', efforts:[Effort.Medium], defaultLevel:Effort.Medium, requiresEffort:true},
       cost:{input:0, output:0, cacheRead:0, cacheWrite:0},
     })),
     streamSimple(selected, context, options = {}) {
