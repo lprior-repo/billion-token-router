@@ -103,7 +103,7 @@ export default async function deals(pi: ExtensionAPI) {
   pi.registerProvider('ai-deals', {
     api:'ai-deals-router', baseUrl:`${daemon}/v1`, apiKey:'unused-by-extension',
     models:[
-      {id:'auto', name:'Smartest eligible model at most $0.05/M output'},
+      {id:'auto', name:'Smartest eligible model at most $0.02/M output'},
       ...await localAvailable() ? [{id:'local', name:'Local Qwen (5090, 3090)'}] : [],
     ].map(model => ({
       ...model, input:['text'], contextWindow, maxTokens,

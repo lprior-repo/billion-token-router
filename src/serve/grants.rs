@@ -29,7 +29,12 @@ impl Upstream for Counted {
 }
 
 fn fixture() -> anyhow::Result<Shell<Counted>> {
-    let hub = new_hub(reqwest::Client::new(), Counted::default(), true)?;
+    let hub = new_hub_limited(
+        reqwest::Client::new(),
+        Counted::default(),
+        true,
+        Limits::default(),
+    )?;
     let at = hub.at();
     let offer = serde_json::from_value(serde_json::json!({
         "provider_id":"a", "healthy":true, "available":true, "pricing_mode":"per_token",
@@ -56,12 +61,12 @@ fn fixture() -> anyhow::Result<Shell<Counted>> {
             .limited(&hub.limiter, Some(Duration::from_secs(5)), 429)
     });
     Ok(Shell {
+        uploads: ingress::uploads_with(&hub.limits),
         hub,
         tuning: Arc::new(Tuning {
             no_local: true,
             ..Tuning::default()
         }),
-        uploads: ingress::uploads(),
     })
 }
 

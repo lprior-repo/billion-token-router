@@ -53,7 +53,7 @@ impl Price {
             .to_u64()
     }
     pub fn affordable(&self) -> bool {
-        self.0 <= BigDecimal::new(5.into(), 2)
+        self.0 <= BigDecimal::new(ai_deals_core::domain::CAP.get().into(), 6)
     }
     pub fn dropped(&self, old: &Self) -> bool {
         old.0 > 0 && &self.0 * 4 <= &old.0 * 3
@@ -384,9 +384,10 @@ mod tests {
             ("0", true),
             ("0.0001", true),
             ("0.01", true),
-            ("0.049999", true),
-            ("0.05", true),
-            ("0.050000000000000001", false),
+            ("0.019999", true),
+            ("0.02", true),
+            ("0.020000000000000001", false),
+            ("0.05", false),
             ("-1", false),
         ] {
             let value: Value = serde_json::from_str(price)?;
@@ -395,14 +396,14 @@ mod tests {
                 expected
             );
         }
-        let at_limit = Price::parse(&json!(50000), 6).context("missing SI quote")?;
-        assert_eq!(at_limit.to_string(), "$0.05");
+        let at_limit = Price::parse(&json!(20000), 6).context("missing SI quote")?;
+        assert_eq!(at_limit.to_string(), "$0.02");
         assert_eq!(
             Some(&at_limit),
-            Price::parse(&json!("0.00000005"), -6).as_ref()
+            Price::parse(&json!("0.00000002"), -6).as_ref()
         );
         assert!(!at_limit.dropped(&at_limit));
-        assert!(Price::parse(&json!("0.0375"), 0).is_some_and(|p| p.dropped(&at_limit)));
+        assert!(Price::parse(&json!("0.015"), 0).is_some_and(|p| p.dropped(&at_limit)));
         Ok(())
     }
 
@@ -457,7 +458,7 @@ mod tests {
 
     #[test]
     fn mart_ignores_history_and_nonservable_offers() -> Result<()> {
-        let row = json!({"id":"z-ai/glm-5.4","architecture":{"output_modalities":["text"]},"available":true,"supports_tools":true,"pricing":{"unit":"1M tokens","price_basis":"offers_now","output_usd":0.04}});
+        let row = json!({"id":"z-ai/glm-5.4","architecture":{"output_modalities":["text"]},"available":true,"supports_tools":true,"pricing":{"unit":"1M tokens","price_basis":"offers_now","output_usd":0.02}});
         let mut data = json!({"data":[row,row,row]});
         data["data"][0]["available"] = json!(false);
         data["data"][1]["pricing"]["price_basis"] = json!("paid_7d");

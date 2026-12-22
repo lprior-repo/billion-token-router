@@ -22,6 +22,7 @@ enum Case {
     PrecommitPending,
     UpstreamPending,
     DonePending,
+    Oversized,
     BufferedTimeout,
     Complete,
     LocalError(StatusCode, Option<Duration>),
@@ -51,6 +52,9 @@ impl Upstream for Case {
                     Err(io::Error::other("lost response")),
                 ])
                 .boxed();
+            }
+            Self::Oversized => {
+                reply.stream = stream::iter([Ok(Bytes::from(oversized()))]).boxed();
             }
             Self::DonePending => {
                 reply.stream = stream::iter([
@@ -111,6 +115,35 @@ impl Upstream for Case {
         }
         Ok(reply)
     }
+}
+
+fn oversized() -> String {
+    let pad = "x".repeat(ai_deals_core::wire::PRECOMMIT_LIMIT + 10);
+    format!("{HEAD}:{pad}\n\n{USAGE}data: [DONE]\n\n")
+}
+
+#[tokio::test(start_paused = true)]
+async fn oversized_first_chunk_preserves_suffix_and_bill() -> Result<()> {
+    let (router, background, _) = app(
+        PathBuf::new(),
+        reqwest::Client::new(),
+        Case::Oversized,
+        Tuning::default(),
+        Some(books(vec![sol_market()])),
+    )?;
+    let response = tokio::select! {
+        () = background => bail!("router background stopped"),
+        reply = router.clone().oneshot(post()?) => reply?,
+    };
+    let expected = oversized();
+    assert_eq!(
+        to_bytes(response.into_body(), expected.len()).await?,
+        expected
+    );
+    let status = serde_json::from_slice(&get(&router, "/status.json").await?)?;
+    super::assert_u64(&status, "/ledger/spend", 9);
+    super::assert_u64(&status, "/inflight", 0);
+    Ok(())
 }
 
 async fn get(router: &Router, path: &str) -> Result<Bytes> {

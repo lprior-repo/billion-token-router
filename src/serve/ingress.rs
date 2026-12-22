@@ -4,34 +4,37 @@ use axum::body::HttpBody;
 use futures_util::StreamExt;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
-use tower::{BoxError, Service, ServiceBuilder, ServiceExt, util::BoxCloneSyncService};
+use tower::BoxError;
 
 pub(super) const MAX_UPLOADS: usize = 32;
 const UPLOAD_WAIT: Duration = Duration::from_secs(30);
 type Upload = (Bytes, OwnedSemaphorePermit);
-pub(super) type Uploads = BoxCloneSyncService<Body, Upload, BoxError>;
-
-pub(super) fn uploads() -> Uploads {
-    bounded(MAX_UPLOADS, MAX_WAITING)
+#[derive(Clone)]
+pub(super) struct Uploads {
+    admitted: Arc<Semaphore>,
+    active: Arc<Semaphore>,
+    budget: Arc<Semaphore>,
 }
 
-fn bounded(active: usize, waiting: usize) -> Uploads {
-    let budget = Arc::new(Semaphore::new(super::UPLOAD_BYTES));
-    BoxCloneSyncService::new(
-        ServiceBuilder::new()
-            .timeout(UPLOAD_WAIT)
-            .load_shed()
-            .buffer(waiting)
-            .concurrency_limit(active)
-            .service_fn(move |body| receive(Arc::clone(&budget), body)),
-    )
+pub(super) fn uploads_with(limits: &super::Limits) -> Uploads {
+    bounded(limits.max_uploads, MAX_WAITING, limits.upload_bytes)
 }
 
-pub(super) async fn admit(mut uploads: Uploads, body: Body) -> Result<Upload, BoxError> {
-    tokio::task::unconstrained(uploads.ready())
-        .await?
-        .call(body)
-        .await
+fn bounded(active: usize, waiting: usize, upload_bytes: usize) -> Uploads {
+    Uploads {
+        admitted: Arc::new(Semaphore::new(active + waiting + 1)),
+        active: Arc::new(Semaphore::new(active)),
+        budget: Arc::new(Semaphore::new(upload_bytes)),
+    }
+}
+
+pub(super) async fn admit(uploads: Uploads, body: Body) -> Result<Upload, BoxError> {
+    let _slot = uploads.admitted.try_acquire()?;
+    tokio::time::timeout(UPLOAD_WAIT, async {
+        let _active = uploads.active.acquire().await?;
+        receive(uploads.budget, body).await
+    })
+    .await?
 }
 
 async fn receive(budget: Arc<Semaphore>, body: Body) -> Result<Upload, BoxError> {
@@ -80,6 +83,8 @@ async fn receive(budget: Arc<Semaphore>, body: Body) -> Result<Upload, BoxError>
     }
     let bytes = match first {
         Some(chunk) => chunk,
+        None if buffer.len() == buffer.capacity() => Bytes::from(buffer),
+        // Unknown-length uploads must not keep uncharged spare capacity.
         None => Bytes::from(buffer.into_boxed_slice()),
     };
     drop(charge.split(charge.num_permits() - received));
@@ -87,13 +92,10 @@ async fn receive(budget: Arc<Semaphore>, body: Body) -> Result<Upload, BoxError>
 }
 
 pub(super) fn failure(err: BoxError) -> Response {
-    if err.is::<TryAcquireError>()
-        || err.is::<tower::load_shed::error::Overloaded>()
-        || err.is::<tower::buffer::error::Closed>()
-    {
+    if err.is::<TryAcquireError>() {
         return refused(Refusal::Busy, Tokens::new(0));
     }
-    if err.is::<tower::timeout::error::Elapsed>() {
+    if err.is::<tokio::time::error::Elapsed>() {
         return error(
             StatusCode::REQUEST_TIMEOUT,
             "timeout",
@@ -114,7 +116,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn slow_uploads_are_bounded_shed_then_release_capacity() -> Result<(), BoxError> {
-        let service = bounded(1, 1);
+        let service = bounded(1, 1, crate::serve::UPLOAD_BYTES);
         let blocked = || {
             admit(
                 service.clone(),
@@ -129,7 +131,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         let err = blocked().await.err().ok_or("expected overload")?;
-        assert!(err.is::<tower::load_shed::error::Overloaded>());
+        assert!(err.is::<TryAcquireError>());
         let response = failure(err);
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()["retry-after"], "5");
@@ -148,7 +150,7 @@ mod tests {
 
     #[tokio::test]
     async fn incomplete_uploads_never_reserve_unreceived_bytes() -> Result<(), BoxError> {
-        let budget = Arc::new(Semaphore::new(super::super::UPLOAD_BYTES));
+        let budget = Arc::new(Semaphore::new(crate::serve::UPLOAD_BYTES));
         let mut uploads = Vec::new();
         for _ in 0..16 {
             let chunks = stream::iter([Ok::<_, std::io::Error>("a")]).chain(stream::pending());

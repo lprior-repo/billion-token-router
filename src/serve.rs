@@ -29,7 +29,7 @@ use axum::{
 };
 use bytes::Bytes;
 use drain::Drain;
-use futures_util::{Stream, StreamExt, stream::BoxStream};
+use futures_util::{FutureExt, StreamExt, stream::BoxStream};
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
@@ -45,9 +45,51 @@ use tokio_util::sync::CancellationToken;
 
 pub const ADDR: &str = "127.0.0.1:11400";
 const MAX_STEPS: usize = MAX_TRIED + 4;
-const UPLOAD_BYTES: usize = 1024 * 1024 * 1024;
+pub(crate) const UPLOAD_BYTES: usize = 1024 * 1024 * 1024;
 const RELAY_BUFFER: usize = 8;
 const REQUEST_LIMIT: Duration = Duration::from_secs(19 * 60);
+
+/// Runtime ceilings for the router. The default reproduces the production
+/// constants; [`Limits::benchmark`] lifts them for isolated load runs.
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    /// Maximum concurrent cloud dispatches (production: `MAX_CLOUD`).
+    pub cloud_cap: usize,
+    /// Cloud starts per second (production: 20).
+    pub starts_per_second: f64,
+    /// RateLimiter burst size for cloud starts (production: 1).
+    pub pacing_burst: u32,
+    /// Concurrent request-body uploads (production: 32).
+    pub max_uploads: usize,
+    /// Bytes of upload body buffered across all requests (production: 1 GiB).
+    pub upload_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            cloud_cap: ai_deals_core::core::MAX_CLOUD,
+            starts_per_second: 20.0,
+            pacing_burst: 1,
+            max_uploads: ingress::MAX_UPLOADS,
+            upload_bytes: UPLOAD_BYTES,
+        }
+    }
+}
+
+impl Limits {
+    /// Opt-in ceilings for isolated benchmark runs; production never uses
+    /// these.
+    pub fn benchmark() -> Self {
+        Self {
+            cloud_cap: ai_deals_core::core::MAX_CLOUD_CEILING,
+            starts_per_second: 1_000.0,
+            pacing_burst: ai_deals_core::core::MAX_CLOUD_CEILING as u32,
+            max_uploads: ai_deals_core::core::MAX_CLOUD_CEILING,
+            upload_bytes: (16_u64 << 30).min(tokio::sync::Semaphore::MAX_PERMITS as u64) as usize,
+        }
+    }
+}
 
 pub struct Reply {
     pub status: StatusCode,
@@ -85,7 +127,10 @@ impl Upstream for ReqwestUpstream {
             .0
             .post(outbound.url.as_ref())
             .header(header::CONTENT_TYPE, "application/json")
-            .body(outbound.body);
+            .body(match outbound.body {
+                plan::SegmentedBody::Single(data) => reqwest::Body::from(data),
+                split => reqwest::Body::wrap(split),
+            });
         if let Some(key) = outbound.bearer {
             request = request.bearer_auth(key);
         }
@@ -115,6 +160,7 @@ struct Ledger {
 }
 
 struct Hub<U> {
+    limits: Limits,
     ledger: Mutex<Ledger>,
     limiter: ratewise::RateLimiter,
     diagnostics: telemetry::Diagnostics,
@@ -141,7 +187,18 @@ impl<U> Hub<U> {
     }
 
     fn apply(&self, input: Input) {
-        self.with(|l| l.step(self.at(), input));
+        if let Input::Books(beat) = input {
+            let previous = self.with(|ledger| {
+                let old = ledger
+                    .core
+                    .replace_books(self.at(), beat, &mut ledger.effects);
+                ledger.flush();
+                old
+            });
+            drop(previous);
+        } else {
+            self.with(|l| l.step(self.at(), input));
+        }
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut Ledger) -> T) -> T {
@@ -330,8 +387,7 @@ async fn attempt<U: Upstream>(
 ) -> Outcome {
     let hub = &lease.hub;
     let id = lease.id;
-    let mut outbound = plan::outbound(dispatch, headers, tuning);
-    body.render(dispatch, &mut outbound.body);
+    let outbound = plan::outbound(dispatch, headers, tuning, body);
     let cloud = matches!(dispatch.attempt, Attempt::Cloud(_));
     if cloud && !hub.allow_start(id) {
         return Outcome::Revoked;
@@ -362,7 +418,12 @@ async fn attempt<U: Upstream>(
         };
         let throttled = limited
             || (reply.status == StatusCode::SERVICE_UNAVAILABLE
-                && hub.service_unavailable(&dispatch.attempt, reply.retry_after, &detail));
+                && hub.service_unavailable(
+                    &dispatch.attempt,
+                    reply.seller.as_ref(),
+                    reply.retry_after,
+                    &detail,
+                ));
         let seller = reply.seller.clone();
         return match classify(reply.status, seller, false, detail, None) {
             Decision::Commit(bytes) => Outcome::Committed(Committed {
@@ -458,9 +519,15 @@ async fn precommit<U>(reply: Reply, lease: Option<&Lease<U>>, first: Instant) ->
         seller: &reply.seller,
         pre: Precommit::default(),
     };
+    let mut overflow = None;
     let scan = async {
         while let Some(chunk) = stream.next().await {
-            match pending.pre.push(&chunk.map_err(|_| Cause::Stream)?) {
+            let chunk = chunk.map_err(|_| Cause::Stream)?;
+            let remaining = pending.pre.remaining();
+            if chunk.len() > remaining {
+                overflow = Some(chunk.slice(remaining..));
+            }
+            match pending.pre.push(&chunk) {
                 Verdict::Pending => (),
                 Verdict::Commit => return Ok(Verdict::Commit),
                 Verdict::Failed => return Ok(Verdict::Failed),
@@ -486,6 +553,27 @@ async fn precommit<U>(reply: Reply, lease: Option<&Lease<U>>, first: Instant) ->
     let pre = std::mem::take(&mut pending.pre);
     pending.lease = None;
     drop(pending);
+    if let Some(extra) = overflow {
+        if verdict == Some(Verdict::Failed) {
+            let bytes = pre.into_bytes();
+            let mut tail = Tail::default();
+            tail.push(&bytes);
+            tail.push(&extra);
+            let bill = tail.usage().map(|usage| (reply.seller.clone(), usage));
+            return Outcome::Failed(
+                Cause::Stream,
+                Some(FailureDetail::plain((
+                    StatusCode::BAD_GATEWAY,
+                    bytes.into(),
+                ))),
+                bill,
+                reply.seller,
+            );
+        }
+        stream = futures_util::stream::once(async move { Ok(extra) })
+            .chain(stream)
+            .boxed();
+    }
     match classify(
         reply.status,
         reply.seller.clone(),
@@ -510,6 +598,10 @@ async fn precommit<U>(reply: Reply, lease: Option<&Lease<U>>, first: Instant) ->
     }
 }
 
+thread_local! {
+    static TAIL_CACHE: std::cell::Cell<Tail> = std::cell::Cell::new(Tail::default());
+}
+
 struct Relay<U> {
     lease: Lease<U>,
     head: Option<Bytes>,
@@ -530,15 +622,16 @@ fn unresolved(id: RequestId, cloud: bool, usage: Option<&Usage>) {
 
 impl<U> Drop for Relay<U> {
     fn drop(&mut self) {
-        if self.rest.take().is_none() {
-            return;
+        if self.rest.take().is_some() {
+            let id = self.lease.id;
+            let usage = self.tail.usage();
+            unresolved(id, self.cloud, usage.as_ref());
+            if usage.is_some() {
+                self.lease.hub.apply(Input::Finished { id, usage });
+            }
         }
-        let id = self.lease.id;
-        let usage = self.tail.usage();
-        unresolved(id, self.cloud, usage.as_ref());
-        if usage.is_some() {
-            self.lease.hub.apply(Input::Finished { id, usage });
-        }
+        self.tail.reset();
+        let _ = TAIL_CACHE.try_with(|cache| cache.set(std::mem::take(&mut self.tail)));
     }
 }
 
@@ -587,10 +680,19 @@ impl<U: Upstream> Relay<U> {
         }
     }
 
-    async fn forward(mut self, tx: mpsc::Sender<io::Result<Bytes>>) {
+    async fn forward(
+        mut self,
+        tx: mpsc::Sender<io::Result<Bytes>>,
+        frames: std::collections::VecDeque<io::Result<Bytes>>,
+    ) {
         let Ok(terminal) = tx.reserve().await else {
             return;
         };
+        for frame in frames {
+            if tx.send(frame).await.is_err() {
+                return;
+            }
+        }
         let (error, direction) = loop {
             let item = tokio::select! {
                 biased;
@@ -615,7 +717,12 @@ impl<U: Upstream> Relay<U> {
                     telemetry::Direction::Deadline,
                 );
             }
-            match tx.send_timeout(Ok(chunk), self.idle.min(remaining)).await {
+            let blocked = match tx.try_send(Ok(chunk)) {
+                Ok(()) => continue,
+                Err(mpsc::error::TrySendError::Closed(_)) => return,
+                Err(mpsc::error::TrySendError::Full(item)) => item,
+            };
+            match tx.send_timeout(blocked, self.idle.min(remaining)).await {
                 Ok(()) => (),
                 Err(mpsc::error::SendTimeoutError::Closed(_)) => return,
                 Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
@@ -639,15 +746,70 @@ impl<U: Upstream> Relay<U> {
         terminal.send(Err(error));
     }
 
-    fn stream(mut self) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
+    fn body(mut self) -> Body {
         if let Some(head) = &self.head {
             self.tail.push(head);
         }
+        let mut frames = std::collections::VecDeque::new();
+        let mut bytes = 0;
+        while frames.len() < RELAY_BUFFER
+            && bytes < 32 * 1024
+            && Instant::now() < self.lease.deadline
+        {
+            match self.next().now_or_never() {
+                Some(Some(Ok(chunk))) => {
+                    bytes += chunk.len();
+                    frames.push_back(Ok(chunk));
+                }
+                Some(None) => {
+                    self.finish();
+                    return Body::new(FusedRelay(frames));
+                }
+                Some(Some(Err(error))) => {
+                    self.lease
+                        .hub
+                        .diagnostics
+                        .stream_failed(self.lease.id, telemetry::Direction::Upstream);
+                    self.finish();
+                    frames.push_back(Err(error));
+                    return Body::new(FusedRelay(frames));
+                }
+                None => break,
+            }
+        }
+        if self.tail.terminated() {
+            if self.tail.failed() {
+                self.lease
+                    .hub
+                    .diagnostics
+                    .stream_failed(self.lease.id, telemetry::Direction::Upstream);
+            }
+            self.finish();
+            return Body::new(FusedRelay(frames));
+        }
         let (tx, rx) = mpsc::channel(RELAY_BUFFER + 1);
-        tokio::spawn(self.forward(tx));
-        futures_util::stream::unfold(rx, |mut rx| async move {
+        tokio::spawn(self.forward(tx, frames));
+        Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
-        })
+        }))
+    }
+}
+
+struct FusedRelay(std::collections::VecDeque<io::Result<Bytes>>);
+
+impl http_body::Body for FusedRelay {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<io::Result<http_body::Frame<Bytes>>>> {
+        std::task::Poll::Ready(
+            self.0
+                .pop_front()
+                .map(|item| item.map(http_body::Frame::data)),
+        )
     }
 }
 
@@ -668,17 +830,17 @@ fn respond<U: Upstream>(
         l.step(lease.hub.at(), Input::Committed { id, seller });
     });
     let body = match up.rest {
-        Some(rest) => Body::from_stream(
-            Relay {
-                lease,
-                head: Some(up.head),
-                rest: Some(rest),
-                tail: Tail::default(),
-                idle: tuning.idle,
-                cloud,
-            }
-            .stream(),
-        ),
+        Some(rest) => Relay {
+            lease,
+            head: Some(up.head),
+            rest: Some(rest),
+            tail: TAIL_CACHE
+                .try_with(std::cell::Cell::take)
+                .unwrap_or_default(),
+            idle: tuning.idle,
+            cloud,
+        }
+        .body(),
         None => {
             let usage = usage(&up.head);
             unresolved(id, cloud, usage.as_ref());
@@ -794,7 +956,7 @@ async fn chat<U: Upstream>(
         Ok(upload) => upload,
         Err(e) => return ingress::failure(e),
     };
-    let body = match Request::parse(&raw) {
+    let body = match Request::parse_shared(&raw) {
         Ok(b) => b,
         Err(e) => {
             return error(
@@ -950,21 +1112,35 @@ async fn tick<U: Upstream>(hub: &Hub<U>, tuning: &Tuning) {
     let mut every = tokio::time::interval(tuning.tick);
     loop {
         every.tick().await;
-        hub.apply(Input::Tick);
+        hub.with(|ledger| {
+            ledger.step(hub.at(), Input::Tick);
+            if ledger.inbox.is_empty() && ledger.inbox.capacity() > 256 {
+                ledger.inbox = HashMap::new();
+            }
+        });
     }
 }
 
-fn new_hub<U>(http: reqwest::Client, upstream: U, no_local: bool) -> anyhow::Result<Arc<Hub<U>>> {
+fn new_hub_limited<U>(
+    http: reqwest::Client,
+    upstream: U,
+    no_local: bool,
+    limits: Limits,
+) -> anyhow::Result<Arc<Hub<U>>> {
+    let limiter = cloud::limiter(&limits)?;
+    let core = Core::paced(no_local).with_cloud_cap(limits.cloud_cap);
+    let feedback = cloud::Feedback::with_rate(limits.starts_per_second);
     Ok(Arc::new(Hub {
+        limits,
         drain: Drain::new(),
         ready: CancellationToken::new(),
         epoch: now(),
         boot: Instant::now(),
-        limiter: cloud::limiter()?,
+        limiter,
         diagnostics: telemetry::Diagnostics::default(),
         ledger: Mutex::new(Ledger {
-            core: Core::paced(no_local),
-            feedback: cloud::Feedback::default(),
+            core,
+            feedback,
             demand: Arc::new(tokio::sync::Notify::new()),
             inbox: HashMap::new(),
             effects: Vec::with_capacity(16),
@@ -982,7 +1158,30 @@ pub fn app<U: Upstream>(
     tuning: Tuning,
     books: Option<Heartbeat>,
 ) -> anyhow::Result<(Router, impl Future<Output = ()>, Drain)> {
-    let hub = new_hub(http, upstream, tuning.no_local)?;
+    build_app(dir, http, upstream, tuning, books, Limits::default())
+}
+
+/// Same surface as [`app`], but with the opt-in benchmark ceilings from
+/// [`Limits::benchmark`] instead of the production constants.
+pub fn benchmark_app<U: Upstream>(
+    dir: PathBuf,
+    http: reqwest::Client,
+    upstream: U,
+    tuning: Tuning,
+    books: Option<Heartbeat>,
+) -> anyhow::Result<(Router, impl Future<Output = ()>, Drain)> {
+    build_app(dir, http, upstream, tuning, books, Limits::benchmark())
+}
+
+fn build_app<U: Upstream>(
+    dir: PathBuf,
+    http: reqwest::Client,
+    upstream: U,
+    tuning: Tuning,
+    books: Option<Heartbeat>,
+    limits: Limits,
+) -> anyhow::Result<(Router, impl Future<Output = ()>, Drain)> {
+    let hub = new_hub_limited(http, upstream, tuning.no_local, limits)?;
     let drain = hub.drain.clone();
     let demand = hub.with(|l| Arc::clone(&l.demand));
     let seeded = books.is_some();
@@ -1003,9 +1202,9 @@ pub fn app<U: Upstream>(
         }
     };
     let shell = Shell {
+        uploads: ingress::uploads_with(&hub.limits),
         hub,
         tuning,
-        uploads: ingress::uploads(),
     };
     let router = Router::new()
         .route("/v1/chat/completions", post(telemetry::chat::<U>))

@@ -110,7 +110,7 @@ impl Micro {
     }
 }
 
-pub const CAP: Micro = Micro(50_000);
+pub const CAP: Micro = Micro(20_000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
 pub struct Spend(u64);
@@ -360,7 +360,7 @@ mod tests {
     #[test]
     fn spend_rounds_up_and_saturates() {
         assert_eq!(Spend::of(Tokens::new(1), Micro::new(1)), Spend::new(1));
-        assert_eq!(Spend::of(Tokens::new(1_000_000), CAP).get(), 50_000);
+        assert_eq!(Spend::of(Tokens::new(1_000_000), CAP).get(), 20_000);
         assert_eq!(
             Spend::of(Tokens::new(u32::MAX), Micro::new(u64::MAX)),
             Spend::new(u64::MAX)

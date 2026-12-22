@@ -118,8 +118,8 @@ fn retry_keeps_the_cap_and_can_recover_on_the_same_seller() {
             "gpt-6.2-sol",
             53.8,
             &[
-                offer("s1", 200_000, 500_000, 20_000, 50_000),
-                offer("expensive", 200_000, 500_000, 20_000, 50_001),
+                offer("s1", 200_000, 500_000, 20_000, 20_000),
+                offer("expensive", 200_000, 500_000, 20_000, 20_001),
             ],
         )],
         None,

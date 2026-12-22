@@ -75,7 +75,10 @@ impl Default for Diagnostics {
     fn default() -> Self {
         Self {
             history: Mutex::default(),
-            latency: Histogram::new([0.01, 0.1, 0.5, 1., 5., 10., 30., 60., 120., 300., 600.]),
+            latency: Histogram::new([
+                0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.005, 0.01, 0.1, 0.5,
+                1., 5., 10., 30., 60., 120., 300., 600.,
+            ]),
         }
     }
 }
@@ -131,7 +134,7 @@ impl<U> Hub<U> {
             Attempt::Cloud(r) => (Some(r.model.clone()), None),
             Attempt::Local(g) => (None, Some(*g)),
         };
-        let cooldown_ms = self.with(|l| l.feedback.metrics(&self.limiter).cooldown_ms);
+        let cooldown_ms = self.with(|l| l.feedback.remaining().as_millis() as u64);
         self.diagnostics.record(
             id,
             Event::AttemptFailed {

@@ -191,9 +191,9 @@ mod tests {
     fn catalog_admits_text_models_with_any_ask_within_the_cap() {
         let page = serde_json::json!({"markets":[
             {"model":"claude-opus-5","media_unit":null,"best_output_per_1m":3_946_850,
-             "providers":[{"best_output_per_1m":50_000}]},
-            {"model":"gpt-6-sol","media_unit":null,"best_output_per_1m":50_001},
-            {"model":"glm-5.4","media_unit":null,"best_output_per_1m":50_000},
+             "providers":[{"best_output_per_1m":20_000}]},
+            {"model":"gpt-6-sol","media_unit":null,"best_output_per_1m":20_001},
+            {"model":"glm-5.4","media_unit":null,"best_output_per_1m":20_000},
             {"model":"embed","media_unit":"1M tokens","best_output_per_1m":0},
             {"model":"","media_unit":null,"best_output_per_1m":0}
         ]});

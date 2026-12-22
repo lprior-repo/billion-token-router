@@ -15,7 +15,9 @@ use std::{
 type Hasher = BuildHasherDefault<DefaultHasher>;
 
 pub const MAX_WAITING: usize = 10_000;
-const MAX_CLOUD: usize = 500;
+pub const MAX_CLOUD: usize = 500;
+/// Hard upper bound a runtime benchmark cap may never exceed.
+pub const MAX_CLOUD_CEILING: usize = 10_000;
 pub const MAX_INFLIGHT: usize = MAX_WAITING + MAX_CLOUD + 2 * Gpu::SLOTS as usize;
 pub const MAX_SESSIONS: usize = MAX_INFLIGHT;
 pub const MAX_TRIED: usize = 16;
@@ -266,12 +268,34 @@ pub struct Ledger {
 }
 
 #[derive(Debug, Default)]
+struct Supply {
+    blocked: BTreeMap<SellerId, Millis>,
+    alternative: Option<(Market, Arc<Route>)>,
+}
+
+impl Supply {
+    fn refresh(&mut self, market: Option<&Market>) {
+        self.alternative = market.and_then(|market| {
+            let mut eligible = market.clone();
+            eligible
+                .sellers
+                .retain(|s| !self.blocked.contains_key(&s.id));
+            let route = eligible.route(None)?;
+            Some((eligible, Arc::new(route)))
+        });
+    }
+}
+
+#[derive(Debug, Default)]
 pub struct Core {
+    // `None` restores the production `MAX_CLOUD` ceiling; a benchmark app may
+    // opt into a different runtime cap within `MAX_CLOUD_CEILING`.
+    cloud_cap: Option<usize>,
     no_local: bool,
     gated: bool,
     beat: Option<Heartbeat>,
     ejected: BTreeMap<ModelId, Millis>,
-    supply: BTreeMap<ModelId, Millis>,
+    supply: BTreeMap<ModelId, Supply>,
     recovery: Recovery,
     recent_failures: VecDeque<CloudFault>,
     cards: [Card; 2],
@@ -342,11 +366,23 @@ impl Core {
         }
     }
 
+    /// Overrides the cloud concurrency ceiling at runtime; production callers
+    /// keep the default `MAX_CLOUD`. The cap is clamped to
+    /// `1..=MAX_CLOUD_CEILING`.
+    pub fn with_cloud_cap(mut self, cap: usize) -> Self {
+        self.cloud_cap = Some(cap.clamp(1, MAX_CLOUD_CEILING));
+        self
+    }
+
+    fn cloud_cap(&self) -> usize {
+        self.cloud_cap.unwrap_or(MAX_CLOUD)
+    }
+
     pub fn needs_permit(&self) -> bool {
         self.gated
             && self.pending.is_none()
             && self.waiting.len() != 0
-            && self.cloud_busy < MAX_CLOUD
+            && self.cloud_busy < self.cloud_cap()
     }
 
     pub fn pause_cloud(&mut self, now: Millis, delay_ms: i64, out: &mut Vec<Effect>) {
@@ -357,7 +393,8 @@ impl Core {
     pub fn pause_supply(
         &mut self,
         now: Millis,
-        model: &ModelId,
+        route: &Route,
+        seller: Option<&SellerId>,
         retry_ms: u64,
         out: &mut Vec<Effect>,
     ) {
@@ -365,18 +402,43 @@ impl Core {
         if matches!(self.recovery, Recovery::Normal) {
             self.recovery = Recovery::Probe;
         }
+        let model = &route.model;
         if self.supply.len() >= MAX_PENALTIES && !self.supply.contains_key(model) {
             self.paused_until = self.paused_until.max(until);
         } else {
-            if self.supply.get(model).is_none_or(|&end| now >= end) {
-                self.ledger.supply_cooldowns = self.ledger.supply_cooldowns.saturating_add(1);
+            let supply = self.supply.entry(model.clone()).or_default();
+            let named = seller.filter(|id| route.serves(id));
+            let mut changed = false;
+            for id in route.ids().filter(|id| named.is_none_or(|s| s == *id)) {
+                if let Some(end) = supply.blocked.get_mut(id) {
+                    *end = (*end).max(until);
+                } else if supply.blocked.len() < MAX_PENALTIES {
+                    supply.blocked.insert(id.clone(), until);
+                    changed = true;
+                } else {
+                    self.paused_until = self.paused_until.max(until);
+                }
             }
-            self.supply
-                .entry(model.clone())
-                .and_modify(|end| *end = (*end).max(until))
-                .or_insert(until);
+            if changed {
+                self.ledger.supply_cooldowns = self.ledger.supply_cooldowns.saturating_add(1);
+                supply.refresh(
+                    self.beat
+                        .as_ref()
+                        .and_then(|b| b.markets().iter().find(|m| m.model == *model)),
+                );
+            }
         }
         self.wake(now, out);
+    }
+
+    fn routes(&self, now: Millis) -> impl Iterator<Item = (&Market, &Arc<Route>)> {
+        self.beat
+            .iter()
+            .flat_map(move |b| b.routes(now))
+            .filter_map(move |(m, route)| match self.supply.get(&m.model) {
+                Some(supply) => supply.alternative.as_ref().map(|(m, r)| (m, r)),
+                None => Some((m, route)),
+            })
     }
 
     fn cloud_candidate(&self, now: Millis, id: RequestId) -> Option<(Millis, Choice<'_>)> {
@@ -510,15 +572,27 @@ impl Core {
         }
     }
 
+    /// Return the previous market snapshot so the caller can release it outside its lock.
+    pub fn replace_books(
+        &mut self,
+        now: Millis,
+        beat: Heartbeat,
+        out: &mut Vec<Effect>,
+    ) -> Option<Heartbeat> {
+        self.forgive(&beat);
+        for (model, supply) in &mut self.supply {
+            supply.refresh(beat.markets().iter().find(|m| m.model == *model));
+        }
+        let previous = self.beat.replace(beat);
+        self.wake(now, out);
+        previous
+    }
+
     /// Deterministic reducer: the shell supplies time and events and executes the
     /// emitted effects. Reuse owned state and output storage, never copy the book.
     pub fn step(&mut self, now: Millis, input: Input, out: &mut Vec<Effect>) {
         match input {
-            Input::Books(beat) => {
-                self.forgive(&beat);
-                self.beat = Some(beat);
-                self.wake(now, out);
-            }
+            Input::Books(beat) => drop(self.replace_books(now, beat, out)),
             Input::SessionEnded(session) => {
                 self.sessions.0.remove(&session);
                 for req in self
@@ -594,11 +668,8 @@ impl Core {
         let cached = req.session.as_ref().and_then(|id| self.sessions.0.peek(id));
         if let Some((model, seller)) = cached.and_then(|a| a.cloud.as_ref())
             && !req.models.contains(model)
-            && !self.unavailable(model, now)
-            && let Some((market, route)) = self
-                .beat
-                .as_ref()
-                .and_then(|b| b.routes(now).find(|(m, _)| m.model == *model))
+            && !self.is_ejected(model, now)
+            && let Some((market, route)) = self.routes(now).find(|(m, _)| m.model == *model)
         {
             let preferred = seller.as_ref().filter(|s| route.ids().next() != Some(*s));
             return Some(Choice::Cloud(route, preferred.map(|s| (market, s))));
@@ -612,7 +683,7 @@ impl Core {
             return self.available(now, req, gpu).then_some(Choice::Local(gpu));
         }
         if now >= self.paused_until
-            && self.cloud_busy < MAX_CLOUD
+            && self.cloud_busy < self.cloud_cap()
             && let Some(choice) = self.cloud_choice(now, req)
         {
             return (!self.gated).then_some(choice);
@@ -635,14 +706,10 @@ impl Core {
     fn retry<'a>(&'a self, now: Millis, req: &Request) -> Option<Choice<'a>> {
         let previous = req.retry_after.as_ref()?;
         let model = req.models.last()?;
-        if self.unavailable(model, now) {
+        if self.is_ejected(model, now) {
             return None;
         }
-        let (market, route) = self
-            .beat
-            .as_ref()?
-            .routes(now)
-            .find(|(m, _)| m.model == *model)?;
+        let (market, route) = self.routes(now).find(|(m, _)| m.model == *model)?;
         let preferred = market
             .sellers
             .iter()
@@ -703,15 +770,9 @@ impl Core {
     }
 
     fn next_route(&self, now: Millis, req: &Request) -> Option<&Arc<Route>> {
-        self.beat
-            .as_ref()?
-            .routes(now)
-            .find(|(m, _)| !req.models.contains(&m.model) && !self.unavailable(&m.model, now))
+        self.routes(now)
+            .find(|(m, _)| !req.models.contains(&m.model) && !self.is_ejected(&m.model, now))
             .map(|(_, route)| route)
-    }
-
-    fn unavailable(&self, model: &ModelId, now: Millis) -> bool {
-        self.is_ejected(model, now) || self.supply.get(model).is_some_and(|&until| now < until)
     }
 
     fn is_ejected(&self, model: &ModelId, now: Millis) -> bool {
@@ -731,7 +792,7 @@ impl Core {
 
     fn could_wait(&self, now: Millis, req: &Request) -> bool {
         Gpu::ALL.into_iter().any(|g| self.usable(now, req, g))
-            || ((self.gated || self.cloud_busy == MAX_CLOUD || !self.supply.is_empty())
+            || ((self.gated || self.cloud_busy == self.cloud_cap() || !self.supply.is_empty())
                 && Self::cloud_allowed(req)
                 && self.beat.as_ref().is_some_and(|b| {
                     b.routes(now).any(|(m, _)| {
@@ -757,10 +818,9 @@ impl Core {
         }
         let cloud = !self.gated
             && self
-                .beat
-                .as_ref()
-                .is_some_and(|b| b.routes(now).any(|(m, _)| !self.unavailable(&m.model, now)));
-        while (cloud && self.cloud_busy < MAX_CLOUD)
+                .routes(now)
+                .any(|(m, _)| !self.is_ejected(&m.model, now));
+        while (cloud && self.cloud_busy < self.cloud_cap())
             || (!self.no_local
                 && self
                     .cards
@@ -1058,7 +1118,21 @@ impl Core {
             expired
         });
         self.ejected.retain(|_, until| now < *until);
-        self.supply.retain(|_, until| now < *until);
+        self.supply.retain(|model, supply| {
+            let before = supply.blocked.len();
+            supply.blocked.retain(|_, until| now < *until);
+            if supply.blocked.is_empty() {
+                return false;
+            }
+            if supply.blocked.len() != before {
+                supply.refresh(
+                    self.beat
+                        .as_ref()
+                        .and_then(|b| b.markets().iter().find(|m| m.model == *model)),
+                );
+            }
+            true
+        });
         self.wake(now, out);
     }
 
@@ -1090,7 +1164,7 @@ impl Core {
         }
         let local: usize = self.cards.iter().map(|c| usize::from(c.busy)).sum();
         let bounded = self.requests.len() <= MAX_INFLIGHT
-            && self.cloud_busy <= MAX_CLOUD
+            && self.cloud_busy <= self.cloud_cap()
             && queued + local + self.cloud_busy == self.requests.len()
             && self.waiting.len() <= MAX_WAITING
             && self.sessions.0.len() <= MAX_SESSIONS
@@ -1136,7 +1210,7 @@ impl Core {
                 .saturating_sub(usize::from(self.pending.is_some())),
             waiting_roots: self.waiting.roots(),
             cloud_busy: self.cloud_busy,
-            cloud_limit: MAX_CLOUD,
+            cloud_limit: self.cloud_cap(),
             inflight: self.requests.len(),
             ejected: self
                 .ejected
@@ -1147,8 +1221,11 @@ impl Core {
             supply_paused: self
                 .supply
                 .iter()
-                .filter(|(_, end)| now < **end)
-                .map(|(m, &end)| (m.clone(), end))
+                .filter(|(_, supply)| supply.alternative.is_none())
+                .filter_map(|(m, supply)| {
+                    let end = supply.blocked.values().filter(|&&end| now < end).min()?;
+                    Some((m.clone(), *end))
+                })
                 .collect(),
             recent_failures: self.recent_failures.clone(),
             ledger: self.ledger,
@@ -1269,6 +1346,39 @@ mod tests {
                 Effect::Overcharge { model, .. } => format!("over:{model}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn anonymous_supply_failure_only_cools_the_offered_set() {
+        let mut core = Core::default();
+        let books = beat(&[("glm-5.4", 37.2)]);
+        let mut first = books.markets()[0].clone();
+        first.sellers.truncate(1);
+        let route = first.route(None).unwrap();
+        run(
+            &mut core,
+            T0,
+            Input::Books(Heartbeat::new(T0, books.local, vec![first])),
+        );
+        core.pause_supply(T0, &route, None, 3000, &mut Vec::new());
+        assert!(core.status(T0).plan.is_empty());
+        run(&mut core, T0, Input::Books(books));
+        let status = core.status(T0);
+        assert_eq!(
+            status.plan[0]
+                .ids()
+                .map(SellerId::as_str)
+                .collect::<Vec<_>>(),
+            ["s2"]
+        );
+        assert!(status.supply_paused.is_empty());
+        core.pause_supply(T0, &status.plan[0], None, 5000, &mut Vec::new());
+        assert!(core.status(T0).plan.is_empty());
+        run(&mut core, T0.after(3000), Input::Tick);
+        let status = core.status(T0.after(3000));
+        assert_eq!(*status.plan[0], route);
+        run(&mut core, T0.after(5000), Input::Tick);
+        assert_eq!(core.status(T0.after(5000)).plan[0].ids().count(), 2);
     }
 
     #[test]
@@ -1499,7 +1609,7 @@ mod tests {
         let usage = Usage {
             prompt: Tokens::new(1_000_000),
             completion: Tokens::new(1_000_000),
-            charged: Some(Spend::new(50_101)),
+            charged: Some(Spend::new(20_101)),
         };
         let out = run(
             &mut c,
@@ -1540,7 +1650,7 @@ mod tests {
             ["s1", "s2"]
         );
         let fine = Usage {
-            charged: Some(Spend::new(50_100)),
+            charged: Some(Spend::new(20_100)),
             ..usage
         };
         run(
@@ -1619,7 +1729,7 @@ mod tests {
             ModelId::try_from("best").unwrap(),
             Score::try_from(55.0).unwrap(),
             now,
-            &[offer("s1", 50_000), offer("s2", 50_001)],
+            &[offer("s1", 20_000), offer("s2", 20_001)],
             &Speeds::new(),
             now,
         )
@@ -1834,8 +1944,8 @@ mod tests {
                 },
             )
         };
-        assert!(charge(&mut c, 1, 50_000).is_empty());
-        assert_eq!(target(&charge(&mut c, 2, 50_001)), ["over:glm-5.4"]);
+        assert!(charge(&mut c, 1, 20_000).is_empty());
+        assert_eq!(target(&charge(&mut c, 2, 20_001)), ["over:glm-5.4"]);
         assert!(c.is_ejected(&glm, T0));
         run(&mut c, T0, Input::Books(beat(&[("glm-5.4", 37.2)])));
         assert!(c.is_ejected(&glm, T0));
@@ -2028,12 +2138,12 @@ mod tests {
                 Score::try_from(23.91).unwrap(),
                 vec![
                     market("claude-fable-5.2", 61.62, price),
-                    market("claude-opus-5.5", 55.13, 50_000),
+                    market("claude-opus-5.5", 55.13, 20_000),
                     market("gpt-6-luna", 24.38, 500),
                 ],
             ))
         };
-        run(&mut c, T0, price_book(50_000));
+        run(&mut c, T0, price_book(20_000));
         assert_eq!(
             target(&run(&mut c, T0, arrive(1, "a", Lane::Auto))),
             ["1:claude-fable-5.2"]
@@ -2054,7 +2164,7 @@ mod tests {
                 usage: None,
             },
         );
-        run(&mut c, T0, price_book(50_001));
+        run(&mut c, T0, price_book(20_001));
         assert_eq!(
             target(&run(&mut c, T0, arrive(2, "a", Lane::Auto))),
             ["2:claude-opus-5.5"]

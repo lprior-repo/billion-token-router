@@ -32,6 +32,8 @@ struct Call {
     at: Instant,
     request: String,
     model: String,
+    providers: Value,
+    order: Value,
 }
 
 #[derive(Clone, Default)]
@@ -39,7 +41,11 @@ struct ScriptedUpstream(Arc<Mutex<Vec<Call>>>, Option<&'static [u8]>);
 
 impl Upstream for ScriptedUpstream {
     async fn send(&self, outbound: Outbound<'_>) -> Result<Reply, Cause> {
-        let mut body: Value = serde_json::from_slice(&outbound.body).map_err(|_| Cause::Stream)?;
+        let bytes = http_body_util::BodyExt::collect(outbound.body)
+            .await
+            .map_err(|_| Cause::Stream)?
+            .to_bytes();
+        let mut body: Value = serde_json::from_slice(&bytes).map_err(|_| Cause::Stream)?;
         let mut field = |path: &str| match body.pointer_mut(path).map(Value::take) {
             Some(Value::String(text)) => Ok(text),
             _ => Err(Cause::Stream),
@@ -48,6 +54,8 @@ impl Upstream for ScriptedUpstream {
             at: Instant::now(),
             request: field("/messages/0/content")?,
             model: field("/model")?,
+            providers: body["provider"].take(),
+            order: body["provider_order"].take(),
         };
         let first = {
             let mut calls = self.0.lock();
@@ -76,7 +84,11 @@ impl Upstream for ScriptedUpstream {
         Ok(Reply {
             status,
             content_type: Some(header::HeaderValue::from_static("application/json")),
-            seller: None,
+            seller: if first && self.1 == Some(NAMED_SUPPLY) {
+                Some("seller-a".try_into().map_err(|_| Cause::Stream)?)
+            } else {
+                None
+            },
             truncated: None,
             request_id: None,
             stream: stream::iter([Ok(Bytes::from_static(bytes))]).boxed(),
@@ -247,6 +259,44 @@ async fn diagnostics(router: &Router) -> Result<()> {
         );
     }
     Ok(())
+}
+
+const NAMED_SUPPLY: &[u8] = br#"{"error":{"code":"no_healthy_trusted_sellers"}}"#;
+
+#[tokio::test(start_paused = true)]
+async fn named_supply_failure_excludes_only_that_seller_on_retry_and_next_request() -> Result<()> {
+    let upstream = ScriptedUpstream(Arc::default(), Some(NAMED_SUPPLY));
+    let at = now();
+    let mut book = market("model-a", 50.0, "seller-a", at)?;
+    book.sellers
+        .extend(market("model-a", 50.0, "seller-b", at)?.sellers);
+    let (router, background, _) = app(
+        std::env::temp_dir(),
+        reqwest::Client::new(),
+        upstream.clone(),
+        Tuning {
+            no_local: true,
+            poll: Duration::from_secs(3600),
+            ..Tuning::default()
+        },
+        Some(Heartbeat::new(at, Score::try_from(24.0)?, vec![book])),
+    )?;
+    tokio::select! {
+        () = background => bail!("background stopped"),
+        result = async {
+            upload(&router, 1).await?;
+            upload(&router, 2).await?;
+            let calls = upstream.0.lock();
+            let [first, retry, next] = calls.as_slice() else { bail!("unexpected replay count") };
+            ensure!(first.providers == json!(["seller-a", "seller-b"]));
+            for call in [retry, next] {
+                ensure!(call.model == "model-a");
+                ensure!(call.providers == json!(["seller-b"]) && call.order == call.providers);
+                ensure!(call.at.duration_since(first.at) < Duration::from_secs(5));
+            }
+            Ok(())
+        } => result,
+    }
 }
 
 #[tokio::test(start_paused = true)]

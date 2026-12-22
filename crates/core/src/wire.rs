@@ -3,6 +3,7 @@ use crate::{
     core::{Attempt, Dispatch, Lane, Usage},
     domain::{LOCAL_MODEL, SessionId, Spend, Tokens},
 };
+use bytes::Bytes;
 use memchr::memchr;
 use serde::{Deserialize, de::IgnoredAny};
 use std::{borrow::Cow, io::Write as _};
@@ -50,7 +51,13 @@ pub enum BodyError {
 #[derive(Debug)]
 struct Field<'a> {
     key: Cow<'a, str>,
-    raw: Cow<'a, str>,
+    raw: Raw<'a>,
+}
+
+#[derive(Debug)]
+enum Raw<'a> {
+    Borrowed(&'a [u8]),
+    Shared(Bytes),
 }
 
 #[derive(Debug)]
@@ -119,20 +126,49 @@ pub fn mend_escapes(json: &[u8]) -> Result<Cow<'_, [u8]>, BodyError> {
 
 impl<'a> Body<'a> {
     pub fn parse(json: &'a [u8]) -> Result<Self, BodyError> {
+        Self::parse_input(json, None)
+    }
+
+    pub fn parse_shared(json: &'a Bytes) -> Result<Self, BodyError> {
+        Self::parse_input(json, Some(json))
+    }
+
+    fn parse_input(json: &'a [u8], owner: Option<&Bytes>) -> Result<Self, BodyError> {
         if json.len() > MAX_BODY {
             return Err(BodyError::Oversized);
         }
-        // Borrow the conversation until dispatch. Only repaired input has a
-        // temporary backing buffer whose retained fields must be owned.
         match mend_escapes(json)? {
-            Cow::Borrowed(bytes) => Self::fields(bytes, |s| s),
-            Cow::Owned(bytes) => Self::fields(&bytes, |s| Cow::Owned(s.into_owned())),
+            Cow::Borrowed(bytes) => Self::fields(
+                bytes,
+                |s| s,
+                |raw| match (owner, raw) {
+                    (Some(source), Cow::Borrowed(s)) if s.len() >= 4096 => {
+                        Raw::Shared(source.slice_ref(s.as_bytes()))
+                    }
+                    (_, Cow::Borrowed(s)) => Raw::Borrowed(s.as_bytes()),
+                    (_, Cow::Owned(s)) => Raw::Shared(Bytes::from(s)),
+                },
+            ),
+            Cow::Owned(bytes) => {
+                let source = Bytes::from(bytes);
+                Self::fields(
+                    &source,
+                    |s| Cow::Owned(s.into_owned()),
+                    |raw| {
+                        Raw::Shared(match raw {
+                            Cow::Borrowed(s) => source.slice_ref(s.as_bytes()),
+                            Cow::Owned(s) => Bytes::from(s),
+                        })
+                    },
+                )
+            }
         }
     }
 
     fn fields<'src>(
         json: &'src [u8],
         retain: impl Fn(Cow<'src, str>) -> Cow<'a, str>,
+        retain_raw: impl Fn(Cow<'src, str>) -> Raw<'a>,
     ) -> Result<Self, BodyError> {
         let mut body = Body {
             shared: Vec::new(),
@@ -155,7 +191,7 @@ impl<'a> Body<'a> {
                 body.shared_len += key.len() + value.as_raw_str().len() + 4;
                 body.shared.push(Field {
                     key: retain(key),
-                    raw: retain(value.as_raw_cow()),
+                    raw: retain_raw(value.as_raw_cow()),
                 });
             }
         }
@@ -195,9 +231,22 @@ impl<'a> Body<'a> {
         Ok(())
     }
 
+    pub fn shared_len(&self) -> usize {
+        self.shared_len
+    }
+
     pub fn render(&self, dispatch: &Dispatch, out: &mut Vec<u8>) {
         out.clear();
         out.reserve(self.shared_len + self.kwargs.len() + 512);
+        self.render_parts(dispatch, out, |out, bytes| out.extend_from_slice(bytes));
+    }
+
+    pub fn render_parts(
+        &self,
+        dispatch: &Dispatch,
+        out: &mut Vec<u8>,
+        mut shared: impl FnMut(&mut Vec<u8>, &Bytes),
+    ) {
         let _ = write!(out, "{{\"max_tokens\":{}", dispatch.max_tokens.get());
         if self.stream {
             out.extend_from_slice(br#","stream_options":{"include_usage":true}"#);
@@ -212,7 +261,10 @@ impl<'a> Body<'a> {
             out.push(b',');
             write_str(out, &field.key);
             out.push(b':');
-            out.extend_from_slice(field.raw.as_bytes());
+            match &field.raw {
+                Raw::Borrowed(raw) => out.extend_from_slice(raw),
+                Raw::Shared(bytes) => shared(out, bytes),
+            }
         }
         out.push(b'}');
     }
@@ -264,41 +316,115 @@ pub enum Event {
 }
 
 #[derive(Deserialize)]
-struct Chunk<'a> {
-    #[serde(default, borrow)]
-    choices: Vec<Choice<'a>>,
+struct Chunk {
+    #[serde(default)]
+    choices: Choices,
     #[serde(default)]
     error: Option<IgnoredAny>,
 }
 
-#[derive(Deserialize)]
-struct Choice<'a> {
-    #[serde(default, borrow)]
-    delta: Option<Delta<'a>>,
-    #[serde(default, borrow)]
-    message: Option<Delta<'a>>,
-    #[serde(default, borrow)]
-    finish_reason: Option<Cow<'a, str>>,
+#[derive(Default)]
+struct Choices {
+    visible: bool,
+    finished: bool,
+}
+
+impl<'de> Deserialize<'de> for Choices {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Choices;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("a sequence of completion choices")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Choices, A::Error> {
+                let mut result = Choices::default();
+                // Consume every choice: malformed trailing data invalidates the event.
+                while let Some(choice) = seq.next_element::<Choice>()? {
+                    result.finished |= choice.finish_reason.is_some();
+                    result.visible |= choice.delta.is_some_and(Delta::shown)
+                        || choice.message.is_some_and(Delta::shown);
+                }
+                Ok(result)
+            }
+        }
+        de.deserialize_seq(Visitor)
+    }
 }
 
 #[derive(Deserialize)]
-struct Delta<'a> {
-    #[serde(default, borrow)]
-    content: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    reasoning_content: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    reasoning: Option<Cow<'a, str>>,
-    #[serde(default)]
-    tool_calls: Option<Vec<IgnoredAny>>,
+struct Choice {
+    delta: Option<Delta>,
+    message: Option<Delta>,
+    finish_reason: Option<Text>,
 }
 
-impl Delta<'_> {
-    fn shown(&self) -> bool {
-        [&self.content, &self.reasoning_content, &self.reasoning]
-            .iter()
-            .any(|t| t.as_ref().is_some_and(|t| !t.is_empty()))
-            || self.tool_calls.as_ref().is_some_and(|c| !c.is_empty())
+struct Text(bool);
+
+impl<'de> Deserialize<'de> for Text {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = Text;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("a string")
+            }
+
+            fn visit_str<E>(self, text: &str) -> Result<Text, E> {
+                Ok(Text(!text.is_empty()))
+            }
+        }
+        de.deserialize_str(Visitor)
+    }
+}
+
+struct Calls(bool);
+
+impl<'de> Deserialize<'de> for Calls {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Calls;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("a sequence of tool calls")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Calls, A::Error> {
+                let mut any = false;
+                while seq.next_element::<IgnoredAny>()?.is_some() {
+                    any = true;
+                }
+                Ok(Calls(any))
+            }
+        }
+        de.deserialize_seq(Visitor)
+    }
+}
+
+#[derive(Deserialize)]
+struct Delta {
+    content: Option<Text>,
+    reasoning_content: Option<Text>,
+    reasoning: Option<Text>,
+    tool_calls: Option<Calls>,
+}
+
+impl Delta {
+    fn shown(self) -> bool {
+        [self.content, self.reasoning_content, self.reasoning]
+            .into_iter()
+            .any(|text| text.is_some_and(|t| t.0))
+            || self.tool_calls.is_some_and(|calls| calls.0)
     }
 }
 
@@ -334,12 +460,7 @@ pub fn classify(data: &[u8]) -> Event {
     if chunk.error.is_some() {
         return Event::Failed;
     }
-    let visible = chunk.choices.iter().any(|c| {
-        c.finish_reason.is_some()
-            || c.delta.as_ref().is_some_and(Delta::shown)
-            || c.message.as_ref().is_some_and(Delta::shown)
-    });
-    if visible {
+    if chunk.choices.finished || chunk.choices.visible {
         Event::Visible
     } else {
         Event::Quiet
@@ -360,10 +481,16 @@ pub struct Precommit {
 }
 
 impl Precommit {
+    pub fn remaining(&self) -> usize {
+        PRECOMMIT_LIMIT - self.buf.len()
+    }
+
+    /// Retain at most the scan window. The relay forwards the remainder separately.
     pub fn push(&mut self, chunk: &[u8]) -> Verdict {
-        self.buf.extend_from_slice(chunk);
+        let take = chunk.len().min(self.remaining());
+        self.buf.extend_from_slice(&chunk[..take]);
         let verdict = self.scan();
-        if verdict == Verdict::Pending && self.buf.len() > PRECOMMIT_LIMIT {
+        if verdict == Verdict::Pending && take < chunk.len() {
             return Verdict::Commit;
         }
         verdict
@@ -404,6 +531,12 @@ pub struct Tail {
 }
 
 impl Tail {
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        self.pending_done = false;
+        self.done = false;
+    }
+
     pub fn push(&mut self, chunk: &[u8]) {
         const KEEP: usize = TAIL + 1;
         let chunk = if chunk.len() >= KEEP {
@@ -418,6 +551,10 @@ impl Tail {
             chunk
         };
         let old = self.buf.len();
+        // Geometric Vec growth can otherwise retain almost twice the window budget.
+        if old + chunk.len() > self.buf.capacity() && self.buf.capacity() > TAIL {
+            self.buf.reserve_exact(2 * TAIL - old);
+        }
         self.buf.extend_from_slice(chunk);
         let mut start = None;
         for end in memchr::memchr_iter(b'\n', chunk).map(|i| old + i) {
@@ -451,7 +588,7 @@ impl Tail {
             data == b"[DONE]"
                 || (memchr::memmem::find(data, b"\"finish_reason\"").is_some()
                     && serde_json::from_slice::<Chunk>(data)
-                        .is_ok_and(|chunk| chunk.choices.iter().any(|c| c.finish_reason.is_some())))
+                        .is_ok_and(|chunk| chunk.choices.finished))
         })
     }
 
@@ -761,11 +898,29 @@ mod tests {
         }
         assert_eq!(classify(br#"{"error":{"message":"x"}}"#), Event::Failed);
         assert_eq!(classify(br#"{"error":null,"choices":[]}"#), Event::Quiet);
+        for quiet in [
+            &br#"{"choices":[{"delta":{"tool_calls":[]}}]}"#[..],
+            br#"{"choices":[{"delta":{"content":"yes"}},{"message":{"content":42}}]}"#,
+            br#"{"choices":[{"finish_reason":false}]}"#,
+        ] {
+            assert_eq!(classify(quiet), Event::Quiet);
+        }
+        assert_eq!(
+            classify(br#"{"choices":[{},{"delta":{"content":"\u2603"}}],"error":{}}"#),
+            Event::Failed
+        );
         let mut quiet = Precommit::default();
         assert_eq!(quiet.push(&b": keep-alive\n".repeat(400)), Verdict::Pending);
         let mut edge = Precommit::default();
         assert_eq!(edge.push(&vec![b' '; PRECOMMIT_LIMIT]), Verdict::Pending);
         assert_eq!(edge.push(b" "), Verdict::Commit);
+        assert_eq!(edge.into_bytes().len(), PRECOMMIT_LIMIT);
+        let mut oversized = Precommit::default();
+        assert_eq!(
+            oversized.push(&vec![b' '; PRECOMMIT_LIMIT * 2]),
+            Verdict::Commit
+        );
+        assert_eq!(oversized.into_bytes().len(), PRECOMMIT_LIMIT);
         let mut bad = Precommit::default();
         assert_eq!(
             bad.push(b"data: {\"error\":{\"code\":503}}\n"),

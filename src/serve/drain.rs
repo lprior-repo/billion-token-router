@@ -79,7 +79,7 @@ impl Drain {
             drain.drained().await;
             signal_flush.cancel();
         };
-        let server = axum::serve(listener, router)
+        let server = axum::serve(crate::net::low_latency(listener), router)
             .with_graceful_shutdown(shutdown)
             .into_future();
         tokio::pin!(server);

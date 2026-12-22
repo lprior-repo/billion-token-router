@@ -533,7 +533,7 @@ mod tests {
         let mut dead = offer("c", 0, 0);
         dead.healthy = false;
         let m = market(
-            &[offer("a", 0, 50_000), offer("b", 0, 50_001), dead],
+            &[offer("a", 0, 20_000), offer("b", 0, 20_001), dead],
             &Speeds::new(),
         );
         assert_eq!(
@@ -556,14 +556,14 @@ mod tests {
     fn a_single_micro_over_cap_requires_a_stricter_gate_or_another_route() {
         for (risk, expected) in [(8_500, 92), (12_000, 89), (20_000, 81), (20_001, 80)] {
             let m = market(
-                &[offer("ih", 2_000, 10_000), offer("ih", risk, 50_001)],
+                &[offer("ih", 2_000, 10_000), offer("ih", risk, 20_001)],
                 &Speeds::new(),
             );
             let r = m.route(None).unwrap();
             assert_eq!((r.floor.get(), r.output), (expected, Micro::new(10_000)));
         }
         let m = market(
-            &[offer("ih", 12_000, 50_000), offer("ih", 11_000, 50_001)],
+            &[offer("ih", 12_000, 20_000), offer("ih", 11_000, 20_001)],
             &Speeds::new(),
         );
         assert!(m.route(None).is_none());

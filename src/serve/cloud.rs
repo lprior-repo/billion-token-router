@@ -19,21 +19,32 @@ use tokio::{sync::Notify, time::Instant};
 const HOST: &str = "surplus";
 const STARTS_PER_SECOND: f64 = 20.0;
 
-pub(super) fn limiter() -> Result<RateLimiter, ratewise::InvalidLimits> {
-    Ok(RateLimiter::adaptive(Limits::new(STARTS_PER_SECOND, 1)?))
+pub(super) fn limiter(limits: &super::Limits) -> Result<RateLimiter, ratewise::InvalidLimits> {
+    Ok(RateLimiter::adaptive(Limits::new(
+        limits.starts_per_second,
+        limits.pacing_burst.max(1),
+    )?))
 }
 
 pub(super) struct Feedback {
     epoch: Instant,
     policy: Pacing,
+    starts_per_second: f64,
     backoff: Option<ExponentialBackoff>,
 }
 
 impl Default for Feedback {
     fn default() -> Self {
+        Self::with_rate(STARTS_PER_SECOND)
+    }
+}
+
+impl Feedback {
+    pub(super) fn with_rate(starts_per_second: f64) -> Self {
         Self {
             epoch: Instant::now(),
             policy: Pacing::default(),
+            starts_per_second,
             backoff: None,
         }
     }
@@ -109,7 +120,7 @@ impl Feedback {
             starts_per_second: rate,
             responses_429,
             cooldown_ms,
-            recovering: cooldown_ms == 0 && rate < STARTS_PER_SECOND,
+            recovering: cooldown_ms == 0 && rate < self.starts_per_second,
             cooldowns,
         }
     }
@@ -125,8 +136,15 @@ pub(super) struct Snapshot {
 
 impl<U> Hub<U> {
     pub(super) fn allow_start(&self, id: RequestId) -> bool {
+        let spacing = |rate: f64| {
+            if self.limits.pacing_burst > 1 {
+                0
+            } else {
+                (1000.0 / rate).ceil() as u64
+            }
+        };
         self.with(|l| {
-            let spacing_ms = (1000.0 / self.limiter.current_rate(HOST)).ceil() as u64;
+            let spacing_ms = spacing(self.limiter.current_rate(HOST));
             let feedback = &mut l.feedback;
             let (policy, decision) = feedback
                 .policy
@@ -143,6 +161,7 @@ impl<U> Hub<U> {
     pub(super) fn service_unavailable(
         &self,
         attempt: &ai_deals_core::core::Attempt,
+        seller: Option<&ai_deals_core::domain::SellerId>,
         hint: Option<Duration>,
         detail: &[u8],
     ) -> bool {
@@ -154,7 +173,7 @@ impl<U> Hub<U> {
         }
         self.with(|l| {
             l.core
-                .pause_supply(self.at(), &route.model, ceil_ms(delay), &mut l.effects);
+                .pause_supply(self.at(), route, seller, ceil_ms(delay), &mut l.effects);
             l.flush();
         });
         false
@@ -226,13 +245,16 @@ pub(super) async fn status<U: Upstream>(State(shell): State<Shell<U>>) -> String
 pub(super) async fn run<U>(hub: &Hub<U>, demand: &Notify) {
     loop {
         demand.notified().await;
-        while let Some(pause) = hub.with(|l| l.core.needs_permit().then(|| l.feedback.wait())) {
+        while let Some(pause) = hub.with(|l| {
+            if !l.core.needs_permit() {
+                return None;
+            }
+            let pause = l.feedback.wait();
+            (!pause.is_zero() || l.core.can_grant_cloud(hub.at())).then_some(pause)
+        }) {
             if !pause.is_zero() {
                 tokio::time::sleep(pause.min(Duration::from_secs(60))).await;
                 continue;
-            }
-            if !hub.with(|l| l.core.can_grant_cloud(hub.at())) {
-                break;
             }
             hub.limiter.acquire(HOST).await;
             let more = hub.with(|l| {
@@ -259,7 +281,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn clustered_limits_extend_the_pause_once_then_successes_restore_capacity()
     -> anyhow::Result<()> {
-        let limiter = limiter()?;
+        let limiter = limiter(&crate::serve::Limits::default())?;
         let mut f = Feedback::default();
         f.limited(&limiter, Some(Duration::from_secs(2)), 429);
         assert!(f.remaining() >= Duration::from_secs(2));
@@ -287,7 +309,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn missing_hints_back_off_across_waves_and_zero_is_not_a_free_retry() -> anyhow::Result<()>
     {
-        let limiter = limiter()?;
+        let limiter = limiter(&crate::serve::Limits::default())?;
         let mut f = Feedback::default();
         for base in [1, 2, 4] {
             f.limited(&limiter, None, 429);

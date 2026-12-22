@@ -276,7 +276,7 @@ impl Upstream for HyperUpstream {
             .uri(uri.path())
             .header(header::HOST, format!("{host}:{port}"))
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(outbound.body)))
+            .body(outbound.body)
             .map_err(|_| Cause::Connect)?;
         let response = sender
             .send_request(request)

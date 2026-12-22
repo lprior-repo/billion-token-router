@@ -70,13 +70,119 @@ pub fn arrival(id: RequestId, headers: &HeaderMap, body: &Request<'_>, len: usiz
     }
 }
 
+pub enum SegmentedBody {
+    Single(Vec<u8>),
+    Split {
+        frames: std::vec::IntoIter<bytes::Bytes>,
+        remaining: u64,
+    },
+}
+
+impl SegmentedBody {
+    fn new(request: &Request<'_>, dispatch: &Dispatch) -> Self {
+        if request.shared_len() < 4096 {
+            let mut out = Vec::new();
+            request.render(dispatch, &mut out);
+            return Self::Single(out);
+        }
+        let mut frames = Vec::new();
+        let mut control = Vec::with_capacity(512);
+        request.render_parts(dispatch, &mut control, |prefix, bytes| {
+            if bytes.len() < 4096 {
+                prefix.extend_from_slice(bytes);
+            } else {
+                frames.push(bytes::Bytes::from(std::mem::take(prefix)));
+                frames.push(bytes.clone());
+            }
+        });
+        frames.push(bytes::Bytes::from(control));
+        Self::Split {
+            remaining: frames.iter().map(|frame| frame.len() as u64).sum(),
+            frames: frames.into_iter(),
+        }
+    }
+}
+
+impl http_body::Body for SegmentedBody {
+    type Data = bytes::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let frame = match &mut *self {
+            Self::Single(data) => {
+                (!data.is_empty()).then(|| bytes::Bytes::from(std::mem::take(data)))
+            }
+            Self::Split { frames, remaining } => frames
+                .next()
+                .inspect(|frame| *remaining -= frame.len() as u64),
+        };
+        std::task::Poll::Ready(frame.map(|data| Ok(http_body::Frame::data(data))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.size_hint().exact() == Some(0)
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(match self {
+            Self::Single(data) => data.len() as u64,
+            Self::Split { remaining, .. } => *remaining,
+        })
+    }
+}
+
+#[tokio::test]
+async fn segmented_retry_preserves_wire_bytes_and_length() -> anyhow::Result<()> {
+    use http_body::Body as _;
+    use http_body_util::BodyExt as _;
+    for escape in ["", r"\uD800"] {
+        let raw = bytes::Bytes::from(format!(
+            r#"{{"model":"auto","m\u0065ssages":["{}{escape}"],"tools":["{}"],"stream":true}}"#,
+            "x".repeat(8192),
+            "y".repeat(4096)
+        ));
+        let request = Request::parse_shared(&raw)?;
+        for gpu in [Gpu::Rtx5090, Gpu::Rtx3090] {
+            let dispatch = Dispatch {
+                attempt: Attempt::Local(gpu),
+                max_tokens: Tokens::new(12),
+            };
+            let mut body = SegmentedBody::new(&request, &dispatch);
+            let mut expected = Vec::new();
+            Request::parse(&raw)?.render(&dispatch, &mut expected);
+            let mut actual = Vec::new();
+            while let Some(frame) = body.frame().await {
+                let data = frame?
+                    .into_data()
+                    .map_err(|_| anyhow::anyhow!("unexpected trailer"))?;
+                actual.extend_from_slice(&data);
+                assert_eq!(
+                    body.size_hint().exact(),
+                    Some((expected.len() - actual.len()) as u64)
+                );
+            }
+            assert_eq!(actual, expected);
+            assert!(body.is_end_stream());
+        }
+    }
+    Ok(())
+}
+
 pub struct Outbound<'a> {
     pub url: Cow<'static, str>,
-    pub body: Vec<u8>,
+    pub body: SegmentedBody,
     pub bearer: Option<&'a str>,
 }
 
-pub fn outbound<'a>(dispatch: &Dispatch, headers: &'a HeaderMap, tuning: &Tuning) -> Outbound<'a> {
+pub fn outbound<'a>(
+    dispatch: &Dispatch,
+    headers: &'a HeaderMap,
+    tuning: &Tuning,
+    request: &Request<'_>,
+) -> Outbound<'a> {
     let (url, bearer) = match &dispatch.attempt {
         Attempt::Cloud(route) => (
             Cow::Owned(format!(
@@ -96,7 +202,7 @@ pub fn outbound<'a>(dispatch: &Dispatch, headers: &'a HeaderMap, tuning: &Tuning
     };
     Outbound {
         url,
-        body: Vec::new(),
+        body: SegmentedBody::new(request, dispatch),
         bearer,
     }
 }
@@ -197,7 +303,7 @@ pub fn render(s: &Status, at: Millis) -> String {
         let fallback = if s.no_local { "no route" } else { "GPUs" };
         let _ = writeln!(
             out,
-            "Cloud: nothing smarter than local at or below $0.05/M output → {fallback}"
+            "Cloud: nothing smarter than local at or below $0.02/M output → {fallback}"
         );
     }
     for (i, r) in s.plan.iter().enumerate() {
