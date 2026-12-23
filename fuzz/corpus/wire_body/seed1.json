@@ -1,1 +1,0 @@
-{"model":"local","messages":[{"role":"user","content":"hey"}],"stream":true,"max_tokens":2048,"chat_template_kwargs":{"keep":"x"}}
