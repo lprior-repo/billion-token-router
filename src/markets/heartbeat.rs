@@ -118,7 +118,7 @@ pub async fn poll(
     let at = now();
     ensure!(
         scores.recent(at.get()),
-        "no recent scores; run ai-deals --notify"
+        "no recent scores; run billion-token-router --notify"
     );
     let local = Score::try_from(scores.local_score()?)?;
     let catalog = match get(http, &format!("{base}/api/markets")).await {

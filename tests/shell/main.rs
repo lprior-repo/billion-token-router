@@ -244,7 +244,7 @@ fn local_stream_drains_before_cloud_only_cutover() -> turmoil::Result {
             let build = |no_local| {
                 app(
                     f.dir.clone(),
-                    ai_deals::net::client().build()?,
+                    billion_token_router::net::client().build()?,
                     HyperUpstream,
                     Tuning {
                         no_local,

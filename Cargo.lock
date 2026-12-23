@@ -41,46 +41,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ai-deals"
-version = "0.2.0"
-dependencies = [
- "ai-deals-core",
- "anyhow",
- "axum",
- "backon",
- "bigdecimal",
- "bytes",
- "chrono",
- "clap",
- "core_affinity",
- "dhat",
- "dirs",
- "divan",
- "futures-util",
- "hdrhistogram",
- "http-body",
- "http-body-util",
- "httpdate",
- "hyper",
- "hyper-util",
- "memchr",
- "mimalloc",
- "nix",
- "parking_lot",
- "prometheus-client",
- "ratewise",
- "reqwest",
- "serde",
- "serde_json",
- "sonic-rs",
- "thiserror",
- "tokio",
- "tokio-util",
- "tower",
- "turmoil",
-]
-
-[[package]]
 name = "ai-deals-core"
 version = "0.2.0"
 dependencies = [
@@ -260,6 +220,46 @@ dependencies = [
  "num-integer",
  "num-traits",
  "serde",
+]
+
+[[package]]
+name = "billion-token-router"
+version = "0.2.0"
+dependencies = [
+ "ai-deals-core",
+ "anyhow",
+ "axum",
+ "backon",
+ "bigdecimal",
+ "bytes",
+ "chrono",
+ "clap",
+ "core_affinity",
+ "dhat",
+ "dirs",
+ "divan",
+ "futures-util",
+ "hdrhistogram",
+ "http-body",
+ "http-body-util",
+ "httpdate",
+ "hyper",
+ "hyper-util",
+ "memchr",
+ "mimalloc",
+ "nix",
+ "parking_lot",
+ "prometheus-client",
+ "ratewise",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sonic-rs",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "turmoil",
 ]
 
 [[package]]

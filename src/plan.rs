@@ -274,13 +274,16 @@ pub fn refusal(refusal: Refusal, context: Tokens) -> Refused {
             status: StatusCode::SERVICE_UNAVAILABLE,
             body: error_json(
                 "overloaded",
-                "ai-deals: admission limit or queue timeout reached",
+                "billion-token-router: admission limit or queue timeout reached",
             ),
             retry_after: true,
         },
         r => Refused {
             status: StatusCode::BAD_GATEWAY,
-            body: error_json("upstream_unavailable", &format!("ai-deals: {r:?}")),
+            body: error_json(
+                "upstream_unavailable",
+                &format!("billion-token-router: {r:?}"),
+            ),
             retry_after: false,
         },
     }

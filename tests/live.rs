@@ -1,9 +1,9 @@
-use ai_deals::{
+use anyhow::{Context, Result, bail, ensure};
+use billion_token_router::{
     heartbeat, net,
     plan::Tuning,
     serve::{ReqwestUpstream, app},
 };
-use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use reqwest::{Client, header};
 use serde_json::Value;
@@ -366,7 +366,9 @@ async fn live_gpu_pins_and_local_off() -> Result<()> {
 async fn live_cloud_waves() -> Result<()> {
     let key = std::env::var("SURPLUS_API_KEY").context("no Surplus credential supplied")?;
     ensure!(!key.is_empty(), "missing key");
-    let dir = dirs::state_dir().context("no state dir")?.join("ai-deals");
+    let dir = dirs::state_dir()
+        .context("no state dir")?
+        .join("billion-token-router");
     let http = net::client()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;

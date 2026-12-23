@@ -8,7 +8,7 @@ A **2-cent** router for [Surplus AI](https://www.surplusintelligence.ai). It tar
 > In an agent such as OMP, a malicious reply can include tool calls that **run on your machine**.
 > Don't send secrets, credentials, private code or personal data. Run agents in a sandbox or VM.
 
-It serves an OpenAI-compatible API on `http://127.0.0.1:11400/v1` with one model, `auto`. The binary, services and OMP provider are all named `ai-deals`.
+It serves an OpenAI-compatible API on `http://127.0.0.1:11400/v1` with one model, `auto`. The binary and services are named `billion-token-router`; the OMP provider is `ai-deals`.
 
 - **Surplus AI only.** Your prompts go nowhere else.
 - **2 cents is a target, not a guarantee.** Surplus picks the seller, limited only by a minimum-discount filter. Input tokens are billed at the seller's own price, which isn't capped. Check your real spend in your Surplus account.
@@ -26,19 +26,12 @@ It serves an OpenAI-compatible API on `http://127.0.0.1:11400/v1` with one model
 ```sh
 git clone git@gitlab.com:blueberrychickens/billion-token-router.git
 cd billion-token-router
-make install    # builds, installs ~/.local/bin/ai-deals, starts the router service
+make install
 ```
 
-Then start the model-score timer. **Don't skip this:** with no scores from the last 7 days, the router routes nothing.
+This builds `~/.local/bin/billion-token-router`, starts the router and enables `billion-token-router-scan.timer`, which fetches model scores every five minutes. Without scores from the last 7 days, the router routes nothing. The first fetch runs during the install, and the router picks it up within 30 s.
 
-```sh
-install -Dm644 -t ~/.config/systemd/user systemd/user/ai-deals.service systemd/user/ai-deals.timer
-systemctl --user daemon-reload
-systemctl --user enable --now ai-deals.timer
-systemctl --user start ai-deals.service    # first fetch; the router picks it up within 30 s
-```
-
-The timer runs every five minutes. It also reads other sites' public price lists for the deal alerts, but sends them no prompts.
+The scan also reads other sites' public price lists for deal alerts, but sends them no prompts.
 
 ## Use with OMP
 
@@ -80,8 +73,8 @@ curl http://127.0.0.1:11400/v1/chat/completions \
 
 ```sh
 curl http://127.0.0.1:11400/status        # current plan and estimated spend
-journalctl --user -u ai-deals-router -f   # logs
+journalctl --user -u billion-token-router -f   # logs
 git pull && make install                  # update
-systemctl --user disable --now ai-deals-router.service ai-deals.timer    # stop
+systemctl --user disable --now billion-token-router.service billion-token-router-scan.timer    # stop
 loginctl enable-linger                    # optional: keep running after you log out
 ```

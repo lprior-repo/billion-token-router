@@ -21,11 +21,11 @@ fn parse(bencher: divan::Bencher, size: usize) {
 
 #[divan::bench(args = [1024, 65536, 1048576])]
 fn retries(bencher: divan::Bencher, size: usize) {
-    use ai_deals::plan::{Tuning, outbound};
     use ai_deals_core::{
         core::{Attempt, Dispatch},
         domain::{Gpu, Tokens},
     };
+    use billion_token_router::plan::{Tuning, outbound};
     let raw = bytes::Bytes::from(format!(r#"{{"messages":["{}"]}}"#, "x".repeat(size)));
     let Ok(body) = Body::parse_shared(&raw) else {
         unreachable!("valid generated conversation")

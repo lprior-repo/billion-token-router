@@ -33,7 +33,7 @@ async function release(id: string) {
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
   } catch (error) {
-    console.warn(`ai-deals: could not release session affinity: ${error}`);
+    console.warn(`billion-token-router: could not release session affinity: ${error}`);
   }
 }
 
@@ -64,7 +64,7 @@ async function localAvailable(): Promise<boolean> {
     const {data} = await response.json() as {data: {id:string}[]};
     return data.some(model => model.id === 'local');
   } catch (error) {
-    console.warn(`ai-deals: could not discover local model: ${error}`);
+    console.warn(`billion-token-router: could not discover local model: ${error}`);
     return false;
   }
 }
@@ -94,9 +94,9 @@ export default async function deals(pi: ExtensionAPI) {
     return release(id);
   });
   pi.registerCommand('deals', {
-    description:'Show the ai-deals router plan, GPU slots and spend',
+    description:'Show the billion-token-router plan, GPU slots and spend',
     handler: async (_args, ctx) => {
-      const text = await fetch(`${daemon}/status`).then(r => r.text(), e => `ai-deals router unreachable: ${e}`);
+      const text = await fetch(`${daemon}/status`).then(r => r.text(), e => `billion-token-router unreachable: ${e}`);
       ctx.ui.notify(text, 'info');
     },
   });
@@ -147,7 +147,7 @@ export default async function deals(pi: ExtensionAPI) {
       }
       void registry.getApiKeyForProvider('surplus', sessionId, {signal})
         .then(async apiKey => {
-          if (!apiKey) throw new Error('ai-deals: missing Surplus credentials for Auto');
+          if (!apiKey) throw new Error('billion-token-router: missing Surplus credentials for Auto');
           for await (const event of streamSimple(model, context, {...request, apiKey})) out.push(event);
         })
         .catch(error => out.fail(error instanceof Error ? error : new Error(String(error))));

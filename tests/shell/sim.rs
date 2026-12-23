@@ -1,6 +1,3 @@
-pub use ai_deals::heartbeat::now;
-pub use ai_deals::plan::{Outbound, Tuning};
-pub use ai_deals::serve::{Reply, Upstream, app, upstream_ids};
 pub use ai_deals_core::{
     book::{Heartbeat, Market, Offer, Speeds},
     core::Cause,
@@ -11,6 +8,9 @@ use axum::{
     response::{IntoResponse, Response, Sse, sse::Event},
     routing::{get, post},
 };
+pub use billion_token_router::heartbeat::now;
+pub use billion_token_router::plan::{Outbound, Tuning};
+pub use billion_token_router::serve::{Reply, Upstream, app, upstream_ids};
 pub use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
 pub use http_body_util::{BodyExt, Full};
@@ -39,7 +39,11 @@ pub const SURPLUS_IP: &str = "192.168.0.4";
 pub const CLIENT_IP: &str = "192.168.0.9";
 
 pub fn work_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("ai-deals-shell-{}-{}", std::process::id(), name));
+    let dir = std::env::temp_dir().join(format!(
+        "billion-token-router-shell-{}-{}",
+        std::process::id(),
+        name
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -285,8 +289,8 @@ impl Upstream for HyperUpstream {
         let status = response.status();
         let content_type = response.headers().get(header::CONTENT_TYPE).cloned();
         let (truncated, request_id) = upstream_ids(response.headers());
-        let seller = ai_deals::plan::seller(response.headers());
-        let retry_after = ai_deals::serve::retry::retry_after(response.headers());
+        let seller = billion_token_router::plan::seller(response.headers());
+        let retry_after = billion_token_router::serve::retry::retry_after(response.headers());
         let stream = response
             .into_body()
             .into_data_stream()
@@ -444,7 +448,7 @@ pub fn fixture(
 pub async fn router_host(fixture: Fixture) -> turmoil::Result {
     let (router, background, _) = app(
         fixture.dir,
-        ai_deals::net::client().build()?,
+        billion_token_router::net::client().build()?,
         HyperUpstream,
         fixture.tuning,
         fixture.books,

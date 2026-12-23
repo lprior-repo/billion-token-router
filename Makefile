@@ -1,4 +1,7 @@
 .PHONY: all verify install bench profile dst mutants fuzz baseline baseline-build
+UNIT_DIR := $(HOME)/.config/systemd/user
+STATE_DIR := $(HOME)/.local/state
+UNITS := billion-token-router.service billion-token-router-scan.service billion-token-router-scan.timer
 all:
 	cargo build --locked --release
 
@@ -22,8 +25,8 @@ baseline: baseline-build
 
 profile:
 	bin=$$(cargo bench --locked -p ai-deals-core --bench core --profile profiling --no-run --message-format=json 2>/dev/null | jq -r 'select(.executable != null) | .executable' | tail -1); \
-	valgrind --tool=callgrind --callgrind-out-file=/tmp/ai-deals.callgrind -- $$bin --bench --profile-time 2 $${FILTER:-} >/dev/null && \
-	callgrind_annotate --inclusive=no /tmp/ai-deals.callgrind | head -60
+	valgrind --tool=callgrind --callgrind-out-file=/tmp/billion-token-router.callgrind -- $$bin --bench --profile-time 2 $${FILTER:-} >/dev/null && \
+	callgrind_annotate --inclusive=no /tmp/billion-token-router.callgrind | head -60
 
 mutants:
 	DST_SEEDS=256 cargo mutants --package ai-deals-core -j 3
@@ -33,9 +36,15 @@ fuzz:
 
 install:
 	cargo install --locked --path . --root $(HOME)/.local --force
-	install -Dm644 systemd/user/ai-deals-router.service $(HOME)/.config/systemd/user/ai-deals-router.service
+	install -Dm644 -t $(UNIT_DIR) $(addprefix systemd/user/,$(UNITS))
+	# Retire the units, binary and state folder from before the rename.
 	-systemctl --user disable --now ai-deals-heartbeat.timer
-	rm -f $(HOME)/.config/systemd/user/ai-deals-heartbeat.timer $(HOME)/.config/systemd/user/ai-deals-heartbeat.service
+	-systemctl --user disable --now ai-deals.timer
+	-systemctl --user disable --now ai-deals-router.service
+	cd $(UNIT_DIR) && rm -f ai-deals-router.service ai-deals.service ai-deals.timer ai-deals-heartbeat.service ai-deals-heartbeat.timer
+	if [ -x $(HOME)/.local/bin/ai-deals ]; then cargo uninstall --root $(HOME)/.local ai-deals; fi
+	if [ -d $(STATE_DIR)/ai-deals ] && [ ! -e $(STATE_DIR)/billion-token-router ]; then mv $(STATE_DIR)/ai-deals $(STATE_DIR)/billion-token-router; fi
 	systemctl --user daemon-reload
-	systemctl --user enable --now ai-deals-router.service
-	systemctl --user restart ai-deals-router.service
+	systemctl --user enable --now billion-token-router.service billion-token-router-scan.timer
+	systemctl --user restart billion-token-router.service
+	-systemctl --user start billion-token-router-scan.service

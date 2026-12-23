@@ -2,13 +2,6 @@ use crate::{
     Case, Sample,
     workload::{self, END, FRAMES, JSON, TOKEN},
 };
-use ai_deals::plan::{self, Outbound, SegmentedBody};
-use ai_deals::serve::{Reply, Upstream, retry, upstream_ids};
-use ai_deals::{
-    net,
-    plan::Tuning,
-    serve::{ReqwestUpstream, benchmark_app},
-};
 use ai_deals_core::core::Cause;
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -18,6 +11,13 @@ use axum::{
     http::{StatusCode, header},
     response::IntoResponse,
     routing::post,
+};
+use billion_token_router::plan::{self, Outbound, SegmentedBody};
+use billion_token_router::serve::{Reply, Upstream, retry, upstream_ids};
+use billion_token_router::{
+    net,
+    plan::Tuning,
+    serve::{ReqwestUpstream, benchmark_app},
 };
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};

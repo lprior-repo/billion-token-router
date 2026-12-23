@@ -16,7 +16,7 @@ pub fn low_latency(
     use axum::serve::ListenerExt;
     listener.tap_io(|socket| {
         if let Err(error) = socket.set_nodelay(true) {
-            eprintln!("ai-deals: setting TCP_NODELAY: {error}");
+            eprintln!("billion-token-router: setting TCP_NODELAY: {error}");
         }
     })
 }
@@ -41,7 +41,10 @@ where
 }
 
 pub async fn get(http: &reqwest::Client, url: &str) -> Result<Bytes> {
-    let send = http.get(url).header("User-Agent", "ai-deals/2.0").send();
+    let send = http
+        .get(url)
+        .header("User-Agent", "billion-token-router/2.0")
+        .send();
     let response = tokio::time::timeout(PAGE_TIMEOUT, send)
         .await??
         .error_for_status()?;

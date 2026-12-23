@@ -61,7 +61,7 @@ impl Drain {
         let mut response = super::error(
             StatusCode::SERVICE_UNAVAILABLE,
             "server_error",
-            "ai-deals: router restarting",
+            "billion-token-router: router restarting",
         );
         response
             .headers_mut()
@@ -93,9 +93,11 @@ impl Drain {
                     break;
                 }
                 self.begin();
-                eprintln!("ai-deals: draining active requests; new chats receive 503 Retry-After");
+                eprintln!(
+                    "billion-token-router: draining active requests; new chats receive 503 Retry-After"
+                );
             }
-            eprintln!("ai-deals: second stop signal, terminating active requests");
+            eprintln!("billion-token-router: second stop signal, terminating active requests");
         };
         tokio::select! {
             result = &mut server => result,

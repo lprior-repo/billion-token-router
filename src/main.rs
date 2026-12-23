@@ -4,13 +4,13 @@ mod markets;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use ai_deals::benchmark;
-use ai_deals::net::{PAGE_TIMEOUT, SCAN_CONCURRENCY, client, get, load, save};
-use ai_deals::serve;
-use ai_deals::{FLOOR, LUNA, SOURCES, TARGETS, beats_local};
 use ai_deals_core::domain::LOCAL_MODEL;
 use anyhow::{Context, Result, bail, ensure};
 use benchmark::slug;
+use billion_token_router::benchmark;
+use billion_token_router::net::{PAGE_TIMEOUT, SCAN_CONCURRENCY, client, get, load, save};
+use billion_token_router::serve;
+use billion_token_router::{FLOOR, LUNA, SOURCES, TARGETS, beats_local};
 use chrono::{Local, Utc};
 use clap::{ArgGroup, arg};
 use futures_util::{StreamExt, stream};
@@ -138,7 +138,7 @@ impl Scan {
         scan.check_books(&http, &bench).await;
         for (id, quote) in std::mem::take(&mut scan.quotes) {
             if let Some((provider, model)) = id.split_once('/')
-                && let Some(source) = ai_deals::source(model)
+                && let Some(source) = billion_token_router::source(model)
                 && provider == source.provider
                 && let Some(price) = quote.price.micros()
             {
@@ -179,10 +179,10 @@ impl Scan {
             })
             .collect();
         if !lines.is_empty() {
-            lines.push("Run ai-deals --status for access details.".into());
+            lines.push("Run billion-token-router --status for access details.".into());
             let ok = Command::new("notify-send")
                 .args([
-                    "--app-name=AI Deals",
+                    "--app-name=Billion Token Router",
                     "--expire-time=20000",
                     &format!("AA ≥ {FLOOR} · up to 2¢/M output"),
                     &lines.join("\n"),
@@ -299,7 +299,7 @@ impl Snapshot {
             println!("No qualifying quotes found.");
         } else {
             println!(
-                "Launch: ai-deals --use PROVIDER/MODEL  |  Quotes are not billing guarantees."
+                "Launch: billion-token-router --use PROVIDER/MODEL  |  Quotes are not billing guarantees."
             );
         }
         for (id, price) in &self.above_limit {
@@ -339,7 +339,7 @@ impl Snapshot {
 fn state_dir() -> Result<PathBuf> {
     let dir = dirs::state_dir()
         .context("missing state directory")?
-        .join("ai-deals");
+        .join("billion-token-router");
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -348,7 +348,7 @@ fn state_dir() -> Result<PathBuf> {
 }
 fn cli() -> clap::Command {
     let client_actions = ["route", "metrics", "status", "notify", "check", "use"];
-    clap::Command::new("ai-deals")
+    clap::Command::new("billion-token-router")
         .about("Scan live deals (AA ≥ 35, at most $0.02/M output) or run the OMP router")
         .arg(arg!(--serve "Serve the router on 127.0.0.1:11400"))
         .arg(arg!(--"no-local" "Disable GPU fallback and explicit local requests")
@@ -432,17 +432,19 @@ mod tests {
         ] {
             assert!(
                 cli()
-                    .try_get_matches_from(std::iter::once("ai-deals").chain(flags.iter().copied()))
+                    .try_get_matches_from(
+                        std::iter::once("billion-token-router").chain(flags.iter().copied())
+                    )
                     .is_err(),
                 "accepted invalid flags: {flags:?}"
             );
         }
         let serve = cli()
-            .try_get_matches_from(["ai-deals", "--no-local", "--serve"])
+            .try_get_matches_from(["billion-token-router", "--no-local", "--serve"])
             .unwrap();
         assert!(serve.get_flag("serve") && serve.get_flag("no-local"));
         let check = cli()
-            .try_get_matches_from(["ai-deals", "--check", "provider/model"])
+            .try_get_matches_from(["billion-token-router", "--check", "provider/model"])
             .unwrap();
         assert_eq!(check.get_one::<String>("check").unwrap(), "provider/model");
     }

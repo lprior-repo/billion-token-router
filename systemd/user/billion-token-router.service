@@ -1,10 +1,10 @@
 [Unit]
-Description=ai-deals OMP router on 127.0.0.1:11400
+Description=Billion Token Router on 127.0.0.1:11400
 After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/ai-deals --serve --no-local
+ExecStart=%h/.local/bin/billion-token-router --serve --no-local
 Restart=on-failure
 RestartSec=2
 # Allow active streams and queued local work to drain on a planned restart.

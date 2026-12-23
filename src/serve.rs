@@ -222,7 +222,7 @@ impl Ledger {
                     if let Some(tx) = self.inbox.get(&id)
                         && let Err(e) = tx.try_send(effect)
                     {
-                        eprintln!("ai-deals: dropped effect for {}: {e}", id.get());
+                        eprintln!("billion-token-router: dropped effect for {}: {e}", id.get());
                     }
                 }
                 Effect::Overcharge {
@@ -231,7 +231,7 @@ impl Ledger {
                     charged,
                     limit,
                 } => eprintln!(
-                    "ai-deals: OVERCHARGE {model} via {seller:?}: charged {} > limit {} micro-dollars; rotating model",
+                    "billion-token-router: OVERCHARGE {model} via {seller:?}: charged {} > limit {} micro-dollars; rotating model",
                     charged.get(),
                     limit.get()
                 ),
@@ -614,7 +614,7 @@ struct Relay<U> {
 fn unresolved(id: RequestId, cloud: bool, usage: Option<&Usage>) {
     if cloud && usage.is_none_or(|u| u.charged.is_none()) {
         eprintln!(
-            "ai-deals: cloud commit {} without buyer_cost_micro",
+            "billion-token-router: cloud commit {} without buyer_cost_micro",
             id.get()
         );
     }
@@ -893,20 +893,20 @@ fn unavailable(local_request: bool, missing_credentials: bool) -> Response {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "cloud_unavailable",
-            "ai-deals: no eligible cloud route available; local models are disabled",
+            "billion-token-router: no eligible cloud route available; local models are disabled",
         );
     }
     if missing_credentials {
         return error(
             StatusCode::UNAUTHORIZED,
             "missing_credentials",
-            "ai-deals: Auto requires cloud credentials while local models are disabled",
+            "billion-token-router: Auto requires cloud credentials while local models are disabled",
         );
     }
     error(
         StatusCode::BAD_REQUEST,
         "local_disabled",
-        "ai-deals: local models are disabled; use Auto with cloud credentials",
+        "billion-token-router: local models are disabled; use Auto with cloud credentials",
     )
 }
 
@@ -978,7 +978,7 @@ async fn chat<U: Upstream>(
         Err(_) => error(
             StatusCode::GATEWAY_TIMEOUT,
             "timeout",
-            "ai-deals: request deadline reached",
+            "billion-token-router: request deadline reached",
         ),
     }
 }
@@ -1059,7 +1059,7 @@ async fn execute<U: Upstream>(
                 return error(
                     status,
                     "outcome_unknown",
-                    "ai-deals: cloud outcome unknown; request not replayed",
+                    "billion-token-router: cloud outcome unknown; request not replayed",
                 );
             }
             Outcome::Failed(cause, detail, bill, seller) => {
@@ -1078,7 +1078,7 @@ async fn execute<U: Upstream>(
     error(
         StatusCode::GATEWAY_TIMEOUT,
         "timeout",
-        "ai-deals: no route completed",
+        "billion-token-router: no route completed",
     )
 }
 
@@ -1102,7 +1102,7 @@ async fn poll_books<U: Upstream>(hub: &Hub<U>, dir: PathBuf, tuning: &Tuning, se
         every.tick().await;
         match heartbeat::poll(&hub.http, &dir, &mut cache, &tuning.surplus).await {
             Ok(beat) => hub.apply(Input::Books(beat)),
-            Err(e) => eprintln!("ai-deals: books unavailable: {e:#}"),
+            Err(e) => eprintln!("billion-token-router: books unavailable: {e:#}"),
         }
         hub.ready.cancel();
     }
@@ -1245,7 +1245,7 @@ pub fn run(dir: PathBuf, addr: &str, no_local: bool) -> anyhow::Result<()> {
             None,
         )?;
         let background = tokio::spawn(background);
-        eprintln!("ai-deals: routing on http://{addr}/v1");
+        eprintln!("billion-token-router: routing on http://{addr}/v1");
         let served = drain.serve(listener, router).await;
         background.abort();
         Ok(served?)

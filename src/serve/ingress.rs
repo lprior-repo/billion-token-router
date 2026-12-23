@@ -99,13 +99,13 @@ pub(super) fn failure(err: BoxError) -> Response {
         return error(
             StatusCode::REQUEST_TIMEOUT,
             "timeout",
-            "ai-deals: upload timed out",
+            "billion-token-router: upload timed out",
         );
     }
     error(
         StatusCode::PAYLOAD_TOO_LARGE,
         "invalid_request_error",
-        "ai-deals: invalid or oversized request body",
+        "billion-token-router: invalid or oversized request body",
     )
 }
 

@@ -1,5 +1,4 @@
 use crate::{Case, Sample, http::Loopback};
-use ai_deals::{heartbeat::now, plan};
 use ai_deals_core::{
     book::{Heartbeat, Market, Speeds},
     core::{Attempt, Core, Effect, Input, Usage},
@@ -8,6 +7,7 @@ use ai_deals_core::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use axum::http::{HeaderMap, HeaderValue, header};
+use billion_token_router::{heartbeat::now, plan};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use serde_json::json;
