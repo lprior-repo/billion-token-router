@@ -47,6 +47,7 @@ dependencies = [
  "arrayvec",
  "bytes",
  "criterion",
+ "foldhash",
  "hashlink",
  "indexmap",
  "memchr",

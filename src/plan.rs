@@ -59,7 +59,9 @@ pub fn arrival(id: RequestId, headers: &HeaderMap, body: &Request<'_>, len: usiz
         root: header_str(headers, "x-ai-deals-root")
             .and_then(|s| SessionId::try_from(s).ok())
             .or_else(|| body.root.clone()),
-        session: session(headers).or_else(|| body.session.clone()),
+        session: session(headers)
+            .or_else(|| body.session.clone())
+            .or_else(|| body.opening()),
         lane: if bearer(headers).is_some() {
             body.lane
         } else {

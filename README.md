@@ -69,6 +69,24 @@ curl http://127.0.0.1:11400/v1/chat/completions \
   -d '{"model":"auto","messages":[{"role":"user","content":"hi"}]}'
 ```
 
+The router keeps each conversation on the seller that already holds its cache. A client that sends no `x-ai-deals-session` header is recognized by the messages before the first reply. Clients that send no `x-ai-deals-root` header share one place in the queue.
+
+### jcode
+
+Add a profile. The command reads your Surplus key from stdin:
+
+```sh
+jcode provider add router --base-url http://127.0.0.1:11400/v1 --model auto \
+  --context-window 131072 --auth bearer --api-key-stdin --overwrite
+```
+
+Then start `jcode --provider-profile router`, or pick the model `router:auto`. jcode refuses to spawn a swarm worker once 32 are active. To run more, raise the limit in `~/.jcode/config.toml`:
+
+```toml
+[agents]
+swarm_max_concurrent_agents = 100
+```
+
 ## Operate
 
 ```sh

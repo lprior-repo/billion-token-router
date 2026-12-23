@@ -9,6 +9,7 @@ avx512 = ["sonic-rs/avx512"]
 [dependencies]
 bytes = "1"
 arrayvec = { version = "0.7", features = ["serde"] }
+foldhash = { version = "0.2", default-features = false }
 hashlink = "0.12.3"
 indexmap = "2"
 memchr = "2.8.4"

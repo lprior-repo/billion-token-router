@@ -28,6 +28,10 @@ fuzz_target!(|data| {
     let Ok(body) = Body::parse(data) else {
         return;
     };
+    let opening = body.opening();
+    let shared = bytes::Bytes::copy_from_slice(data);
+    let shared = Body::parse_shared(&shared).expect("both parsers accept the same bodies");
+    assert_eq!(opening, shared.opening());
     let max_tokens = Tokens::new(500);
     let route = std::sync::Arc::new(cloud_route());
     let mut out = Vec::new();

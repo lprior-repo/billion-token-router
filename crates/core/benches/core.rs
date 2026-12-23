@@ -415,6 +415,24 @@ fn wire_benches(c: &mut Criterion) {
             black_box(out.len())
         });
     });
+    let mut turns = vec![
+        json!({"role":"system","content":"line of a system prompt\n".repeat(1_400)}),
+        json!({"role":"user","content":"worker task"}),
+    ];
+    for _ in 0..100 {
+        turns.push(json!({"role":"assistant","content":"reading"}));
+        turns.push(json!({"role":"tool","content":"y".repeat(2_000)}));
+    }
+    let agent = serde_json::to_vec(&json!({"model":"auto","messages":turns})).unwrap();
+    g.throughput(Throughput::Bytes(agent.len() as u64));
+    g.bench_function("parse_agent_body", |b| {
+        b.iter(|| Body::parse(black_box(&agent)));
+    });
+    g.bench_function("opening_agent_body", |b| {
+        let parsed = Body::parse(&agent).unwrap();
+        assert!(parsed.opening().is_some());
+        b.iter(|| black_box(&parsed).opening());
+    });
     let stream = sse();
     g.throughput(Throughput::Bytes(stream.len() as u64));
     g.bench_function("precommit_until_visible", |b| {

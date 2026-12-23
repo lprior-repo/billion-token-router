@@ -150,6 +150,61 @@ async fn upload(router: &Router, id: usize) -> Result<()> {
     Ok(())
 }
 
+async fn sessions_after(router: &Router, messages: Value, session: Option<&str>) -> Result<u64> {
+    let mut request = Request::post("/v1/chat/completions")
+        .header(header::AUTHORIZATION, "Bearer test-key")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(session) = session {
+        request = request.header("x-ai-deals-session", session);
+    }
+    let body = serde_json::to_vec(&json!({"model": "auto", "messages": messages}))?;
+    serve(router, request.body(Body::from(body))?, 64 * 1024).await?;
+    let request = Request::get("/status.json").body(Body::empty())?;
+    let status: Value = serde_json::from_slice(&serve(router, request, 64 * 1024).await?)?;
+    status
+        .get("sessions")
+        .and_then(Value::as_u64)
+        .context("missing session count")
+}
+
+#[tokio::test(start_paused = true)]
+async fn clients_without_session_ids_get_one_session_per_conversation() -> Result<()> {
+    let at = now();
+    let (router, background, _) = app(
+        std::env::temp_dir(),
+        reqwest::Client::new(),
+        ScriptedUpstream::default(),
+        Tuning {
+            no_local: true,
+            poll: Duration::from_secs(3600),
+            ..Tuning::default()
+        },
+        Some(Heartbeat::new(
+            at,
+            Score::try_from(24.0)?,
+            vec![market("model-a", 50.0, "seller-a", at)?],
+        )),
+    )?;
+    tokio::select! {
+        () = background => bail!("background stopped"),
+        result = async {
+            let first = json!([{"role": "user", "content": "worker 1"}]);
+            let second_turn = json!([
+                {"role": "user", "content": "worker 1"},
+                {"role": "assistant", "content": "done"},
+                {"role": "user", "content": "more"},
+            ]);
+            let other = json!([{"role": "user", "content": "worker 2"}]);
+            ensure!(sessions_after(&router, first, None).await? == 1);
+            ensure!(sessions_after(&router, second_turn.clone(), None).await? == 1);
+            ensure!(sessions_after(&router, other, None).await? == 2);
+            ensure!(sessions_after(&router, second_turn.clone(), Some("named")).await? == 3);
+            ensure!(sessions_after(&router, second_turn, Some("named")).await? == 3);
+            Ok(())
+        } => result,
+    }
+}
+
 fn check_calls(calls: &[Call]) -> Result<()> {
     ensure!(calls.len() == REQUESTS + 1, "one 429 must be retried once");
     let (first, rest) = calls.split_first().context("missing initial attempt")?;

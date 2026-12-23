@@ -3,10 +3,18 @@ use crate::{
     core::{Attempt, Dispatch, Lane, Usage},
     domain::{LOCAL_MODEL, SessionId, Spend, Tokens},
 };
+use arrayvec::ArrayString;
 use bytes::Bytes;
+use foldhash::quality::FixedState;
 use memchr::memchr;
 use serde::{Deserialize, de::IgnoredAny};
-use std::{borrow::Cow, io::Write as _};
+use sonic_rs::JsonValueTrait as _;
+use std::{
+    borrow::Cow,
+    fmt::Write as _,
+    hash::{BuildHasher as _, Hasher as _},
+    io::Write as _,
+};
 
 pub const MAX_BODY: usize = 64 * 1024 * 1024;
 pub const PRECOMMIT_LIMIT: usize = 256 * 1024;
@@ -56,8 +64,9 @@ struct Field<'a> {
 
 #[derive(Debug)]
 enum Raw<'a> {
-    Borrowed(&'a [u8]),
-    Shared(Bytes),
+    Borrowed(&'a str),
+    Shared(&'a str, Bytes),
+    Mended(Bytes),
 }
 
 #[derive(Debug)]
@@ -143,10 +152,10 @@ impl<'a> Body<'a> {
                 |s| s,
                 |raw| match (owner, raw) {
                     (Some(source), Cow::Borrowed(s)) if s.len() >= 4096 => {
-                        Raw::Shared(source.slice_ref(s.as_bytes()))
+                        Raw::Shared(s, source.slice_ref(s.as_bytes()))
                     }
-                    (_, Cow::Borrowed(s)) => Raw::Borrowed(s.as_bytes()),
-                    (_, Cow::Owned(s)) => Raw::Shared(Bytes::from(s)),
+                    (_, Cow::Borrowed(s)) => Raw::Borrowed(s),
+                    (_, Cow::Owned(s)) => Raw::Mended(Bytes::from(s)),
                 },
             ),
             Cow::Owned(bytes) => {
@@ -155,7 +164,7 @@ impl<'a> Body<'a> {
                     &source,
                     |s| Cow::Owned(s.into_owned()),
                     |raw| {
-                        Raw::Shared(match raw {
+                        Raw::Mended(match raw {
                             Cow::Borrowed(s) => source.slice_ref(s.as_bytes()),
                             Cow::Owned(s) => Bytes::from(s),
                         })
@@ -235,6 +244,34 @@ impl<'a> Body<'a> {
         self.shared_len
     }
 
+    /// Identifies a conversation whose client sends no session id. The messages
+    /// before the first reply stay the same on every later turn.
+    pub fn opening(&self) -> Option<SessionId> {
+        let messages = self.shared.iter().rfind(|f| f.key == "messages")?;
+        let raw = match &messages.raw {
+            Raw::Borrowed(raw) | Raw::Shared(raw, _) => raw,
+            Raw::Mended(bytes) => std::str::from_utf8(bytes).ok()?,
+        };
+        let mut hasher = FixedState::default().build_hasher();
+        let mut asked = false;
+        for message in sonic_rs::to_array_iter(raw) {
+            let message = message.ok()?;
+            let role = message.get("role");
+            match role.as_ref().and_then(|role| role.as_str()) {
+                Some("assistant") => break,
+                Some("user") => asked = true,
+                _ => (),
+            }
+            hasher.write(message.as_raw_str().as_bytes());
+        }
+        if !asked {
+            return None;
+        }
+        let mut id = ArrayString::<24>::new();
+        write!(id, "opening-{:016x}", hasher.finish()).ok()?;
+        SessionId::try_from(id.as_str()).ok()
+    }
+
     pub fn render(&self, dispatch: &Dispatch, out: &mut Vec<u8>) {
         out.clear();
         out.reserve(self.shared_len + self.kwargs.len() + 512);
@@ -262,8 +299,8 @@ impl<'a> Body<'a> {
             write_str(out, &field.key);
             out.push(b':');
             match &field.raw {
-                Raw::Borrowed(raw) => out.extend_from_slice(raw),
-                Raw::Shared(bytes) => shared(out, bytes),
+                Raw::Borrowed(raw) => out.extend_from_slice(raw.as_bytes()),
+                Raw::Shared(_, bytes) | Raw::Mended(bytes) => shared(out, bytes),
             }
         }
         out.push(b'}');
@@ -707,6 +744,45 @@ mod tests {
             );
             assert!(local.get("provider").is_none() && local.get("si_route").is_none());
         }
+    }
+
+    #[test]
+    fn a_conversation_without_a_session_id_is_known_by_its_opening() {
+        let opening = |messages: &str| {
+            let json = Bytes::from(format!(r#"{{"model":"auto","messages":{messages}}}"#));
+            Body::parse_shared(&json).unwrap().opening()
+        };
+        let long = "x".repeat(5_000);
+        let start = format!(
+            r#"{{"role":"system","content":"{long}"}},{{"role":"user","content":"worker 1"}}"#
+        );
+        let first = opening(&format!("[{start}]"));
+        assert!(first.is_some());
+        let later = format!(
+            r#"[{start},{{"role":"assistant","content":"ok"}},{{"role":"user","content":"more"}}]"#
+        );
+        assert_eq!(opening(&later), first);
+        assert_ne!(
+            opening(&format!("[{}]", start.replace("worker 1", "worker 2"))),
+            first
+        );
+        for unknown in [
+            "[]",
+            "null",
+            r#""text""#,
+            r#"[{"role":"system","content":"s"}]"#,
+            r#"[{"role":"assistant","content":"hi"},{"role":"user","content":"a"}]"#,
+        ] {
+            assert_eq!(opening(unknown), None, "{unknown}");
+        }
+        assert_eq!(Body::parse(b"{}").unwrap().opening(), None);
+        let mended = r#"{"role":"user","content":"\ud800"}"#;
+        let first = opening(&format!("[{mended}]"));
+        assert!(first.is_some());
+        assert_eq!(
+            opening(&format!(r#"[{mended},{{"role":"assistant"}}]"#)),
+            first
+        );
     }
 
     #[test]

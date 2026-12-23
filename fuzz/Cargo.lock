@@ -22,7 +22,9 @@ version = "0.2.0"
 dependencies = [
  "arrayvec",
  "bytes",
+ "foldhash",
  "hashlink",
+ "indexmap",
  "memchr",
  "serde",
  "serde_json",
@@ -36,6 +38,7 @@ version = "0.0.0"
 dependencies = [
  "ai-deals-core",
  "arbitrary",
+ "bytes",
  "libfuzzer-sys",
  "serde",
  "serde_json",
