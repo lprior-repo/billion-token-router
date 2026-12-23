@@ -22,10 +22,14 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{self, IsTerminal},
-    os::unix::{fs::DirBuilderExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
+    time::Duration,
 };
+
+#[cfg(unix)]
+use std::os::unix::{fs::DirBuilderExt, process::CommandExt};
 
 const HOT: [&str; 7] = [
     "deepseek-v4.1-flash-1214",
@@ -37,6 +41,7 @@ const HOT: [&str; 7] = [
     "minimax-m4",
 ];
 type Active = BTreeMap<String, Price>;
+type Updates = tokio::sync::watch::Sender<Arc<benchmark::Benchmarks>>;
 
 #[derive(Serialize, Deserialize)]
 struct Deal {
@@ -120,10 +125,14 @@ impl Scan {
             }
         }
     }
-    async fn run(dir: &Path, previous: &Active) -> Result<Self> {
-        let http = client().timeout(PAGE_TIMEOUT).build()?;
+    async fn run(
+        http: &Client,
+        previous: &Active,
+        cache: benchmark::Benchmarks,
+        updates: Option<&Updates>,
+    ) -> Result<(Self, Option<Arc<benchmark::Benchmarks>>)> {
         let mut scan = Scan::default();
-        scan.collect(&http, previous).await;
+        scan.collect(http, previous).await;
         let keys = scan
             .books
             .iter()
@@ -133,9 +142,14 @@ impl Scan {
             .chain(TARGETS.iter().map(|m| slug(m)))
             .chain(scan.text.iter().map(|m| slug(m)))
             .collect();
-        let bench = benchmark::lookup(&http, dir, keys, &mut scan.snapshot.errors).await?;
+        let (bench, changed) =
+            benchmark::lookup(http, cache, keys, &mut scan.snapshot.errors).await?;
         let local = bench.local_score()?;
-        scan.check_books(&http, &bench).await;
+        let bench = Arc::new(bench);
+        if let Some(tx) = updates {
+            tx.send_replace(Arc::clone(&bench));
+        }
+        scan.check_books(http, &bench).await;
         for (id, quote) in std::mem::take(&mut scan.quotes) {
             if let Some((provider, model)) = id.split_once('/')
                 && let Some(source) = billion_token_router::source(model)
@@ -164,7 +178,7 @@ impl Scan {
             }
         }
         scan.snapshot.checked = Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
-        Ok(scan)
+        Ok((scan, changed.then_some(bench)))
     }
     fn notify(&self, dir: &Path, previous: Active) -> Result<()> {
         save(dir, "offers.json", &self.snapshot)?;
@@ -180,15 +194,10 @@ impl Scan {
             .collect();
         if !lines.is_empty() {
             lines.push("Run billion-token-router --status for access details.".into());
-            let ok = Command::new("notify-send")
-                .args([
-                    "--app-name=Billion Token Router",
-                    "--expire-time=20000",
-                    &format!("AA ≥ {FLOOR} · up to 2¢/M output"),
-                    &lines.join("\n"),
-                ])
-                .status()?;
-            ensure!(ok.success(), "notification not delivered");
+            desktop_notify(
+                &format!("AA ≥ {FLOOR} · up to 2¢/M output"),
+                &lines.join("\n"),
+            )?;
         }
         save(dir, "notified.json", &active)
     }
@@ -318,9 +327,14 @@ impl Snapshot {
             bail!("set {key} for this provider; no request sent");
         }
         let (source, _) = id.split_once('/').context("expected provider/model")?;
-        let output = Command::new("omp")
-            .args(["models", source, "--json"])
-            .output()?;
+        let mut catalog = Command::new("omp");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            catalog.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = catalog.args(["models", source, "--json"]).output()?;
         ensure!(output.status.success(), "OMP catalog unavailable");
         let catalog: Value = serde_json::from_slice(&output.stdout)?;
         let entry = catalog_entry(&catalog, id)?;
@@ -331,19 +345,108 @@ impl Snapshot {
                 io::stdin().is_terminal() && io::stdout().is_terminal(),
                 "--use requires a terminal; try --check"
             );
-            return Err(Command::new("omp").args(args).exec().into());
+            return Err(exec_omp(&args).into());
         }
         Ok(())
     }
 }
+fn desktop_notify(title: &str, body: &str) -> Result<()> {
+    notify_rust::Notification::new()
+        .appname("Billion Token Router")
+        .summary(title)
+        .body(body)
+        .timeout(Duration::from_secs(20))
+        .show()
+        .map_err(|error| anyhow::anyhow!("desktop notification: {error}"))?;
+    Ok(())
+}
+
+async fn scan_once(
+    http: &Client,
+    dir: &Path,
+    notify: bool,
+    updates: Option<&Updates>,
+) -> Result<Snapshot> {
+    let lock = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join("scan.lock"))
+        .await?
+        .into_std()
+        .await;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) => {
+                tokio::time::sleep(Duration::from_millis(250)).await
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+    let dir = dir.to_owned();
+    let (dir, previous, cache) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let previous = load(&dir, "notified.json")?;
+        let cache = load(&dir, "benchmarks.json")?;
+        Ok((dir, previous, cache))
+    })
+    .await??;
+    let (scan, changed) = Scan::run(http, &previous, cache, updates).await?;
+    if updates.is_none() {
+        scan.snapshot.display();
+    }
+    tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        if let Some(scores) = changed {
+            save(&dir, "benchmarks.json", scores.as_ref())?;
+        }
+        if notify {
+            scan.notify(&dir, previous)?;
+        }
+        Ok(scan.snapshot)
+    })
+    .await?
+}
+
+async fn scan_loop(http: Client, dir: PathBuf, updates: Updates) {
+    let mut ticks = tokio::time::interval(Duration::from_secs(300));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticks.tick().await;
+        match scan_once(&http, &dir, true, Some(&updates)).await {
+            Ok(snapshot) => {
+                for warning in snapshot.errors {
+                    eprintln!("billion-token-router: scan: {warning}");
+                }
+            }
+            Err(e) => eprintln!("billion-token-router: scan failed: {e:#}"),
+        }
+    }
+}
+fn exec_omp(args: &[String]) -> io::Error {
+    #[cfg(unix)]
+    return Command::new("omp").args(args).exec();
+    #[cfg(not(unix))]
+    match Command::new("omp").args(args).status() {
+        Ok(status) => io::Error::other(format!("omp exited with {status}")),
+        Err(error) => error,
+    }
+}
 fn state_dir() -> Result<PathBuf> {
-    let dir = dirs::state_dir()
+    #[cfg(any(windows, target_os = "macos"))]
+    let base = dirs::data_dir();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = dirs::state_dir();
+    let dir = base
         .context("missing state directory")?
         .join("billion-token-router");
+    #[cfg(unix)]
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&dir)?;
+    #[cfg(not(unix))]
+    fs::DirBuilder::new().recursive(true).create(&dir)?;
     Ok(dir)
 }
 fn cli() -> clap::Command {
@@ -371,7 +474,19 @@ fn main() -> Result<()> {
             .build()
     };
     if args.get_flag("serve") {
-        return serve::run(dir, serve::ADDR, args.get_flag("no-local"));
+        let scores = load(&dir, "benchmarks.json")?;
+        let (updates, live) = tokio::sync::watch::channel(Arc::new(scores));
+        let http = client().build()?;
+        return tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(serve::run(
+                serve::ADDR,
+                args.get_flag("no-local"),
+                http.clone(),
+                live,
+                scan_loop(http, dir, updates),
+            ));
     }
     let metrics = args.get_flag("metrics");
     if metrics || args.get_flag("route") {
@@ -390,27 +505,16 @@ fn main() -> Result<()> {
         snapshot.display();
         return Ok(());
     }
-    let lock = fs::File::options()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(dir.join("scan.lock"))?;
-    lock.lock()?;
-    let previous: Active = load(&dir, "notified.json")?;
-    let scan = runtime()?.block_on(Scan::run(&dir, &previous))?;
-    scan.snapshot.display();
-    if args.get_flag("notify") {
-        scan.notify(&dir, previous)?;
-    }
-    drop(lock);
+    let http = client().timeout(PAGE_TIMEOUT).build()?;
+    let snapshot = runtime()?.block_on(scan_once(&http, &dir, args.get_flag("notify"), None))?;
     if let Some(id) = args.get_one::<String>("check") {
-        return scan.snapshot.launch(id, false);
+        return snapshot.launch(id, false);
     }
     if let Some(id) = args.get_one::<String>("use") {
-        return scan.snapshot.launch(id, true);
+        return snapshot.launch(id, true);
     }
     ensure!(
-        scan.snapshot.errors.is_empty(),
+        snapshot.errors.is_empty(),
         "partial scan; see warnings above"
     );
     Ok(())

@@ -56,10 +56,7 @@ fn fixture() -> anyhow::Result<Shell<Counted>> {
         vec![market],
     )));
     hub.ready.cancel();
-    hub.with(|l| {
-        l.feedback
-            .limited(&hub.limiter, Some(Duration::from_secs(5)), 429)
-    });
+    hub.with(|l| l.feedback.limited(Some(Duration::from_secs(5)), 429));
     Ok(Shell {
         uploads: ingress::uploads_with(&hub.limits),
         hub,

@@ -10,28 +10,56 @@ A **2-cent** router for [Surplus AI](https://www.surplusintelligence.ai). It tar
 
 It serves an OpenAI-compatible API on `http://127.0.0.1:11400/v1`. The model `auto` picks the best deal. The binary and services are named `billion-token-router`; the OMP provider is `ai-deals`.
 
+- **Apple silicon, Intel Mac, Windows x64, and Linux x64** are supported. The router hot path uses the same async Rust implementation across platforms.
 - **Surplus AI only.** Your prompts go nowhere else.
 - **2 cents is a target, not a guarantee.** Surplus picks the seller, limited only by a minimum-discount filter. Input tokens are billed at the seller's own price, which isn't capped. Check your real spend in your Surplus account.
 - A model is used only if its max-effort [Artificial Analysis](https://artificialanalysis.ai) score beats the baseline, a local Qwen model.
 
 ## Requirements
 
-- Linux with systemd user services
-- A current stable Rust toolchain, a C compiler and CMake
-- A Surplus AI API key
-- `notify-send` (libnotify), for desktop deal alerts
+- A Surplus AI API key for inference.
+- Linux x64: systemd user services and a desktop notification service on the session bus.
+- Apple silicon or Intel macOS: launchd and Notification Center.
+- Windows 10/11 x64: PowerShell, Windows Script Host and Task Scheduler.
 
 ## Install
 
+The installers download the latest GitHub release and verify its SHA-256 checksum before replacing the binary. Set `BTR_VERSION` to select a release tag. A failed download or checksum check stops the install without switching to a source build.
+
+### Linux and macOS
+
 ```sh
-git clone git@gitlab.com:blueberrychickens/billion-token-router.git
+git clone https://github.com/lprior-repo/billion-token-router.git
 cd billion-token-router
 make install
 ```
 
-This builds `~/.local/bin/billion-token-router`, starts the router and enables `billion-token-router-scan.timer`, which fetches model scores every five minutes. Without scores from the last 7 days, the router routes nothing. The first fetch runs during the install, and the router picks it up within 30 s.
+`make install-macos` runs the same installer. It installs `~/.local/bin/billion-token-router` and starts one user service. On macOS, stop it with `launchctl bootout gui/$(id -u)/com.surplus.billion-token-router`.
 
-The scan also reads other sites' public price lists for deal alerts, but sends them no prompts.
+### Windows
+
+From the repository root in PowerShell:
+
+```powershell
+.\scripts\install-windows.ps1
+```
+
+The installer puts the CLI in `%USERPROFILE%\.local\bin` and starts one hidden logon task. To stop and remove it:
+
+```powershell
+Stop-ScheduledTask BillionTokenRouter
+Unregister-ScheduledTask BillionTokenRouter -Confirm:$false
+```
+
+### Building from source
+
+Use `make install SOURCE=1` or `.\scripts\install-windows.ps1 -FromSource` to build the checked-out code instead. This requires stable Rust and a native compiler, not CMake. On Linux, install the OpenSSL development package and pkg-config. Subsequent builds reuse Cargo's release cache.
+
+### Scans and alerts
+
+`--serve` scans at startup and every five minutes. New scores trigger a live market refresh immediately. The router still checks market prices every 30 seconds and rejects scores older than seven days. Public price lists used for alerts receive no prompts.
+
+Use `billion-token-router --status` to read the last saved scan, or `billion-token-router --notify` for a manual scan with native desktop alerts. Upgrades remove the old scheduled scan.
 
 ## Use with OMP
 
@@ -93,8 +121,8 @@ swarm_max_concurrent_agents = 100
 
 ```sh
 curl http://127.0.0.1:11400/status        # current plan and estimated spend
-journalctl --user -u billion-token-router -f   # logs
-git pull && make install                  # update
-systemctl --user disable --now billion-token-router.service billion-token-router-scan.timer    # stop
+journalctl --user -u billion-token-router -f   # Linux logs
+make install                              # latest Linux release
+systemctl --user disable --now billion-token-router.service    # Linux stop
 loginctl enable-linger                    # optional: keep running after you log out
 ```
