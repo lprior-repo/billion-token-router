@@ -20,11 +20,11 @@ jobs:
           - target: x86_64-apple-darwin
             runner: macos-15-intel
           - target: aarch64-apple-darwin
-            runner: macos-15
+            runner: macos-15-intel
           - target: x86_64-pc-windows-msvc
             runner: windows-2025
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - shell: bash
@@ -36,10 +36,16 @@ jobs:
           ext=''
           if [[ "$TARGET" == *windows* ]]; then ext=.exe; fi
           bin="target/$TARGET/release/billion-token-router$ext"
-          "$bin" --help
+          if [[ "$TARGET" == aarch64-apple-darwin ]]; then
+            lipo "$bin" -verify_arch arm64
+            codesign --force --sign - "$bin"
+            codesign --verify --strict "$bin"
+          else
+            "$bin" --help
+          fi
           mkdir dist
           cp "$bin" "dist/billion-token-router-$TARGET$ext"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
           path: dist/*
@@ -53,7 +59,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
