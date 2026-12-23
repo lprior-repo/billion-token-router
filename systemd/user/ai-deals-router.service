@@ -4,7 +4,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/ai-deals --serve
+ExecStart=%h/.local/bin/ai-deals --serve --no-local
 Restart=on-failure
 RestartSec=2
 # Allow active streams and queued local work to drain on a planned restart.
