@@ -1,18 +1,11 @@
-use crate::{
-    load,
-    net::{SCAN_CONCURRENCY, get},
-    save,
-};
+use crate::net::{SCAN_CONCURRENCY, get};
 use anyhow::{Context, Result, ensure};
 use chrono::Utc;
 use futures_util::{StreamExt, stream};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{FLOOR, FREE_GLM, LUNA, OCTOBER};
 use ai_deals_core::domain::{LOCAL_MODEL, ModelId, Score as DomainScore};
@@ -308,11 +301,10 @@ async fn refresh(http: &Client, now: f64) -> Result<Benchmarks> {
 
 pub async fn lookup(
     http: &Client,
-    dir: &Path,
+    mut cache: Benchmarks,
     wanted: BTreeSet<String>,
     errors: &mut Vec<String>,
-) -> Result<Benchmarks> {
-    let mut cache: Benchmarks = load(dir, "benchmarks.json")?;
+) -> Result<(Benchmarks, bool)> {
     let now = Utc::now().timestamp_millis() as f64 / 1000.0;
     let mut changed = false;
     if stale(now, cache.updated) {
@@ -342,10 +334,7 @@ pub async fn lookup(
     changed |= merged;
     changed |= backfill(&mut cache);
     errors.extend(failed);
-    if changed {
-        save(dir, "benchmarks.json", &cache)?;
-    }
-    Ok(cache)
+    Ok((cache, changed))
 }
 
 #[cfg(test)]

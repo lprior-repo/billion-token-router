@@ -114,7 +114,16 @@ pub async fn poll(
         .await
         .context("reading benchmarks")?;
     ensure!(raw.len() <= MAX_PAGE, "oversized benchmarks");
-    let scores: Benchmarks = serde_json::from_slice(&raw)?;
+    let scores = serde_json::from_slice(&raw)?;
+    with_scores(http, &scores, cache, base).await
+}
+
+pub(crate) async fn with_scores(
+    http: &reqwest::Client,
+    scores: &Benchmarks,
+    cache: &mut SpeedCache,
+    base: &str,
+) -> Result<Heartbeat> {
     let at = now();
     ensure!(
         scores.recent(at.get()),
@@ -132,7 +141,7 @@ pub async fn poll(
         }
     };
     let models = candidates(&catalog);
-    let wanted = wanted_targets(&scores, local, models.iter().copied());
+    let wanted = wanted_targets(scores, local, models.iter().copied());
     let models = wanted.iter().map(|(m, _)| m.as_str()).collect();
     cache.refresh(http, at, base, &models).await;
     let empty = Speeds::new();

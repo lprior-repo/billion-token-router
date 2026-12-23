@@ -10,43 +10,51 @@ use axum::{
     response::Response,
 };
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
-use ratewise::{Limits, RateLimiter};
 use serde::Serialize;
 use std::fmt::Write as _;
 use std::time::Duration;
 use tokio::{sync::Notify, time::Instant};
 
-const HOST: &str = "surplus";
-const STARTS_PER_SECOND: f64 = 20.0;
-
-pub(super) fn limiter(limits: &super::Limits) -> Result<RateLimiter, ratewise::InvalidLimits> {
-    Ok(RateLimiter::adaptive(Limits::new(
-        limits.starts_per_second,
-        limits.pacing_burst.max(1),
-    )?))
-}
-
 pub(super) struct Feedback {
     epoch: Instant,
     policy: Pacing,
     starts_per_second: f64,
+    rate: f64,
+    successes: u8,
+    burst: f64,
+    tokens: f64,
+    refilled: Instant,
     backoff: Option<ExponentialBackoff>,
 }
 
-impl Default for Feedback {
-    fn default() -> Self {
-        Self::with_rate(STARTS_PER_SECOND)
-    }
-}
-
 impl Feedback {
-    pub(super) fn with_rate(starts_per_second: f64) -> Self {
+    pub(super) fn new(limits: &super::Limits) -> Self {
+        let epoch = Instant::now();
+        let burst = f64::from(limits.pacing_burst);
         Self {
-            epoch: Instant::now(),
+            epoch,
             policy: Pacing::default(),
-            starts_per_second,
+            starts_per_second: limits.starts_per_second,
+            rate: limits.starts_per_second,
+            successes: 0,
+            burst,
+            tokens: burst,
+            refilled: epoch,
             backoff: None,
         }
+    }
+
+    fn refill(&mut self) {
+        let now = Instant::now();
+        self.tokens =
+            (self.tokens + (now - self.refilled).as_secs_f64() * self.rate).min(self.burst);
+        self.refilled = now;
+    }
+
+    fn reserve(&mut self) -> Duration {
+        self.refill();
+        self.tokens -= 1.0;
+        Duration::from_secs_f64((-self.tokens / self.rate).max(0.0))
     }
 }
 
@@ -79,7 +87,7 @@ impl Feedback {
         Duration::from_millis(self.policy.wait_ms(self.at()))
     }
 
-    pub(super) fn limited(&mut self, limiter: &RateLimiter, hint: Option<Duration>, status: u16) {
+    pub(super) fn limited(&mut self, hint: Option<Duration>, status: u16) {
         let at = self.at();
         let backoff_ms = if self.policy.cooldown_ms(at) == 0 {
             let delays = self.backoff.get_or_insert_with(|| {
@@ -101,19 +109,29 @@ impl Feedback {
         let (policy, decision) = self.policy.transition(at, signal);
         self.policy = policy;
         if decision == Decision::SlowDown {
-            limiter.record_slow_down(HOST);
+            self.refill();
+            self.rate = (self.rate / 2.0).max(self.starts_per_second / 10.0);
+            self.successes = 0;
         }
     }
 
-    pub(super) fn committed(&mut self, limiter: &RateLimiter) {
-        if self.remaining().is_zero() {
-            self.backoff = None;
-            limiter.record_ok(HOST);
+    pub(super) fn committed(&mut self) {
+        if !self.remaining().is_zero() {
+            return;
+        }
+        self.backoff = None;
+        if self.rate < self.starts_per_second {
+            self.successes += 1;
+            if self.successes == 10 {
+                self.refill();
+                self.rate = (self.rate + self.starts_per_second / 10.0).min(self.starts_per_second);
+                self.successes = 0;
+            }
         }
     }
 
-    pub(super) fn metrics(&self, limiter: &RateLimiter) -> Metrics {
-        let rate = limiter.current_rate(HOST);
+    pub(super) fn metrics(&self) -> Metrics {
+        let rate = self.rate;
         let cooldown_ms = self.policy.cooldown_ms(self.at());
         let (responses_429, cooldowns) = self.policy.counts();
         Metrics {
@@ -144,7 +162,7 @@ impl<U> Hub<U> {
             }
         };
         self.with(|l| {
-            let spacing_ms = spacing(self.limiter.current_rate(HOST));
+            let spacing_ms = spacing(l.feedback.rate);
             let feedback = &mut l.feedback;
             let (policy, decision) = feedback
                 .policy
@@ -184,7 +202,7 @@ impl<U> Hub<U> {
             || (status == StatusCode::SERVICE_UNAVAILABLE && hint.is_some())
         {
             self.with(|l| {
-                l.feedback.limited(&self.limiter, hint, status.as_u16());
+                l.feedback.limited(hint, status.as_u16());
                 let delay = l.feedback.remaining().as_millis().min(i64::MAX as u128) as i64;
                 l.core.pause_cloud(self.at(), delay, &mut l.effects);
                 l.flush();
@@ -209,7 +227,7 @@ impl<U> Hub<U> {
     pub(super) fn snapshot(&self, at: ai_deals_core::domain::Millis) -> Snapshot {
         self.with(|l| Snapshot {
             router: l.core.status(at),
-            rate_limit: l.feedback.metrics(&self.limiter),
+            rate_limit: l.feedback.metrics(),
             draining: self.drain.is_draining(),
         })
     }
@@ -256,7 +274,10 @@ pub(super) async fn run<U>(hub: &Hub<U>, demand: &Notify) {
                 tokio::time::sleep(pause.min(Duration::from_secs(60))).await;
                 continue;
             }
-            hub.limiter.acquire(HOST).await;
+            let delay = hub.with(|l| l.feedback.reserve());
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             let more = hub.with(|l| {
                 if !l.feedback.wait().is_zero() {
                     return true;
@@ -281,26 +302,25 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn clustered_limits_extend_the_pause_once_then_successes_restore_capacity()
     -> anyhow::Result<()> {
-        let limiter = limiter(&crate::serve::Limits::default())?;
-        let mut f = Feedback::default();
-        f.limited(&limiter, Some(Duration::from_secs(2)), 429);
+        let mut f = Feedback::new(&crate::serve::Limits::default());
+        f.limited(Some(Duration::from_secs(2)), 429);
         assert!(f.remaining() >= Duration::from_secs(2));
         for _ in 0..199 {
-            f.limited(&limiter, None, 429);
-            f.committed(&limiter);
+            f.limited(None, 429);
+            f.committed();
         }
-        f.limited(&limiter, Some(Duration::from_secs(12)), 503);
-        let metrics = f.metrics(&limiter);
+        f.limited(Some(Duration::from_secs(12)), 503);
+        let metrics = f.metrics();
         assert_eq!(metrics.responses_429, 200);
         assert_eq!(metrics.cooldowns, 1);
         assert_eq!(metrics.starts_per_second, 10.0);
         assert_eq!(metrics.cooldown_ms, 12_000);
         tokio::time::advance(f.remaining()).await;
-        assert!(f.metrics(&limiter).recovering);
+        assert!(f.metrics().recovering);
         for _ in 0..50 {
-            f.committed(&limiter);
+            f.committed();
         }
-        let metrics = f.metrics(&limiter);
+        let metrics = f.metrics();
         assert_eq!(metrics.starts_per_second, 20.0);
         assert!(!metrics.recovering);
         Ok(())
@@ -309,16 +329,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn missing_hints_back_off_across_waves_and_zero_is_not_a_free_retry() -> anyhow::Result<()>
     {
-        let limiter = limiter(&crate::serve::Limits::default())?;
-        let mut f = Feedback::default();
+        let mut f = Feedback::new(&crate::serve::Limits::default());
         for base in [1, 2, 4] {
-            f.limited(&limiter, None, 429);
+            f.limited(None, 429);
             assert!(f.remaining() >= Duration::from_secs(base));
             assert!(f.remaining() <= Duration::from_secs(base * 2));
             tokio::time::advance(f.remaining()).await;
         }
-        f.committed(&limiter);
-        f.limited(&limiter, Some(Duration::ZERO), 429);
+        f.committed();
+        f.limited(Some(Duration::ZERO), 429);
         assert!((Duration::from_secs(1)..=Duration::from_secs(2)).contains(&f.remaining()));
         Ok(())
     }

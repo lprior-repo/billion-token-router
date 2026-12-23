@@ -17,50 +17,49 @@ It serves an OpenAI-compatible API on `http://127.0.0.1:11400/v1`. The model `au
 
 ## Requirements
 
-- A current stable Rust toolchain, a C compiler and CMake
-- A Surplus AI API key
-- Linux: systemd user services; `notify-send` (libnotify) for desktop deal alerts
-- macOS: `launchd` (built in); `osascript` notifications (built in)
-- Windows 10/11: PowerShell and Task Scheduler (built in); PowerShell toast notifications
+- A Surplus AI API key for inference.
+- Linux x64: systemd user services and a desktop notification service on the session bus.
+- Apple silicon or Intel macOS: launchd and Notification Center.
+- Windows 10/11 x64: PowerShell, Windows Script Host and Task Scheduler.
 
 ## Install
 
-### Linux
+The installers download the latest GitHub release and verify its SHA-256 checksum before replacing the binary. Set `BTR_VERSION` to select a release tag. A failed download or checksum check stops the install without switching to a source build.
+
+### Linux and macOS
 
 ```sh
-git clone https://gitlab.com/blueberrychickens/billion-token-router.git
+git clone https://github.com/lprior-repo/billion-token-router.git
 cd billion-token-router
 make install
 ```
 
-This builds `~/.local/bin/billion-token-router`, starts the router and enables `billion-token-router-scan.timer`, which fetches model scores every five minutes. Without scores from the last 7 days, the router routes nothing. The first fetch runs during the install, and the router picks it up within 30 s.
-
-### macOS
-
-```sh
-git clone https://gitlab.com/blueberrychickens/billion-token-router.git
-cd billion-token-router
-make install-macos
-```
-
-This installs the binary to `~/.local/bin`, starts it at login using a per-user LaunchAgent, and serves the API on `127.0.0.1:11400`. A second LaunchAgent runs `billion-token-router --notify` at login and every five minutes to refresh benchmark scores and deal snapshots, so a clean install can route as soon as fresh scores are fetched. Use `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.surplus.billion-token-router.plist` to stop the router, and `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.surplus.billion-token-router-scan.plist` to stop the scheduled scan.
+`make install-macos` runs the same installer. It installs `~/.local/bin/billion-token-router` and starts one user service. On macOS, stop it with `launchctl bootout gui/$(id -u)/com.surplus.billion-token-router`.
 
 ### Windows
 
-In PowerShell from the repository root:
+From the repository root in PowerShell:
 
 ```powershell
 .\scripts\install-windows.ps1
 ```
 
-This installs the binary under `%USERPROFILE%\.local\bin`, runs the router at logon, and refreshes scores every five minutes through Task Scheduler. API is `http://127.0.0.1:11400/v1`. Stop/remove the scheduled tasks with:
+The installer puts the CLI in `%USERPROFILE%\.local\bin` and starts one hidden logon task. To stop and remove it:
 
 ```powershell
-Stop-ScheduledTask BillionTokenRouter, BillionTokenRouterScan
-Unregister-ScheduledTask BillionTokenRouter, BillionTokenRouterScan -Confirm:$false
+Stop-ScheduledTask BillionTokenRouter
+Unregister-ScheduledTask BillionTokenRouter -Confirm:$false
 ```
 
-The scan also reads other sites' public price lists for deal alerts, but sends them no prompts.
+### Building from source
+
+Use `make install SOURCE=1` or `.\scripts\install-windows.ps1 -FromSource` to build the checked-out code instead. This requires stable Rust and a native compiler, not CMake. On Linux, install the OpenSSL development package and pkg-config. Subsequent builds reuse Cargo's release cache.
+
+### Scans and alerts
+
+`--serve` scans at startup and every five minutes. New scores trigger a live market refresh immediately. The router still checks market prices every 30 seconds and rejects scores older than seven days. Public price lists used for alerts receive no prompts.
+
+Use `billion-token-router --status` to read the last saved scan, or `billion-token-router --notify` for a manual scan with native desktop alerts. Upgrades remove the old scheduled scan.
 
 ## Use with OMP
 
@@ -123,7 +122,7 @@ swarm_max_concurrent_agents = 100
 ```sh
 curl http://127.0.0.1:11400/status        # current plan and estimated spend
 journalctl --user -u billion-token-router -f   # Linux logs
-git pull && make install                  # Linux update
-systemctl --user disable --now billion-token-router.service billion-token-router-scan.timer    # Linux stop
+make install                              # latest Linux release
+systemctl --user disable --now billion-token-router.service    # Linux stop
 loginctl enable-linger                    # optional: keep running after you log out
 ```

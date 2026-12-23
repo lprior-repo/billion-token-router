@@ -26,10 +26,10 @@ httpdate = "1"
 http-body = "1"
 memchr = "2.8.4"
 mimalloc = "0.1.52"
+notify-rust = "4.19"
 parking_lot = "0.12.5"
 prometheus-client = "0.26"
-ratewise = "0.1.0"
-reqwest = { version = "0.13", features = ["stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "charset", "system-proxy", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
 sonic-rs = "0.5.12"

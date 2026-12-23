@@ -1,9 +1,0 @@
-[Unit]
-Description=Check AI output deals and refresh intelligence scores
-
-[Service]
-Type=oneshot
-ExecStart=%h/.local/bin/billion-token-router --notify
-TimeoutStartSec=120
-UMask=0077
-NoNewPrivileges=yes

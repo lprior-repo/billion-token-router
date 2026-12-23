@@ -10,8 +10,8 @@ mod grants;
 mod ingress;
 pub mod retry;
 mod telemetry;
+use crate::benchmark::Benchmarks;
 use crate::heartbeat::{self, SpeedCache, now};
-use crate::net::client;
 use crate::plan::{self, Tuning};
 use ai_deals_core::{
     book::Heartbeat,
@@ -40,7 +40,7 @@ use std::{
     sync::{Arc, atomic::AtomicU64},
     time::Duration,
 };
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -58,7 +58,6 @@ struct Limits {
     pub cloud_cap: usize,
     /// Cloud starts per second (production: 20).
     pub starts_per_second: f64,
-    /// RateLimiter burst size for cloud starts (production: 1).
     pub pacing_burst: u32,
     /// Concurrent request-body uploads (production: 32).
     pub max_uploads: usize,
@@ -166,7 +165,6 @@ struct Ledger {
 struct Hub<U> {
     limits: Limits,
     ledger: Mutex<Ledger>,
-    limiter: ratewise::RateLimiter,
     diagnostics: telemetry::Diagnostics,
     upstream: U,
     http: reqwest::Client,
@@ -690,7 +688,7 @@ fn respond<U: Upstream>(
     let cloud = matches!(dispatch.attempt, Attempt::Cloud(_));
     lease.hub.with(|l| {
         if cloud {
-            l.feedback.committed(&lease.hub.limiter);
+            l.feedback.committed();
         }
         l.step(lease.hub.at(), Input::Committed { id, seller });
     });
@@ -953,7 +951,12 @@ async fn models<U: Upstream>(State(shell): State<Shell<U>>) -> Response {
     axum::Json(serde_json::json!({"object":"list","data":data})).into_response()
 }
 
-async fn poll_books<U: Upstream>(hub: &Hub<U>, dir: PathBuf, tuning: &Tuning, seeded: bool) {
+enum Scores {
+    Disk(PathBuf),
+    Live(watch::Receiver<Arc<Benchmarks>>),
+}
+
+async fn poll_books<U: Upstream>(hub: &Hub<U>, mut scores: Scores, tuning: &Tuning, seeded: bool) {
     let mut cache = SpeedCache::default();
     let start = tokio::time::Instant::now();
     let mut every = tokio::time::interval_at(
@@ -962,8 +965,32 @@ async fn poll_books<U: Upstream>(hub: &Hub<U>, dir: PathBuf, tuning: &Tuning, se
     );
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        every.tick().await;
-        match heartbeat::poll(&hub.http, &dir, &mut cache, &tuning.surplus).await {
+        let result = match &mut scores {
+            Scores::Disk(dir) => {
+                every.tick().await;
+                heartbeat::poll(&hub.http, dir, &mut cache, &tuning.surplus).await
+            }
+            Scores::Live(rx) => {
+                tokio::select! {
+                    _ = every.tick() => (),
+                    changed = rx.changed() => {
+                        if changed.is_err() { return; }
+                        every.reset();
+                    }
+                }
+                let snapshot = Arc::clone(&rx.borrow_and_update());
+                tokio::select! {
+                    biased;
+                    changed = rx.changed() => {
+                        if changed.is_err() { return; }
+                        every.reset_immediately();
+                        continue;
+                    }
+                    beat = heartbeat::with_scores(&hub.http, &snapshot, &mut cache, &tuning.surplus) => beat,
+                }
+            }
+        };
+        match result {
             Ok(beat) => hub.apply(Input::Books(beat)),
             Err(e) => eprintln!("billion-token-router: books unavailable: {e:#}"),
         }
@@ -998,16 +1025,14 @@ fn new_hub_limited<U>(
     no_local: bool,
     limits: Limits,
 ) -> anyhow::Result<Arc<Hub<U>>> {
-    let limiter = cloud::limiter(&limits)?;
     let core = Core::paced(no_local).with_cloud_cap(limits.cloud_cap);
-    let feedback = cloud::Feedback::with_rate(limits.starts_per_second);
+    let feedback = cloud::Feedback::new(&limits);
     Ok(Arc::new(Hub {
         limits,
         drain: Drain::new(),
         ready: CancellationToken::new(),
         epoch: now(),
         boot: Instant::now(),
-        limiter,
         diagnostics: telemetry::Diagnostics::default(),
         ledger: Mutex::new(Ledger {
             core,
@@ -1031,7 +1056,14 @@ pub fn app<U: Upstream>(
     tuning: Tuning,
     books: Option<Heartbeat>,
 ) -> anyhow::Result<(Router, impl Future<Output = ()>, Drain)> {
-    build_app(dir, http, upstream, tuning, books, Limits::default())
+    build_app(
+        Scores::Disk(dir),
+        http,
+        upstream,
+        tuning,
+        books,
+        Limits::default(),
+    )
 }
 
 /// Same surface as [`app`], but with the opt-in benchmark ceilings from
@@ -1043,11 +1075,18 @@ pub fn benchmark_app<U: Upstream>(
     tuning: Tuning,
     books: Option<Heartbeat>,
 ) -> anyhow::Result<(Router, impl Future<Output = ()>, Drain)> {
-    build_app(dir, http, upstream, tuning, books, Limits::benchmark())
+    build_app(
+        Scores::Disk(dir),
+        http,
+        upstream,
+        tuning,
+        books,
+        Limits::benchmark(),
+    )
 }
 
 fn build_app<U: Upstream>(
-    dir: PathBuf,
+    scores: Scores,
     http: reqwest::Client,
     upstream: U,
     tuning: Tuning,
@@ -1068,7 +1107,7 @@ fn build_app<U: Upstream>(
         let tuning = Arc::clone(&tuning);
         async move {
             tokio::join!(
-                poll_books(&hub, dir, &tuning, seeded),
+                poll_books(&hub, scores, &tuning, seeded),
                 tick(&hub, &tuning, &rearm),
                 cloud::run(&hub, &demand)
             );
@@ -1100,29 +1139,33 @@ fn build_app<U: Upstream>(
     Ok((router, background, drain))
 }
 
-pub fn run(dir: PathBuf, addr: &str, no_local: bool) -> anyhow::Result<()> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind(addr).await?;
-        let http = client().build()?;
-        let (router, background, drain) = app(
-            dir,
-            http.clone(),
-            ReqwestUpstream(http),
-            Tuning {
-                no_local,
-                ..Tuning::default()
-            },
-            None,
-        )?;
-        let background = tokio::spawn(background);
-        eprintln!("billion-token-router: routing on http://{addr}/v1");
-        let served = drain.serve(listener, router).await;
-        background.abort();
-        Ok(served?)
-    })
+pub async fn run<F: Future<Output = ()>>(
+    addr: &str,
+    no_local: bool,
+    http: reqwest::Client,
+    scores: watch::Receiver<Arc<Benchmarks>>,
+    scanner: F,
+) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let (router, background, drain) = build_app(
+        Scores::Live(scores),
+        http.clone(),
+        ReqwestUpstream(http),
+        Tuning {
+            no_local,
+            ..Tuning::default()
+        },
+        None,
+        Limits::default(),
+    )?;
+    let background = tokio::spawn(background);
+    eprintln!("billion-token-router: routing on http://{addr}/v1");
+    let served = tokio::select! {
+        result = drain.serve(listener, router) => result,
+        () = scanner => Err(io::Error::other("scanner stopped unexpectedly")),
+    };
+    background.abort();
+    Ok(served?)
 }
 
 #[cfg(test)]
@@ -1132,6 +1175,43 @@ mod tests {
         book::{Pick, Route},
         domain::{Floor, Gpu, Micro, ModelId, Score, SellerId},
     };
+
+    #[tokio::test]
+    async fn fresh_scores_reach_routing_before_the_next_market_tick() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let tuning = Tuning {
+            surplus: format!("http://{}", listener.local_addr()?),
+            poll: Duration::from_secs(300),
+            ..Tuning::default()
+        };
+        let catalog = Router::new().route("/api/markets", get(async || r#"{"markets":[]}"#));
+        let http = crate::net::client().no_proxy().build()?;
+        let hub = new_hub_limited(http.clone(), ReqwestUpstream(http), true, Limits::default())?;
+        let (tx, rx) = watch::channel(Arc::new(Benchmarks::default()));
+        let scenario = async {
+            hub.ready.cancelled().await;
+            assert_eq!(hub.snapshot(hub.at()).router.local, None);
+            let scores: Benchmarks = serde_json::from_value(serde_json::json!({
+                "updated": now().get() as f64 / 1000.0 - 1.0,
+                "scores": {"qwen4-35b-a3b": {
+                    "score":24.0, "effort":"max", "name":"Qwen4 35B A3B Max", "creator":"Alibaba"
+                }}
+            }))?;
+            tx.send_replace(Arc::new(scores));
+            loop {
+                if let Some(score) = hub.snapshot(hub.at()).router.local {
+                    assert_eq!(score, "24.0");
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            result = axum::serve(listener, catalog) => anyhow::bail!("catalog stopped: {result:?}"),
+            () = poll_books(&hub, Scores::Live(rx), &tuning, false) => anyhow::bail!("poll stopped"),
+            result = tokio::time::timeout(Duration::from_secs(2), scenario) => result?,
+        }
+    }
 
     fn seller(name: &str) -> SellerId {
         SellerId::try_from(name).unwrap()
