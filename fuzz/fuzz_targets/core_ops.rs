@@ -293,6 +293,7 @@ fn exercise(data: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
                 core.step(
                     now,
                     Input::Arrive(Arrival {
+                        only: None,
                         root: SessionId::try_from(format!("root{}", session % 3)).ok(),
                         id: RequestId::new(slot as u64 + 1),
                         session: (session != 0xFF)

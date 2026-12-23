@@ -52,6 +52,8 @@ pub struct Arrival {
     pub root: Option<SessionId>,
     pub session: Option<SessionId>,
     pub lane: Lane,
+    /// The only model that may answer. Nothing else is ever substituted.
+    pub only: Option<ModelId>,
     pub context: Tokens,
     pub requested: Tokens,
 }
@@ -201,12 +203,19 @@ struct Request {
     root: Option<SessionId>,
     session: Option<SessionId>,
     lane: Lane,
+    only: Option<ModelId>,
     budget: Tokens,
     models: Vec<ModelId>,
     throttles: u8,
     retry_after: Option<SellerId>,
     gpus: u8,
     phase: Phase,
+}
+
+impl Request {
+    fn accepts(&self, model: &ModelId) -> bool {
+        self.only.as_ref().is_none_or(|only| only == model)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -633,6 +642,7 @@ impl Core {
                     root: a.root,
                     session: a.session,
                     lane: a.lane,
+                    only: a.only,
                     budget,
                     models: Vec::new(),
                     throttles: 0,
@@ -667,6 +677,7 @@ impl Core {
         }
         let cached = req.session.as_ref().and_then(|id| self.sessions.0.peek(id));
         if let Some((model, seller)) = cached.and_then(|a| a.cloud.as_ref())
+            && req.accepts(model)
             && !req.models.contains(model)
             && !self.is_ejected(model, now)
             && let Some((market, route)) = self.routes(now).find(|(m, _)| m.model == *model)
@@ -771,7 +782,11 @@ impl Core {
 
     fn next_route(&self, now: Millis, req: &Request) -> Option<&Arc<Route>> {
         self.routes(now)
-            .find(|(m, _)| !req.models.contains(&m.model) && !self.is_ejected(&m.model, now))
+            .find(|(m, _)| {
+                req.accepts(&m.model)
+                    && !req.models.contains(&m.model)
+                    && !self.is_ejected(&m.model, now)
+            })
             .map(|(_, route)| route)
     }
 
@@ -781,6 +796,7 @@ impl Core {
 
     fn usable(&self, now: Millis, req: &Request, g: Gpu) -> bool {
         !self.no_local
+            && req.only.is_none()
             && !matches!(req.lane, Lane::Pinned(pin) if pin != g)
             && req.gpus & g.bit() == 0
             && self.cards[g.index()].down_until <= now
@@ -796,7 +812,8 @@ impl Core {
                 && Self::cloud_allowed(req)
                 && self.beat.as_ref().is_some_and(|b| {
                     b.routes(now).any(|(m, _)| {
-                        !self.is_ejected(&m.model, now)
+                        req.accepts(&m.model)
+                            && !self.is_ejected(&m.model, now)
                             && (!req.models.contains(&m.model)
                                 || (req.retry_after.is_some()
                                     && req.models.last() == Some(&m.model)))
@@ -1181,6 +1198,7 @@ impl Core {
             root: None,
             session: None,
             lane: Lane::Auto,
+            only: None,
             budget: Tokens::new(0),
             models: Vec::new(),
             throttles: 0,
@@ -1306,6 +1324,7 @@ mod tests {
 
     fn arrive(id: u64, session: &str, lane: Lane) -> Input {
         Input::Arrive(Arrival {
+            only: None,
             id: RequestId::new(id),
             root: None,
             session: SessionId::try_from(session).ok(),
@@ -1440,6 +1459,64 @@ mod tests {
             target(&run(&mut c, T0, arrive(2, "s", Lane::Auto))),
             ["2:gpt-6.2-sol"],
             "new requests probe the best model immediately"
+        );
+    }
+
+    #[test]
+    fn a_pinned_model_is_never_substituted() {
+        let pinned = |id: u64, session: &str, model: &str| {
+            let Input::Arrive(mut arrival) = arrive(id, session, Lane::Auto) else {
+                panic!()
+            };
+            arrival.only = ModelId::try_from(model).ok();
+            Input::Arrive(arrival)
+        };
+        let mut c = Core::default();
+        run(
+            &mut c,
+            T0,
+            Input::Books(beat(&[("gpt-6.2-sol", 50.0), ("gpt-6-luna", 30.0)])),
+        );
+        run(&mut c, T0, arrive(1, "s", Lane::Auto));
+        run(
+            &mut c,
+            T0,
+            Input::Committed {
+                id: RequestId::new(1),
+                seller: SellerId::try_from("s1").ok(),
+            },
+        );
+        run(
+            &mut c,
+            T0,
+            Input::Finished {
+                id: RequestId::new(1),
+                usage: None,
+            },
+        );
+        assert_eq!(
+            target(&run(&mut c, T0, pinned(2, "s", "gpt-6-luna"))),
+            ["2:gpt-6-luna"],
+            "the pin beats a better model and the session's cached one"
+        );
+        let failed = Input::Failed {
+            id: RequestId::new(2),
+            seller: None,
+            cause: Cause::Status(404),
+        };
+        assert_eq!(
+            target(&run(&mut c, T0, failed)),
+            ["2:Exhausted"],
+            "neither another model nor a free GPU may answer"
+        );
+        assert_eq!(
+            target(&run(&mut c, T0, pinned(3, "t", "glm-5.4"))),
+            ["3:Exhausted"],
+            "a model with no route is refused"
+        );
+        assert_eq!(
+            target(&run(&mut c, T0, arrive(4, "u", Lane::Auto))),
+            ["4:gpt-6.2-sol"]
         );
     }
 
@@ -1679,6 +1756,7 @@ mod tests {
     fn context_payment_and_client_errors_are_handled_without_ejection() {
         let mut c = Core::default();
         let huge = Input::Arrive(Arrival {
+            only: None,
             root: None,
             id: RequestId::new(1),
             session: None,
@@ -2257,6 +2335,7 @@ mod tests {
         for n in 0..10_000 {
             let root = n / 667;
             let input = Input::Arrive(Arrival {
+                only: None,
                 id: RequestId::new(n),
                 root: SessionId::try_from(format!("root-{root}")).ok(),
                 session: SessionId::try_from(format!("worker-{n}")).ok(),

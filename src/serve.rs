@@ -996,6 +996,7 @@ async fn execute<U: Upstream>(
     let mut arrival = plan::arrival(id, headers, body, len);
     if let Some(Extension(gpu)) = pin {
         arrival.lane = Lane::Pinned(gpu);
+        arrival.only = None;
     }
     let local_request = arrival.lane != Lane::Auto;
     let context = arrival.context;

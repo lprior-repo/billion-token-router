@@ -1,7 +1,7 @@
 use crate::{
     book::Route,
     core::{Attempt, Dispatch, Lane, Usage},
-    domain::{LOCAL_MODEL, SessionId, Spend, Tokens},
+    domain::{LOCAL_MODEL, ModelId, SessionId, Spend, Tokens},
 };
 use arrayvec::ArrayString;
 use bytes::Bytes;
@@ -54,6 +54,8 @@ pub enum BodyError {
     Escape(usize),
     #[error("output token limits must be matching positive integers")]
     Limit,
+    #[error("model after `only/` is not a valid model name")]
+    Model,
 }
 
 #[derive(Debug)]
@@ -78,6 +80,8 @@ pub struct Body<'a> {
     pub session: Option<SessionId>,
     pub stream: bool,
     pub lane: Lane,
+    /// The model from `only/<model>`.
+    pub only: Option<ModelId>,
     pub requested: Option<Tokens>,
 }
 
@@ -187,6 +191,7 @@ impl<'a> Body<'a> {
             kwargs: Vec::new(),
             stream: false,
             lane: Lane::Auto,
+            only: None,
             requested: None,
         };
         let fields = sonic_rs::to_object_iter(json);
@@ -212,9 +217,17 @@ impl<'a> Body<'a> {
             "ai_deals_root" => self.root = serde_json::from_str(raw).ok(),
             "ai_deals_session" => self.session = serde_json::from_str(raw).ok(),
             "model" => {
-                let local = serde_json::from_str::<Cow<str>>(raw)
-                    .is_ok_and(|m| m == "local" || m.ends_with("/local"));
-                self.lane = if local { Lane::Local } else { Lane::Auto };
+                let model = serde_json::from_str::<Cow<str>>(raw).unwrap_or_default();
+                let mut path = model.rsplit('/');
+                let name = path.next().unwrap_or_default();
+                self.only = (path.next() == Some("only"))
+                    .then(|| ModelId::try_from(name).map_err(|_| BodyError::Model))
+                    .transpose()?;
+                self.lane = if name == "local" && self.only.is_none() {
+                    Lane::Local
+                } else {
+                    Lane::Auto
+                };
             }
             "stream" => self.stream = raw.trim() == "true",
             "max_tokens" | "max_completion_tokens" => {
@@ -680,7 +693,7 @@ pub fn estimate_context(body_len: usize) -> Tokens {
 mod tests {
     use super::*;
     use crate::book::Pick;
-    use crate::domain::{Floor, Gpu, LOCAL_MODEL, Micro, ModelId, Score, SellerId};
+    use crate::domain::{Floor, Gpu, Micro, Score, SellerId};
 
     fn route() -> Route {
         Route {

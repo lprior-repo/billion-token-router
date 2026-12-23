@@ -330,6 +330,7 @@ impl World {
         });
         let requested = Tokens::new(self.rng.below(40_000) as u32);
         self.submit(Arrival {
+            only: None,
             root: SessionId::try_from(format!("root{}", id.get() % 15)).ok(),
             id,
             session,
@@ -889,6 +890,7 @@ impl World {
             return;
         }
         let a = Arrival {
+            only: None,
             root: None,
             id,
             session: None,
@@ -1117,6 +1119,7 @@ fn admission_burst(seed: u64) -> Stats {
         core.step(
             START,
             Input::Arrive(Arrival {
+                only: None,
                 id,
                 lane,
                 root: SessionId::try_from(format!("root-{}", rng.below(15))).ok(),
@@ -1258,6 +1261,7 @@ fn revocations_preserve_position_and_original_expiry() -> Result<(), Box<dyn std
     let id = RequestId::new(1);
     let arrive = |n| {
         Input::Arrive(Arrival {
+            only: None,
             id: RequestId::new(n),
             root: None,
             session: None,
@@ -1315,6 +1319,7 @@ fn shared_throttle_preserves_root_turns_and_skips_cancellations()
     let mut w = paced_world()?;
     for (id, root) in [(1, "a"), (2, "a"), (3, "a"), (4, "b"), (5, "b"), (6, "c")] {
         w.submit(Arrival {
+            only: None,
             id: RequestId::new(id),
             root: Some(SessionId::try_from(root)?),
             session: None,
@@ -1354,6 +1359,7 @@ fn throttles_and_deferred_retries_share_the_cloud_budget() -> Result<(), Box<dyn
     let mut w = paced_world()?;
     let id = RequestId::new(1);
     w.submit(Arrival {
+        only: None,
         id,
         root: None,
         session: None,

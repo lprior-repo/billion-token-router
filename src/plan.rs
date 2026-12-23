@@ -67,6 +67,7 @@ pub fn arrival(id: RequestId, headers: &HeaderMap, body: &Request<'_>, len: usiz
         } else {
             Lane::Local
         },
+        only: body.only.clone(),
         context,
         requested: body.requested.unwrap_or(Tokens::new(u32::MAX)),
     }
@@ -134,6 +135,29 @@ impl http_body::Body for SegmentedBody {
             Self::Split { remaining, .. } => *remaining,
         })
     }
+}
+
+#[test]
+fn only_the_explicit_prefix_pins_a_model() -> anyhow::Result<()> {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, "Bearer key".parse()?);
+    for (name, only) in [
+        ("only/gpt-6-luna", Some("gpt-6-luna")),
+        ("ai-deals/only/gpt-6-luna", Some("gpt-6-luna")),
+        ("only/local", Some("local")),
+        ("gpt-6-luna", None),
+        ("ai-deals/auto", None),
+        ("only", None),
+        ("not a model!", None),
+    ] {
+        let raw = serde_json::to_vec(&json!({"model": name, "messages": []}))?;
+        let request = Request::parse(&raw)?;
+        let arrival = arrival(RequestId::new(1), &headers, &request, raw.len());
+        assert_eq!(arrival.lane, Lane::Auto, "{name}");
+        assert_eq!(arrival.only.as_ref().map(|m| m.as_str()), only, "{name}");
+    }
+    assert!(Request::parse(br#"{"model":"only/","messages":[]}"#).is_err());
+    Ok(())
 }
 
 #[tokio::test]

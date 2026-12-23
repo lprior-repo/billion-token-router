@@ -8,7 +8,7 @@ A **2-cent** router for [Surplus AI](https://www.surplusintelligence.ai). It tar
 > In an agent such as OMP, a malicious reply can include tool calls that **run on your machine**.
 > Don't send secrets, credentials, private code or personal data. Run agents in a sandbox or VM.
 
-It serves an OpenAI-compatible API on `http://127.0.0.1:11400/v1` with one model, `auto`. The binary and services are named `billion-token-router`; the OMP provider is `ai-deals`.
+It serves an OpenAI-compatible API on `http://127.0.0.1:11400/v1`. The model `auto` picks the best deal. The binary and services are named `billion-token-router`; the OMP provider is `ai-deals`.
 
 - **Surplus AI only.** Your prompts go nowhere else.
 - **2 cents is a target, not a guarantee.** Surplus picks the seller, limited only by a minimum-discount filter. Input tokens are billed at the seller's own price, which isn't capped. Check your real spend in your Surplus account.
@@ -68,6 +68,8 @@ curl http://127.0.0.1:11400/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"auto","messages":[{"role":"user","content":"hi"}]}'
 ```
+
+To use one model and nothing else, prefix it with `only/`, for example `only/gpt-6-luna`. The same price and score limits apply, and the request fails if that model has no eligible seller. Any other model name except `local` works like `auto`.
 
 The router keeps each conversation on the seller that already holds its cache. A client that sends no `x-ai-deals-session` header is recognized by the messages before the first reply. Clients that send no `x-ai-deals-root` header share one place in the queue.
 

@@ -163,6 +163,7 @@ fn arrival() -> impl Strategy<Value = Input> {
     )
         .prop_map(|(id, session, lane, context, requested)| {
             Input::Arrive(Arrival {
+                only: None,
                 root: session.as_deref().and_then(|s| SessionId::try_from(s).ok()),
                 id,
                 session: session.map(|s| SessionId::try_from(s).unwrap()),
@@ -336,6 +337,7 @@ fn paced_trace(
     for n in 0..requests {
         let id = RequestId::new(n);
         let arrival = Arrival {
+            only: None,
             id,
             root: None,
             session: None,
