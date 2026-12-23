@@ -1,8 +1,8 @@
 use ai_deals_core::{
     book::{Heartbeat, MAX_SELLERS, Market, Offer, Pick, Route, Seller, Speeds, TTL_MS, speeds},
     core::{
-        Arrival, Attempt, Cause, Core, Dispatch, Effect, Input, Lane, MIN_ROOM, REPLY,
-        TEMPLATE_MARGIN, Usage, WINDOW, reply_budget,
+        Arrival, Attempt, Cause, Core, Dispatch, Effect, Input, Lane, MAX_TRIED, MIN_ROOM, REPLY,
+        Refusal, TEMPLATE_MARGIN, Usage, WINDOW, reply_budget,
     },
     domain::{
         CAP, Discount, Exposure, Floor, Gpu, Invalid, LOCAL_MODEL, Micro, Millis, ModelId,
@@ -12,7 +12,7 @@ use ai_deals_core::{
 };
 use proptest::{collection, option::of, prelude::*};
 use serde_json::{Map, Number, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 const BASE: i64 = 1_000_000;
 
@@ -224,6 +224,164 @@ fn core_input() -> impl Strategy<Value = Input> {
         rid().prop_map(|id| Input::Cancelled { id }),
         Just(Input::Tick),
     ]
+}
+
+fn priced_book(now: Millis, output: u64) -> Result<Input, TestCaseError> {
+    let offer = Offer {
+        provider_id: Some("seller".into()),
+        effective_input_per_1m: Some(1.into()),
+        effective_output_per_1m: Some(output.into()),
+        direct_input_per_1m: Some(10.into()),
+        direct_output_per_1m: Some((10 * output).into()),
+        healthy: true,
+        available: true,
+        pricing_mode: Some("per_token".into()),
+        ..Offer::default()
+    };
+    let market = Market::new(
+        ModelId::try_from("cloud")?,
+        Score::try_from(50.0)?,
+        now,
+        &[offer],
+        &Speeds::new(),
+        now,
+    )?;
+    Ok(Input::Books(Heartbeat::new(
+        now,
+        Score::try_from(10.0)?,
+        vec![market],
+    )))
+}
+
+fn unpermitted_step(
+    core: &mut Core,
+    now: Millis,
+    input: Input,
+    effects: &mut Vec<Effect>,
+) -> Result<(), TestCaseError> {
+    let before = effects.len();
+    core.step(now, input, effects);
+    core.check()?;
+    prop_assert_eq!(effects.len(), before);
+    Ok(())
+}
+
+fn paced_grant(
+    core: &mut Core,
+    now: Millis,
+    effects: &mut Vec<Effect>,
+    next: Option<RequestId>,
+    output: u64,
+) -> Result<(), TestCaseError> {
+    let before = effects.len();
+    prop_assert_eq!(core.grant_cloud(now, effects), next.is_some());
+    core.check()?;
+    prop_assert_eq!(effects.len(), before + usize::from(next.is_some()));
+    let Some(id) = next else {
+        return Ok(());
+    };
+    let Some(Effect::Dispatch { id: sent, dispatch }) = effects.last() else {
+        return Err(TestCaseError::fail("missing granted dispatch"));
+    };
+    prop_assert_eq!(*sent, id);
+    prop_assert_eq!(dispatch.max_tokens, Tokens::new(128));
+    let Attempt::Cloud(route) = &dispatch.attempt else {
+        return Err(TestCaseError::fail("local dispatch on a cloud-only grant"));
+    };
+    prop_assert_eq!(route.output, Micro::new(output));
+    prop_assert_eq!(route.model.as_str(), "cloud");
+    prop_assert!(core.start_cloud(now, id));
+    prop_assert!(!core.start_cloud(now, id));
+    Ok(())
+}
+
+fn paced_failure(
+    core: &mut Core,
+    now: Millis,
+    effects: &mut Vec<Effect>,
+    id: RequestId,
+    cause: Cause,
+    exhausted: bool,
+) -> Result<(), TestCaseError> {
+    let failed = Input::Failed {
+        id,
+        cause,
+        seller: None,
+    };
+    let before = effects.len();
+    core.step(now, failed, effects);
+    core.check()?;
+    prop_assert_eq!(core.holds(id), !exhausted);
+    prop_assert_eq!(effects.len(), before + usize::from(exhausted));
+    if exhausted {
+        let refusal = Effect::Reject {
+            id,
+            refusal: Refusal::Exhausted,
+        };
+        prop_assert_eq!(effects.last(), Some(&refusal));
+    }
+    Ok(())
+}
+
+fn paced_trace(
+    requests: u64,
+    output: u64,
+    outcomes: &[Option<Cause>],
+) -> Result<Vec<Effect>, TestCaseError> {
+    let mut core = Core::paced(true);
+    let mut now = Millis::new(BASE);
+    let mut effects = Vec::new();
+    let mut waiting = VecDeque::new();
+    unpermitted_step(&mut core, now, priced_book(now, output)?, &mut effects)?;
+    for n in 0..requests {
+        let id = RequestId::new(n);
+        let arrival = Arrival {
+            id,
+            root: None,
+            session: None,
+            lane: Lane::Auto,
+            context: Tokens::new(100),
+            requested: Tokens::new(128),
+        };
+        unpermitted_step(&mut core, now, Input::Arrive(arrival), &mut effects)?;
+        waiting.push_back((id, 0usize, 0usize));
+    }
+    let mut streaming = 0;
+    for &outcome in outcomes {
+        now = now.after(1_000);
+        unpermitted_step(&mut core, now, Input::Tick, &mut effects)?;
+        let next = waiting.pop_front();
+        paced_grant(&mut core, now, &mut effects, next.map(|job| job.0), output)?;
+        let Some((id, failures, throttles)) = next else {
+            break;
+        };
+        prop_assert!(failures + throttles < MAX_TRIED);
+        let (cause, exhausted) = match outcome {
+            None => {
+                let commit = Input::Committed { id, seller: None };
+                unpermitted_step(&mut core, now, commit, &mut effects)?;
+                streaming += 1;
+                (Cause::Status(429), false)
+            }
+            Some(Cause::Status(429)) if throttles < 5 => {
+                waiting.push_back((id, failures, throttles + 1));
+                (Cause::Status(429), false)
+            }
+            Some(Cause::Status(500)) if failures == 0 => {
+                waiting.push_back((id, 1, throttles));
+                (Cause::Status(500), false)
+            }
+            Some(cause) => (cause, true),
+        };
+        paced_failure(&mut core, now, &mut effects, id, cause, exhausted)?;
+        prop_assert_eq!(core.committed_to(id), outcome.is_none());
+        let status = core.status(now);
+        prop_assert_eq!(status.waiting, waiting.len());
+        prop_assert_eq!(status.cloud_busy, streaming);
+        prop_assert!(status.cloud_busy <= status.cloud_limit);
+        prop_assert!(status.ejected.is_empty());
+    }
+    Ok(effects)
 }
 
 fn rank_le(a: &Seller, b: &Seller) -> bool {
@@ -469,12 +627,13 @@ proptest! {
             prop_assert!(unique.insert(id.clone()));
             let seller = market.sellers.iter().find(|s| &s.id == id).unwrap();
             chosen.push(seller);
-            prop_assert_eq!(pick.input, seller.input);
+            prop_assert_eq!(pick.input, seller.input_at(route.floor));
             prop_assert!(seller.floor >= route.floor);
             prop_assert!(!seller.exposure.admits(route.floor));
         }
-        prop_assert_eq!(route.max_input(), chosen.iter().map(|s| s.input).max().unwrap());
-        prop_assert_eq!(route.input_of(None), chosen.iter().map(|s| s.input).min().unwrap());
+        let upper = chosen.iter().map(|s| s.input_at(route.floor)).max();
+        prop_assert_eq!(Some(route.max_input()), upper);
+        prop_assert_eq!(Some(route.input_of(None)), upper);
         prop_assert_eq!(route.output, chosen.iter().map(|s| s.output).max().unwrap());
         let mut expected: Vec<SellerId> = market
             .sellers
@@ -584,6 +743,20 @@ proptest! {
     }
 
     #[test]
+    fn paced_grants_and_throttle_retries_replay_exactly(
+        requests in 2..=6u64,
+        output in 1..=CAP.get(),
+        outcomes in collection::vec(prop_oneof![
+            6 => Just(Some(Cause::Status(429))),
+            2 => Just(Some(Cause::Status(500))),
+            1 => Just(None),
+        ], 12..=48),
+    ) {
+        let effects = paced_trace(requests, output, &outcomes)?;
+        prop_assert_eq!(effects, paced_trace(requests, output, &outcomes)?);
+    }
+
+    #[test]
     fn core_survives_random_traffic_without_violations(inputs in collection::vec(core_input(), 10..=60)) {
         let mut core = Core::default();
         let mut now = Millis::new(BASE);
@@ -633,8 +806,8 @@ fn request_bytes() -> impl Strategy<Value = Vec<u8>> {
     (
         of(name()),
         of(any::<bool>()),
-        of(any::<u32>()),
-        collection::btree_map("[a-z]{1,8}", of(any::<u64>()), 0..4),
+        of(1..=u32::MAX),
+        collection::btree_map("[a-z ]{1,8}", of(any::<u64>()), 0..4),
         of(any::<u64>()),
         prop_oneof![
             Just(Value::Array(vec![json!({"role": "user", "content": "hi"})])),
@@ -767,18 +940,17 @@ proptest! {
         match &dispatch.attempt {
             ai_deals_core::core::Attempt::Cloud(route) => {
                 prop_assert_eq!(&rendered["model"], &Value::from(route.model.as_str()));
-                prop_assert_eq!(&rendered["reasoning_effort"], &Value::from("max"));
                 prop_assert_eq!(&rendered["si_route"]["objective"], &Value::from("price"));
                 let sellers: Vec<Value> = route.ids().map(|s| Value::from(s.as_str())).collect();
                 prop_assert_eq!(&rendered["provider"], &Value::Array(sellers.clone()));
                 prop_assert_eq!(&rendered["provider_order"], &Value::Array(sellers));
             }
-            ai_deals_core::core::Attempt::Local(gpu) => {
+            ai_deals_core::core::Attempt::Local(_) => {
                 prop_assert_eq!(&rendered["model"], &Value::from(LOCAL_MODEL));
-                prop_assert_eq!(&rendered["reasoning_effort"], &Value::from(gpu.effort().as_str()));
                 prop_assert!(rendered.get("si_route").is_none());
             }
         }
+        prop_assert_eq!(&rendered["reasoning_effort"], &Value::from("medium"));
         prop_assert_eq!(rendered.get("stream_options").is_some(), body.stream);
         if let Some(messages) = original.get("messages") {
             prop_assert_eq!(&rendered["messages"], messages);
@@ -790,11 +962,10 @@ proptest! {
         for key in ["enable_thinking", "reasoning_effort", "thinking"] {
             expected_kwargs.remove(key);
         }
-        if let ai_deals_core::core::Attempt::Local(gpu) = &dispatch.attempt
-            && gpu.effort() != ai_deals_core::domain::Effort::Max {
-                expected_kwargs.insert("enable_thinking".into(), Value::Bool(true));
-                expected_kwargs.insert("reasoning_effort".into(), Value::from(gpu.effort().as_str()));
-            }
+        if let ai_deals_core::core::Attempt::Local(_) = &dispatch.attempt {
+            expected_kwargs.insert("enable_thinking".into(), Value::Bool(true));
+            expected_kwargs.insert("reasoning_effort".into(), Value::from("medium"));
+        }
         if expected_kwargs.is_empty() {
             prop_assert!(rendered.get("chat_template_kwargs").is_none());
         } else {
@@ -1025,11 +1196,11 @@ mod exchange_props {
         for end in ends {
             let piece = &body[start..end];
             start = end;
-            let before = ex.timer();
             match ex.feed(Event::Chunk(piece)) {
-                Step::Wait => assert_eq!(ex.timer(), before, "a held chunk restarted the timer"),
-                Step::Commit(head) => {
+                Step::Wait => (),
+                Step::Commit { head, leftover } => {
                     assert!(seen.verdict.is_none());
+                    assert_eq!(leftover, 0, "a short reply fits the scan window");
                     seen.verdict = Some("commit".into());
                     seen.relayed.extend_from_slice(&head);
                 }
@@ -1042,7 +1213,7 @@ mod exchange_props {
             }
         }
         match ex.feed(Event::End) {
-            Step::Commit(head) => {
+            Step::Commit { head, .. } => {
                 seen.verdict = Some("commit".into());
                 seen.relayed.extend_from_slice(&head);
                 seen.finish = Some(Step::Finish(ex.finish()));

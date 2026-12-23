@@ -2,7 +2,7 @@ import {afterEach, expect, mock, spyOn, test} from 'bun:test';
 
 // Capture the transport boundary without loading a user's OMP profile or keys.
 mock.module('@oh-my-pi/pi-ai', () => ({
-  Effort: {Max:'max'},
+  Effort: {Medium:'medium'},
   createAssistantMessageEventStream() {
     const {promise, resolve, reject} = Promise.withResolvers();
     return {result:promise, push:resolve, fail:reject};
@@ -15,23 +15,33 @@ mock.module('@oh-my-pi/pi-ai', () => ({
 const {default:deals} = await import('../omp/index.ts');
 afterEach(() => mock.restore());
 
-function host() {
+async function host(ids = ['auto', 'local']) {
   const hooks = new Map();
+  const released = [];
+  spyOn(globalThis, 'fetch').mockImplementation(async (url, opts) => {
+    if (url.endsWith('/v1/models')) return Response.json({data:ids.map(id => ({id}))});
+    if (opts.method === 'DELETE') released.push(opts.headers['x-ai-deals-session']);
+    return new Response(null, {status:204});
+  });
   let provider;
-  deals({
+  await deals({
     on: (name, handler) => hooks.set(name, handler),
     registerCommand() {},
     registerProvider(_name, config) { provider = config; },
   });
-  const released = [];
-  spyOn(globalThis, 'fetch').mockImplementation(async (_url, opts) => {
-    if (opts.method === 'DELETE') released.push(opts.headers['x-ai-deals-session']);
-    return new Response(null, {status:204});
-  });
-  return {released, emit: (event, ctx, payload) => hooks.get(event)({payload}, ctx),
+  return {released, models:provider.models, emit: (event, ctx, payload) => hooks.get(event)({payload}, ctx),
     request: (sessionId, providerSessionState, id='auto', parentSessionId) =>
       provider.streamSimple({id}, {}, {sessionId, providerSessionState, parentSessionId}).result};
 }
+
+test.each([['auto'], ['auto', 'local']])('picker follows router availability: %s', async (...ids) => {
+  const {models} = await host(ids);
+  expect(models.map(model => model.id)).toEqual(ids);
+  for (const model of models) {
+    expect(model.thinking.efforts).toEqual(['medium']);
+    expect(model.thinking.defaultLevel).toBe('medium');
+  }
+});
 
 function worker(root, id) {
   return {
@@ -43,7 +53,7 @@ function worker(root, id) {
 }
 
 test('a switched, forked or reset worker remains eligible for cloud and releases only its own affinity', async () => {
-  const {emit, request, released} = host();
+  const {emit, request, released} = await host();
   const ctx = worker('root-1', 'original');
   const state = new Map();
   for (const [event, id] of [['session_start','original'], ['session_switch','new'], ['session_branch','fork']]) {
@@ -56,13 +66,72 @@ test('a switched, forked or reset worker remains eligible for cloud and releases
   }
   expect((await request('reset', state)).key).toBe('test-cloud');
   expect((await request('reset', state, 'local')).key).toBe('local');
-  expect((await request('unknown', new Map())).key).toBe('local');
+  expect(await request('unknown', new Map())).toEqual({
+    key:'test-cloud', headers:{'x-ai-deals-session':'unknown'},
+  });
   await emit('session_shutdown', ctx);
   expect(released).toEqual(['original','new','fork','reset']);
 });
 
+test('thread workers use their own auth identity without inheriting host context or cache', async () => {
+  const {emit, request, released} = await host();
+  const ctx = worker('host-root', 'host');
+  ctx.getContextUsage = () => ({tokens:200000});
+  ctx.modelRegistry.getApiKeyForProvider = async (provider, id) => `${provider}:${id}`;
+  await emit('session_start', ctx);
+  const jobs = Array.from({length:20}, (_, i) => `thread-${i}`);
+  const results = await Promise.all(jobs.map(id => request(id, undefined)));
+  for (const [i, result] of results.entries()) {
+    expect(result).toEqual({
+      key:`surplus:${jobs[i]}`, headers:{'x-ai-deals-session':jobs[i]},
+    });
+  }
+  expect(await request('side', undefined, 'auto', 'untracked')).toEqual({
+    key:'surplus:side', headers:{},
+  });
+  expect(released).toEqual([]);
+  await emit('session_shutdown', ctx);
+  expect(released).toEqual(['host']);
+  await expect(request('late')).rejects.toThrow('No unambiguous OMP registry');
+});
+
+test('an untracked parent does not hide the worker registry or borrow another login', async () => {
+  const {emit, request} = await host();
+  const main = worker('main-root', 'main');
+  const child = worker('worker-root', 'child');
+  child.modelRegistry.getApiKeyForProvider = async () => 'child-cloud';
+  await emit('session_start', main);
+  await emit('session_start', child);
+  expect(await request('child', new Map(), 'auto', 'untracked')).toEqual({
+    key:'child-cloud', headers:{},
+  });
+  expect(await request('child', new Map(), 'auto', 'main')).toEqual({
+    key:'child-cloud', headers:{'x-ai-deals-root':'main-root'},
+  });
+  child.modelRegistry.getApiKeyForProvider = async () => undefined;
+  await expect(request('child', new Map())).rejects.toThrow('missing Surplus credentials');
+  expect((await request('child', new Map(), 'local')).key).toBe('local');
+  await emit('session_shutdown', child);
+  await emit('session_shutdown', main);
+});
+
+test('only an unambiguous shared registry can serve an untracked worker', async () => {
+  const {emit, request} = await host();
+  const first = worker('one', 'first');
+  const second = worker('two', 'second');
+  await emit('session_start', first);
+  await emit('session_start', second);
+  await expect(request('untracked')).rejects.toThrow('No unambiguous OMP registry');
+  second.modelRegistry = first.modelRegistry;
+  expect(await request('untracked')).toEqual({
+    key:'test-cloud', headers:{'x-ai-deals-session':'untracked'},
+  });
+  await emit('session_shutdown', first);
+  await emit('session_shutdown', second);
+});
+
 test('a completion probe sharing provider state cannot reset the parent cache', async () => {
-  const {emit, request, released} = host();
+  const {emit, request, released} = await host();
   const ctx = worker('root-3', 'parent');
   const state = new Map();
   await emit('session_start', ctx);
@@ -78,7 +147,7 @@ test('a completion probe sharing provider state cannot reset the parent cache', 
 });
 
 test('GPU pins and Auto share a root across descendants but never leak IDs to another endpoint', async () => {
-  const {emit, request} = host();
+  const {emit, request} = await host();
   for (const [root, id] of [['first','worker-a'], ['first','worker-b'], ['second','worker-c']]) {
     const ctx = worker(root, id);
     await emit('session_start', ctx);

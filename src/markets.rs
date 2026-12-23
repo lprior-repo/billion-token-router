@@ -53,7 +53,7 @@ impl Price {
             .to_u64()
     }
     pub fn affordable(&self) -> bool {
-        self.0 <= BigDecimal::new(5.into(), 2)
+        self.0 <= BigDecimal::new(ai_deals_core::domain::CAP.get().into(), 6)
     }
     pub fn dropped(&self, old: &Self) -> bool {
         old.0 > 0 && &self.0 * 4 <= &old.0 * 3
@@ -154,12 +154,18 @@ pub fn book(id: &str, page: &str, now: i64) -> Result<Option<Quote>> {
     let best = offers
         .iter()
         .filter(|o| available(o))
-        .filter_map(|o| Some((Price::parse(&o["effective_output_per_1m"], 6)?, o)))
+        .filter_map(|o| {
+            Some((
+                Price::parse(&o["effective_output_per_1m"], 6)?,
+                o,
+                o["provider"].as_str()?.trim(),
+            ))
+        })
+        .filter(|(_, _, provider)| !provider.is_empty())
         .min_by(|a, b| a.0.cmp(&b.0));
-    let Some((price, o)) = best else {
+    let Some((price, o, provider)) = best else {
         return Ok(None);
     };
-    let provider = o["provider"].as_str().context("missing provider")?;
     let trust = if o["trusted"] == true {
         "trusted"
     } else {
@@ -378,9 +384,10 @@ mod tests {
             ("0", true),
             ("0.0001", true),
             ("0.01", true),
-            ("0.049999", true),
-            ("0.05", true),
-            ("0.050000000000000001", false),
+            ("0.019999", true),
+            ("0.02", true),
+            ("0.020000000000000001", false),
+            ("0.05", false),
             ("-1", false),
         ] {
             let value: Value = serde_json::from_str(price)?;
@@ -389,14 +396,14 @@ mod tests {
                 expected
             );
         }
-        let at_limit = Price::parse(&json!(50000), 6).context("missing SI quote")?;
-        assert_eq!(at_limit.to_string(), "$0.05");
+        let at_limit = Price::parse(&json!(20000), 6).context("missing SI quote")?;
+        assert_eq!(at_limit.to_string(), "$0.02");
         assert_eq!(
             Some(&at_limit),
-            Price::parse(&json!("0.00000005"), -6).as_ref()
+            Price::parse(&json!("0.00000002"), -6).as_ref()
         );
         assert!(!at_limit.dropped(&at_limit));
-        assert!(Price::parse(&json!("0.0375"), 0).is_some_and(|p| p.dropped(&at_limit)));
+        assert!(Price::parse(&json!("0.015"), 0).is_some_and(|p| p.dropped(&at_limit)));
         Ok(())
     }
 
@@ -408,6 +415,7 @@ mod tests {
             data["offers"][i]["effective_output_per_1m"] = json!(1);
             data["offers"][i][*field] = if i == 2 { json!(0) } else { json!(false) };
         }
+        data["offers"].as_array_mut().context("offers")?.push(json!({"healthy":true,"available":true,"pricing_mode":"per_token","effective_output_per_1m":1}));
         let id = "deepseek-v4.1-flash-1214";
         let text = data.to_string();
         assert_eq!(
@@ -450,7 +458,7 @@ mod tests {
 
     #[test]
     fn mart_ignores_history_and_nonservable_offers() -> Result<()> {
-        let row = json!({"id":"z-ai/glm-5.4","architecture":{"output_modalities":["text"]},"available":true,"supports_tools":true,"pricing":{"unit":"1M tokens","price_basis":"offers_now","output_usd":0.04}});
+        let row = json!({"id":"z-ai/glm-5.4","architecture":{"output_modalities":["text"]},"available":true,"supports_tools":true,"pricing":{"unit":"1M tokens","price_basis":"offers_now","output_usd":0.02}});
         let mut data = json!({"data":[row,row,row]});
         data["data"][0]["available"] = json!(false);
         data["data"][1]["pricing"]["price_basis"] = json!("paid_7d");

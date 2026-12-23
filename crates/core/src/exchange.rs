@@ -1,6 +1,6 @@
 //! One upstream attempt as a pure state machine. The shell feeds it what the
-//! socket did, in order, and does what it says. It never reads a clock: it
-//! names which timer applies and when that timer starts over.
+//! socket did, in order, and does what it says. It never reads a clock: the
+//! shell holds one deadline until the reply proves itself, then an idle limit.
 
 use crate::{
     core::{Cause, Usage},
@@ -12,24 +12,6 @@ pub const ERROR_BODY: usize = 64 * 1024;
 /// Bytes of a non-streaming reply read before giving up.
 pub const FULL_BODY: usize = 64 * 1024 * 1024;
 const BAD_GATEWAY: u16 = 502;
-
-/// Which wait the shell must enforce now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Clock {
-    /// From sending until the reply proves itself, for that route's first byte.
-    First,
-    /// Reading a whole non-streaming reply.
-    Whole,
-    /// Between two relayed chunks.
-    Idle,
-}
-
-/// A timer the shell must keep. A new `generation` means start it again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Timer {
-    pub clock: Clock,
-    pub generation: u32,
-}
 
 /// What the socket did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +26,7 @@ pub enum Event<'a> {
     End,
     /// The body broke off.
     Broken,
-    /// The current timer ran out.
+    /// The shell's deadline or idle limit passed.
     Expired,
 }
 
@@ -55,14 +37,19 @@ pub struct Failure {
     pub detail: Option<(u16, Vec<u8>)>,
     /// Usage the upstream billed for the failed attempt.
     pub bill: Option<Usage>,
+    /// The upstream may have done the work without saying so, so a paid
+    /// attempt must not be replayed.
+    pub unknown: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     /// Keep feeding.
     Wait,
-    /// Send these bytes to the client. Nothing may be retried after this.
-    Commit(Vec<u8>),
+    /// Send `head` to the client, then the last `leftover` bytes of the chunk
+    /// just fed, which lie past the scan window: feed those again. Nothing may
+    /// be retried after this.
+    Commit { head: Vec<u8>, leftover: usize },
     /// The attempt failed before any byte reached the client.
     Fail(Failure),
     /// Forward the chunk just fed.
@@ -77,7 +64,7 @@ enum State {
     Error { status: u16, body: Vec<u8> },
     Scan(Precommit),
     Whole(Vec<u8>),
-    Relay(Tail),
+    Relay,
     Settled(Option<Usage>),
     Done,
 }
@@ -86,21 +73,35 @@ enum State {
 pub struct Exchange {
     stream: bool,
     state: State,
-    generation: u32,
+    // The relayed reply's last bytes, where its usage and terminator are.
+    tail: Tail,
 }
 
-fn fail(cause: Cause) -> Step {
+fn fail(cause: Cause, unknown: bool) -> Step {
     Step::Fail(Failure {
         cause,
         detail: None,
         bill: None,
+        unknown,
     })
 }
 
-fn streamed_usage(bytes: &[u8]) -> Option<Usage> {
-    let mut tail = Tail::default();
-    tail.push(bytes);
-    tail.usage()
+// The cause of a reply that stopped before its verdict.
+fn cut_off(event: Event<'_>) -> Cause {
+    if event == Event::Expired {
+        Cause::Timeout
+    } else {
+        Cause::Stream
+    }
+}
+
+// The newest usage line among the bytes held while scanning.
+fn scanned_usage(bytes: &[u8]) -> Option<Usage> {
+    bytes
+        .split(|&b| b == b'\n')
+        .rev()
+        .filter_map(|line| line.strip_prefix(b"data:"))
+        .find_map(wire::usage)
 }
 
 impl Exchange {
@@ -108,76 +109,73 @@ impl Exchange {
         Self {
             stream,
             state: State::Head,
-            generation: 0,
+            tail: Tail::default(),
         }
     }
 
-    pub fn timer(&self) -> Option<Timer> {
-        let clock = match self.state {
-            State::Head | State::Error { .. } | State::Scan(_) => Clock::First,
-            State::Whole(_) => Clock::Whole,
-            State::Relay(_) => Clock::Idle,
-            State::Settled(_) | State::Done => return None,
-        };
-        Some(Timer {
-            clock,
-            generation: self.generation,
-        })
+    /// Relay through a recycled, empty tail buffer. Call before the commit.
+    pub fn lend(&mut self, tail: Tail) {
+        self.tail = tail;
     }
 
-    /// True once the client may have seen a byte.
-    pub fn committed(&self) -> bool {
-        matches!(
-            self.state,
-            State::Relay(_) | State::Settled(_) | State::Done
-        )
+    /// Take the tail buffer back, emptied.
+    pub fn reclaim(&mut self) -> Tail {
+        let mut tail = std::mem::take(&mut self.tail);
+        tail.reset();
+        tail
     }
 
-    fn enter(&mut self, state: State) {
-        self.state = state;
-        self.generation = self.generation.wrapping_add(1);
+    /// The relayed tail, while a stream is being relayed.
+    pub fn tail(&self) -> Option<&Tail> {
+        matches!(self.state, State::Relay).then_some(&self.tail)
     }
 
     pub fn feed(&mut self, event: Event<'_>) -> Step {
         let state = std::mem::replace(&mut self.state, State::Done);
-        let (state, step, restart) = advance(self.stream, state, event);
+        let (state, step) = advance(self.stream, &mut self.tail, state, event);
         self.state = state;
-        if restart {
-            self.generation = self.generation.wrapping_add(1);
-        }
         step
+    }
+
+    /// Usage a still-scanning reply has shown. A caller that stops feeding
+    /// before the verdict still owes it.
+    pub fn unsettled(&self) -> Option<Usage> {
+        match &self.state {
+            State::Scan(pre) => scanned_usage(pre.bytes()),
+            _ => None,
+        }
     }
 
     /// Usage of a committed reply that will get no more events, such as a
     /// whole body or a relay the client walked away from. `None` before commit.
     pub fn finish(&mut self) -> Option<Usage> {
         let usage = match &self.state {
-            State::Relay(tail) => tail.usage(),
+            State::Relay => self.tail.usage(),
             State::Settled(usage) => *usage,
             _ => None,
         };
-        self.enter(State::Done);
+        self.state = State::Done;
         usage
     }
 
     /// True while a relay still owes the core its `Finished`.
     pub fn open(&self) -> bool {
-        matches!(self.state, State::Relay(_) | State::Settled(_))
+        matches!(self.state, State::Relay | State::Settled(_))
     }
 }
 
-// The next state, what to do, and whether the current timer starts over.
-fn advance(stream: bool, state: State, event: Event<'_>) -> (State, Step, bool) {
+// The next state and what to do.
+fn advance(stream: bool, tail: &mut Tail, state: State, event: Event<'_>) -> (State, Step) {
     use State::{Done, Error, Head, Relay, Scan, Settled, Whole};
     match (state, event) {
-        (s @ (Done | Settled(_)), _) => (s, Step::Wait, false),
+        (s @ (Done | Settled(_)), _) => (s, Step::Wait),
         (Head, Event::Head { status }) if (200..300).contains(&status) => {
             let next = if stream {
                 Scan(Precommit::default())
             } else {
                 Whole(Vec::new())
             };
-            (next, Step::Wait, true)
+            (next, Step::Wait)
         }
         (Head, Event::Head { status }) => (
             Error {
@@ -185,18 +183,18 @@ fn advance(stream: bool, state: State, event: Event<'_>) -> (State, Step, bool) 
                 body: Vec::new(),
             },
             Step::Wait,
-            true,
         ),
-        (Head | Error { .. } | Scan(_) | Whole(_), Event::Unreachable(cause)) => {
-            (Done, fail(cause), true)
-        }
-        (Head, Event::Expired) => (Done, fail(Cause::Timeout), true),
-        (Head, _) => (Done, fail(Cause::Stream), true),
+        // A refused connection proves the request never ran.
+        (Head | Error { .. } | Scan(_) | Whole(_), Event::Unreachable(cause)) => (
+            Done,
+            fail(cause, matches!(cause, Cause::Timeout | Cause::Stream)),
+        ),
+        (Head, event) => (Done, fail(cut_off(event), true)),
         (Error { status, mut body }, Event::Chunk(chunk))
             if body.len() + chunk.len() <= ERROR_BODY =>
         {
             body.extend_from_slice(chunk);
-            (Error { status, body }, Step::Wait, false)
+            (Error { status, body }, Step::Wait)
         }
         (Error { status, body }, event) => {
             // Oversized, cut off or slow: fail on the status alone.
@@ -210,55 +208,78 @@ fn advance(stream: bool, state: State, event: Event<'_>) -> (State, Step, bool) 
                 cause: Cause::Status(status),
                 detail: Some((status, body)),
                 bill,
+                unknown: false,
             };
-            (Done, Step::Fail(failure), true)
+            (Done, Step::Fail(failure))
         }
-        (Scan(mut pre), Event::Chunk(chunk)) => match pre.push(chunk) {
-            Verdict::Pending => (Scan(pre), Step::Wait, false),
-            Verdict::Commit => {
-                let head = pre.into_bytes();
-                let mut tail = Tail::default();
-                tail.push(&head);
-                (Relay(tail), Step::Commit(head), true)
+        (Scan(mut pre), Event::Chunk(chunk)) => {
+            let fits = chunk.len().min(pre.remaining());
+            match pre.push(chunk) {
+                Verdict::Pending => (Scan(pre), Step::Wait),
+                Verdict::Commit => {
+                    let head = pre.into_bytes();
+                    tail.push(&head);
+                    let leftover = chunk.len() - fits;
+                    (Relay, Step::Commit { head, leftover })
+                }
+                Verdict::Failed => {
+                    let window = pre.into_bytes();
+                    // Usage past the window still bills.
+                    tail.push(&window);
+                    tail.push(&chunk[fits..]);
+                    let failure = Failure {
+                        cause: Cause::Stream,
+                        detail: Some((BAD_GATEWAY, window)),
+                        bill: tail.usage(),
+                        unknown: false,
+                    };
+                    (Done, Step::Fail(failure))
+                }
             }
-            Verdict::Failed => {
-                let bytes = pre.into_bytes();
-                let bill = streamed_usage(&bytes);
-                let failure = Failure {
-                    cause: Cause::Stream,
-                    detail: Some((BAD_GATEWAY, bytes)),
-                    bill,
-                };
-                (Done, Step::Fail(failure), true)
-            }
-        },
-        (Scan(_) | Whole(_), Event::Expired) => (Done, fail(Cause::Timeout), true),
+        }
+        (Scan(pre), event) => {
+            let failure = Failure {
+                cause: cut_off(event),
+                detail: None,
+                bill: scanned_usage(pre.bytes()),
+                unknown: true,
+            };
+            (Done, Step::Fail(failure))
+        }
         (Whole(mut body), Event::Chunk(chunk)) => {
             if body.len() + chunk.len() > FULL_BODY {
-                return (Done, fail(Cause::Stream), true);
+                return (Done, fail(Cause::Stream, true));
             }
             body.extend_from_slice(chunk);
-            (Whole(body), Step::Wait, false)
+            (Whole(body), Step::Wait)
         }
         (Whole(body), Event::End) => {
             let usage = wire::usage(&body);
-            if wire::classify(&body) == wire::Event::Visible {
-                (Settled(usage), Step::Commit(body), true)
+            let seen = wire::classify(&body);
+            if seen == wire::Event::Visible {
+                let commit = Step::Commit {
+                    head: body,
+                    leftover: 0,
+                };
+                (Settled(usage), commit)
             } else {
+                // An error object is the upstream's own verdict; anything else
+                // with nothing to show may still have been worked on.
                 let failure = Failure {
                     cause: Cause::Stream,
                     detail: Some((BAD_GATEWAY, body)),
                     bill: usage,
+                    unknown: seen == wire::Event::Quiet,
                 };
-                (Done, Step::Fail(failure), true)
+                (Done, Step::Fail(failure))
             }
         }
-        (Scan(_) | Whole(_), _) => (Done, fail(Cause::Stream), true),
-        (Relay(mut tail), Event::Chunk(chunk)) => {
+        (Whole(_), event) => (Done, fail(cut_off(event), true)),
+        (Relay, Event::Chunk(chunk)) => {
             tail.push(chunk);
-            (Relay(tail), Step::Relay, true)
+            (Relay, Step::Relay)
         }
-        (Relay(tail), _) => (Done, Step::Finish(tail.usage()), true),
+        (Relay, _) => (Done, Step::Finish(tail.usage())),
     }
 }
 
@@ -295,6 +316,7 @@ mod tests {
                 cause: Cause::Status(503),
                 detail: Some((503, BILL.to_vec())),
                 bill: bill(),
+                unknown: false,
             })]
         );
         let huge = vec![b' '; ERROR_BODY + 1];
@@ -304,6 +326,7 @@ mod tests {
                 cause: Cause::Status(429),
                 detail: Some((429, Vec::new())),
                 bill: None,
+                unknown: false,
             })],
             "an oversized error body fails at once, without the body"
         );
@@ -314,46 +337,103 @@ mod tests {
         let visible = br#"{"choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":1,"completion_tokens":2,"buyer_cost_micro":3}}"#;
         let mut ex = Exchange::new(false);
         ex.feed(Event::Head { status: 200 });
-        assert_eq!(ex.timer().map(|t| t.clock), Some(Clock::Whole));
         ex.feed(Event::Chunk(&visible[..7]));
         ex.feed(Event::Chunk(&visible[7..]));
-        assert_eq!(ex.feed(Event::End), Step::Commit(visible.to_vec()));
-        assert!(ex.open());
+        assert_eq!(
+            ex.feed(Event::End),
+            Step::Commit {
+                head: visible.to_vec(),
+                leftover: 0
+            }
+        );
+        assert!(ex.open() && ex.tail().is_none());
         assert_eq!(ex.finish(), bill());
-        assert!(!ex.open() && ex.timer().is_none());
-        let empty = br#"{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2,"buyer_cost_micro":3}}"#;
-        assert!(matches!(
-            run(false, 200, &[empty], Event::End).as_slice(),
-            [Step::Fail(Failure { cause: Cause::Stream, detail: Some((502, _)), bill })] if *bill == self::tests::bill()
-        ));
+        assert!(!ex.open());
+        let empty: &[u8] = br#"{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2,"buyer_cost_micro":3}}"#;
+        let error: &[u8] = br#"{"error":{"message":"boom"}}"#;
+        for (body, billed, unknown) in [(empty, bill(), true), (error, None, false)] {
+            assert_eq!(
+                run(false, 200, &[body], Event::End),
+                [Step::Fail(Failure {
+                    cause: Cause::Stream,
+                    detail: Some((502, body.to_vec())),
+                    bill: billed,
+                    unknown,
+                })]
+            );
+        }
+        assert_eq!(
+            run(false, 200, &[&visible[..7]], Event::Broken),
+            [fail(Cause::Stream, true)],
+            "a whole reply cut off may have run"
+        );
     }
 
     #[test]
     fn a_stream_commits_on_the_first_visible_event_then_relays_to_its_usage() {
         let mut ex = Exchange::new(true);
         ex.feed(Event::Head { status: 200 });
-        let first = ex.timer().unwrap();
-        assert_eq!(first.clock, Clock::First);
         assert_eq!(
             ex.feed(Event::Chunk(b"data: {\"choices\":[]}\n")),
             Step::Wait
         );
-        assert_eq!(
-            ex.timer(),
-            Some(first),
-            "quiet bytes do not restart the first wait"
-        );
         let head = b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n";
-        assert!(matches!(ex.feed(Event::Chunk(head)), Step::Commit(_)));
-        let idle = ex.timer().unwrap();
-        assert_eq!(idle.clock, Clock::Idle);
-        let mut usage = b"data: ".to_vec();
-        usage.extend_from_slice(BILL);
-        usage.push(b'\n');
-        assert_eq!(ex.feed(Event::Chunk(&usage)), Step::Relay);
-        assert_ne!(ex.timer(), Some(idle), "each chunk restarts the idle wait");
+        assert!(matches!(
+            ex.feed(Event::Chunk(head)),
+            Step::Commit { leftover: 0, .. }
+        ));
+        assert!(ex.tail().is_some());
+        assert_eq!(ex.feed(Event::Chunk(&billed_line())), Step::Relay);
         assert_eq!(ex.feed(Event::End), Step::Finish(bill()));
         assert_eq!(ex.feed(Event::Unreachable(Cause::Connect)), Step::Wait);
+        assert!(ex.tail().is_none());
+    }
+
+    fn billed_line() -> Vec<u8> {
+        [b"data: ", BILL, b"\n"].concat()
+    }
+
+    #[test]
+    fn a_chunk_past_the_scan_window_commits_and_hands_back_the_rest() {
+        let mut ex = Exchange::new(true);
+        ex.feed(Event::Head { status: 200 });
+        let pad = vec![b':'; wire::PRECOMMIT_LIMIT + 5];
+        let Step::Commit { head, leftover } = ex.feed(Event::Chunk(&pad)) else {
+            panic!("a full window must commit");
+        };
+        assert_eq!((head.len(), leftover), (wire::PRECOMMIT_LIMIT, 5));
+        let mut ex = Exchange::new(true);
+        ex.feed(Event::Head { status: 200 });
+        let mut late = b"data: {\"error\":{\"message\":\"x\"}}\n".to_vec();
+        late.resize(wire::PRECOMMIT_LIMIT, b':');
+        late.push(b'\n');
+        late.extend_from_slice(&billed_line());
+        assert!(
+            matches!(
+                ex.feed(Event::Chunk(&late)),
+                Step::Fail(Failure { bill: billed, unknown: false, .. }) if billed == bill()
+            ),
+            "usage past the window still bills"
+        );
+    }
+
+    #[test]
+    fn a_stream_cut_off_mid_scan_keeps_the_usage_it_saw() {
+        let mut ex = Exchange::new(true);
+        ex.feed(Event::Head { status: 200 });
+        assert_eq!(ex.unsettled(), None);
+        assert_eq!(ex.feed(Event::Chunk(&billed_line())), Step::Wait);
+        assert_eq!(ex.unsettled(), bill());
+        assert_eq!(
+            ex.feed(Event::Broken),
+            Step::Fail(Failure {
+                cause: Cause::Stream,
+                detail: None,
+                bill: bill(),
+                unknown: true,
+            })
+        );
+        assert_eq!(ex.unsettled(), None);
     }
 
     #[test]
@@ -364,6 +444,7 @@ mod tests {
             [Step::Fail(Failure {
                 cause: Cause::Stream,
                 detail: Some((502, _)),
+                unknown: false,
                 ..
             })]
         ));
@@ -372,27 +453,15 @@ mod tests {
             (Event::Broken, Cause::Stream),
             (Event::Expired, Cause::Timeout),
         ] {
-            assert_eq!(
-                run(true, 200, &[b"data: {}\n"], last),
-                [Step::Fail(Failure {
-                    cause,
-                    detail: None,
-                    bill: None
-                })]
-            );
+            assert_eq!(run(true, 200, &[b"data: {}\n"], last), [fail(cause, true)]);
         }
-        let mut ex = Exchange::new(true);
         assert_eq!(
-            ex.feed(Event::Unreachable(Cause::Connect)),
-            Step::Fail(Failure {
-                cause: Cause::Connect,
-                detail: None,
-                bill: None
-            })
+            Exchange::new(true).feed(Event::Unreachable(Cause::Connect)),
+            fail(Cause::Connect, false)
         );
         assert_eq!(
             Exchange::new(true).feed(Event::Expired),
-            fail(Cause::Timeout)
+            fail(Cause::Timeout, true)
         );
     }
 }

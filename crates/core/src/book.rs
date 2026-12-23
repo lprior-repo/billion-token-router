@@ -143,9 +143,19 @@ pub struct Seller {
     pub floor: Floor,
     pub exposure: Exposure,
     pub tps: Option<Tps>,
+    #[serde(skip)]
+    prices: Vec<(Floor, Micro)>,
 }
 
 impl Seller {
+    pub fn input_at(&self, floor: Floor) -> Micro {
+        self.prices
+            .iter()
+            .filter_map(|&(discount, price)| (discount >= floor).then_some(price))
+            .max()
+            .map_or(self.input, |price| price)
+    }
+
     fn required_floor(&self) -> Option<Floor> {
         match self.exposure {
             Exposure::Clear => Some(Floor::ROUTE),
@@ -171,6 +181,7 @@ struct Tally {
     best: Option<(Floor, Micro)>,
     exposure: Exposure,
     input: Micro,
+    prices: Vec<(Floor, Micro)>,
 }
 
 fn merge(tally: &mut BTreeMap<SellerId, Tally>, ask: Ask) {
@@ -178,13 +189,22 @@ fn merge(tally: &mut BTreeMap<SellerId, Tally>, ask: Ask) {
         best: None,
         exposure: Exposure::Clear,
         input: Micro::default(),
+        prices: Vec::new(),
     });
     if ask.output > CAP {
         entry.exposure = entry.exposure.worst(ask.exposure);
         return;
     }
-    entry.input = entry.input.max(ask.input);
-    if let (true, Some(floor)) = (ask.live, ask.floor) {
+    if let (true, Some(floor)) = (ask.live, ask.floor)
+        && floor >= Floor::ROUTE
+    {
+        if let Some((previous, _)) = entry.best {
+            if entry.prices.is_empty() {
+                entry.prices.push((previous, entry.input));
+            }
+            entry.prices.push((floor, ask.input));
+        }
+        entry.input = entry.input.max(ask.input);
         let better = entry
             .best
             .is_none_or(|(f, o)| (floor, Reverse(ask.output)) > (f, Reverse(o)));
@@ -227,6 +247,7 @@ impl Market {
                     floor,
                     exposure,
                     tps,
+                    prices: t.prices,
                 })
             })
             .collect();
@@ -316,7 +337,7 @@ impl Market {
                 .into_iter()
                 .map(|s| Pick {
                     id: s.id.clone(),
-                    input: s.input,
+                    input: s.input_at(floor),
                 })
                 .collect(),
         })
@@ -357,16 +378,7 @@ impl Route {
 
     pub fn input_of(&self, seller: Option<&SellerId>) -> Micro {
         let known = seller.and_then(|s| self.sellers.iter().find(|p| &p.id == s));
-        known.map_or_else(
-            || {
-                self.sellers
-                    .iter()
-                    .map(|p| p.input)
-                    .min()
-                    .unwrap_or_default()
-            },
-            |p| p.input,
-        )
+        known.map_or_else(|| self.max_input(), |p| p.input)
     }
 }
 
@@ -521,7 +533,7 @@ mod tests {
         let mut dead = offer("c", 0, 0);
         dead.healthy = false;
         let m = market(
-            &[offer("a", 0, 50_000), offer("b", 0, 50_001), dead],
+            &[offer("a", 0, 20_000), offer("b", 0, 20_001), dead],
             &Speeds::new(),
         );
         assert_eq!(
@@ -544,14 +556,14 @@ mod tests {
     fn a_single_micro_over_cap_requires_a_stricter_gate_or_another_route() {
         for (risk, expected) in [(8_500, 92), (12_000, 89), (20_000, 81), (20_001, 80)] {
             let m = market(
-                &[offer("ih", 2_000, 10_000), offer("ih", risk, 50_001)],
+                &[offer("ih", 2_000, 10_000), offer("ih", risk, 20_001)],
                 &Speeds::new(),
             );
             let r = m.route(None).unwrap();
             assert_eq!((r.floor.get(), r.output), (expected, Micro::new(10_000)));
         }
         let m = market(
-            &[offer("ih", 12_000, 50_000), offer("ih", 11_000, 50_001)],
+            &[offer("ih", 12_000, 20_000), offer("ih", 11_000, 20_001)],
             &Speeds::new(),
         );
         assert!(m.route(None).is_none());
@@ -626,8 +638,29 @@ mod tests {
         .unwrap();
         assert_eq!(r.input_of(Some(&seller("b"))), Micro::new(300));
         assert_eq!(r.input_of(Some(&seller("a"))), Micro::new(100));
-        assert_eq!(r.input_of(Some(&seller("zz"))), Micro::new(100));
-        assert_eq!(r.input_of(None), Micro::new(100));
+        assert_eq!(r.input_of(Some(&seller("zz"))), Micro::new(300));
+        assert_eq!(r.input_of(None), Micro::new(300));
+    }
+
+    #[test]
+    fn billing_allowance_only_includes_asks_reachable_at_the_route_floor()
+    -> Result<(), &'static str> {
+        let mut offline = offer("a", 2_000, 1_000);
+        offline.available = false;
+        let m = market(
+            &[
+                offer("a", 1_000, 1_000),
+                offer("a", 100_000, 1_000),
+                offline,
+                offer("a", 15_000, 1_000),
+                offer("a", 3_000, 160_000),
+            ],
+            &Speeds::new(),
+        );
+        let route = m.route(None).ok_or("missing eligible route")?;
+        assert_eq!(route.floor.get(), 98);
+        assert_eq!(route.max_input(), Micro::new(1_000));
+        Ok(())
     }
 
     #[test]

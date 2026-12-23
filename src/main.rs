@@ -184,7 +184,7 @@ impl Scan {
                 .args([
                     "--app-name=AI Deals",
                     "--expire-time=20000",
-                    &format!("AA ≥ {FLOOR} · up to 5¢/M output"),
+                    &format!("AA ≥ {FLOOR} · up to 2¢/M output"),
                     &lines.join("\n"),
                 ])
                 .status()?;
@@ -279,7 +279,7 @@ fn launch_args(id: &str, effort_raw: &str, entry: &Value) -> Result<Vec<String>>
 impl Snapshot {
     fn display(&self) {
         println!(
-            "{} | ≤ $0.05 / 1M output | Artificial Analysis ≥ {FLOOR} (best measured effort)",
+            "{} | ≤ $0.02 / 1M output | Artificial Analysis ≥ {FLOOR} (best measured effort)",
             self.checked
         );
         let mut deals: Vec<_> = self.deals.iter().collect();
@@ -349,7 +349,7 @@ fn state_dir() -> Result<PathBuf> {
 fn cli() -> clap::Command {
     let client_actions = ["route", "metrics", "status", "notify", "check", "use"];
     clap::Command::new("ai-deals")
-        .about("Scan live deals (AA ≥ 35, at most $0.05/M output) or run the OMP router")
+        .about("Scan live deals (AA ≥ 35, at most $0.02/M output) or run the OMP router")
         .arg(arg!(--serve "Serve the router on 127.0.0.1:11400"))
         .arg(arg!(--"no-local" "Disable GPU fallback and explicit local requests")
             .requires("serve").conflicts_with_all(client_actions))
@@ -480,7 +480,7 @@ mod tests {
     fn quote_qualification_needs_floor_beats_local_and_budget() {
         let strong = bench(37.2);
         assert!(matches!(
-            classify_quote(&quote("glm-5.4", "0.04"), &strong, 24.0),
+            classify_quote(&quote("glm-5.4", "0.02"), &strong, 24.0),
             QuoteClass::Deal { score, effort } if score == 37.2 && effort == "max"
         ));
         assert!(matches!(
@@ -488,15 +488,15 @@ mod tests {
             QuoteClass::AboveLimit
         ));
         assert!(matches!(
-            classify_quote(&quote("other-model", "0.04"), &strong, 24.0),
+            classify_quote(&quote("other-model", "0.02"), &strong, 24.0),
             QuoteClass::Skip
         ));
         assert!(matches!(
-            classify_quote(&quote("glm-5.4", "0.04"), &bench(34.9), 24.0),
+            classify_quote(&quote("glm-5.4", "0.02"), &bench(34.9), 24.0),
             QuoteClass::Skip
         ));
         assert!(matches!(
-            classify_quote(&quote("glm-5.4", "0.04"), &strong, 37.2),
+            classify_quote(&quote("glm-5.4", "0.02"), &strong, 37.2),
             QuoteClass::Skip
         ));
         assert!(matches!(

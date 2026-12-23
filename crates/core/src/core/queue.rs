@@ -1,165 +1,242 @@
 use super::{Hasher, RequestId, SessionId};
 use hashlink::LinkedHashMap;
-use std::collections::VecDeque;
+use indexmap::IndexMap;
 
 /// Where a waiter could run: bit 0 is the cloud, then one bit per card. It
 /// stays fixed while the request waits, so a wake skips whole lanes at once.
 pub(super) type Class = u8;
+/// Only the cloud: what a permit can start.
+pub(super) const CLOUD: Class = 1;
 const LANES: usize = 8;
-const EVERY_LANE: [bool; LANES] = [true; LANES];
+const END: usize = usize::MAX;
+
+/// What `expire` learns about a waiter. A lane is in wait order, so a
+/// `Young` one ends its lane.
+pub(super) enum Age {
+    Expired,
+    Young,
+    /// Keeps its place but waits on no clock, such as a granted request.
+    Held,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct List {
+    first: usize,
+    last: usize,
+}
+
+impl List {
+    const EMPTY: Self = Self {
+        first: END,
+        last: END,
+    };
+}
 
 // A worker is a cache identity, not an extra turn. Unattributed clients
 // share one bucket. Only a successful grant moves a root to the back.
 // Inside a root, `seq` restores arrival order across the lanes.
-#[derive(Debug, Default)]
-struct Lanes([VecDeque<(u64, RequestId)>; LANES]);
+#[derive(Debug)]
+struct Bucket([List; LANES]);
 
-impl Lanes {
+impl Bucket {
     fn is_empty(&self) -> bool {
-        self.0.iter().all(VecDeque::is_empty)
-    }
-
-    // Arrival order across the chosen lanes, without visiting any other lane.
-    fn ordered(&self, pick: [bool; LANES]) -> impl Iterator<Item = (usize, usize, RequestId)> {
-        let mut live = [0usize; LANES];
-        let mut n = 0;
-        for (lane, q) in self.0.iter().enumerate() {
-            if pick[lane] && !q.is_empty() {
-                live[n] = lane;
-                n += 1;
-            }
-        }
-        let mut at = [0usize; LANES];
-        std::iter::from_fn(move || {
-            let lane = live[..n]
-                .iter()
-                .copied()
-                .filter_map(|l| Some((l, self.0[l].get(at[l])?.0)))
-                .min_by_key(|&(_, seq)| seq)?
-                .0;
-            let index = at[lane];
-            at[lane] += 1;
-            Some((lane, index, self.0[lane][index].1))
-        })
-    }
-
-    fn oldest(&self) -> Option<(usize, RequestId)> {
-        self.ordered(EVERY_LANE)
-            .next()
-            .map(|(lane, _, id)| (lane, id))
+        self.0.iter().all(|l| l.first == END)
     }
 }
 
-fn serving(free: Class) -> [bool; LANES] {
-    std::array::from_fn(|lane| lane as Class & free != 0)
+#[derive(Debug, Clone, Copy)]
+struct Node {
+    id: RequestId,
+    seq: u64,
+    lane: usize,
+    prev: usize,
+    next: usize,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct Queue {
-    roots: LinkedHashMap<Option<SessionId>, Lanes, Hasher>,
-    len: usize,
+    roots: LinkedHashMap<Option<SessionId>, Bucket, Hasher>,
+    slots: Vec<Node>,
+    index: IndexMap<RequestId, usize, Hasher>,
+    free: Option<usize>,
     seq: u64,
 }
 
-pub(super) struct Grant<T> {
-    pub(super) root: Option<SessionId>,
-    pub(super) id: RequestId,
-    pub(super) value: T,
-    lane: usize,
-    index: usize,
+// The lane whose cursor has waited longest.
+fn oldest(slots: &[Node], at: &[usize; LANES]) -> Option<usize> {
+    (0..LANES)
+        .filter(|&lane| at[lane] != END)
+        .min_by_key(|&lane| slots[at[lane]].seq)
+}
+
+fn unlink(slots: &mut [Node], free: &mut Option<usize>, bucket: &mut Bucket, i: usize) {
+    let Node {
+        lane, prev, next, ..
+    } = slots[i];
+    let list = &mut bucket.0[lane];
+    if prev == END {
+        list.first = next;
+    } else {
+        slots[prev].next = next;
+    }
+    if next == END {
+        list.last = prev;
+    } else {
+        slots[next].prev = prev;
+    }
+    slots[i].next = free.replace(i).unwrap_or(END);
 }
 
 impl Queue {
     pub(super) fn len(&self) -> usize {
-        self.len
+        self.index.len()
     }
+
     pub(super) fn roots(&self) -> usize {
         self.roots.len()
     }
+
+    fn lane(&self, first: usize) -> impl Iterator<Item = &RequestId> {
+        std::iter::successors((first != END).then_some(first), |&i| {
+            let next = self.slots[i].next;
+            (next != END).then_some(next)
+        })
+        .map(|i| &self.slots[i].id)
+    }
+
+    // Arrival order across the lanes under these cursors.
+    fn merged(&self, mut at: [usize; LANES]) -> impl Iterator<Item = (usize, &RequestId)> {
+        std::iter::from_fn(move || {
+            let lane = oldest(&self.slots, &at)?;
+            let i = at[lane];
+            at[lane] = self.slots[i].next;
+            Some((i, &self.slots[i].id))
+        })
+    }
+
     pub(super) fn iter(&self) -> impl Iterator<Item = &RequestId> {
         self.roots
             .values()
-            .flat_map(|l| l.0.iter().flatten().map(|(_, id)| id))
+            .flat_map(|b| b.0.iter().flat_map(|l| self.lane(l.first)))
     }
 
-    // The oldest waiter of each lane: the only ones a wait limit reaches next.
-    pub(super) fn fronts(&self) -> impl Iterator<Item = RequestId> + '_ {
-        self.roots
-            .values()
-            .flat_map(|l| l.0.iter().filter_map(|q| q.front().map(|&(_, id)| id)))
+    /// Each lane apart, oldest first: only its oldest can hit a wait limit next.
+    pub(super) fn lanes(&self) -> impl Iterator<Item = impl Iterator<Item = &RequestId>> {
+        self.roots.values().flat_map(|b| {
+            b.0.iter()
+                .filter(|l| l.first != END)
+                .map(|l| self.lane(l.first))
+        })
     }
 
     pub(super) fn push(&mut self, root: &Option<SessionId>, class: Class, id: RequestId) {
         self.seq += 1;
-        let entry = (self.seq, id);
+        let i = self.free.unwrap_or(self.slots.len());
         let lane = usize::from(class) % LANES;
+        let mut node = Node {
+            id,
+            seq: self.seq,
+            lane,
+            prev: END,
+            next: END,
+        };
         // Entry::or_insert would move an existing root on every arrival.
-        if let Some(lanes) = self.roots.get_mut(root) {
-            lanes.0[lane].push_back(entry);
+        if let Some(bucket) = self.roots.get_mut(root) {
+            let list = &mut bucket.0[lane];
+            if list.last == END {
+                list.first = i;
+            } else {
+                node.prev = list.last;
+                self.slots[list.last].next = i;
+            }
+            list.last = i;
         } else {
-            let mut lanes = Lanes::default();
-            lanes.0[lane].push_back(entry);
-            self.roots.insert(root.clone(), lanes);
+            let mut bucket = Bucket([List::EMPTY; LANES]);
+            bucket.0[lane] = List { first: i, last: i };
+            self.roots.insert(root.clone(), bucket);
         }
-        self.len += 1;
+        if i == self.slots.len() {
+            self.slots.push(node);
+        } else {
+            let next = self.slots[i].next;
+            self.free = (next != END).then_some(next);
+            self.slots[i] = node;
+        }
+        self.index.insert(id, i);
     }
 
     pub(super) fn cancel(&mut self, root: &Option<SessionId>, id: RequestId) {
-        let Some(lanes) = self.roots.get_mut(root) else {
-            return;
-        };
-        for lane in &mut lanes.0 {
-            if let Some(i) = lane.iter().position(|&(_, job)| job == id) {
-                lane.remove(i);
-                self.len -= 1;
-                break;
+        if let Some(i) = self.index.swap_remove(&id) {
+            let Some(bucket) = self.roots.get_mut(root) else {
+                return;
+            };
+            unlink(&mut self.slots, &mut self.free, bucket, i);
+            if bucket.is_empty() {
+                self.roots.remove(root);
             }
-        }
-        if lanes.is_empty() {
-            self.roots.remove(root);
         }
     }
 
-    pub(super) fn expire(&mut self, mut expired: impl FnMut(RequestId) -> bool) {
-        self.roots.retain_with_order(|_, lanes| {
-            // Each enqueue starts a new wait. Stop at the oldest survivor.
-            while let Some((lane, id)) = lanes.oldest()
-                && expired(id)
-            {
-                lanes.0[lane].pop_front();
-                self.len -= 1;
+    /// Visits waiters oldest first within each root, never past the first
+    /// `Young` one of a lane.
+    pub(super) fn expire(&mut self, mut age: impl FnMut(RequestId) -> Age) {
+        let Self {
+            roots,
+            slots,
+            index,
+            free,
+            ..
+        } = self;
+        roots.retain_with_order(|_, bucket| {
+            let mut at = bucket.0.map(|l| l.first);
+            while let Some(lane) = oldest(slots, &at) {
+                let i = at[lane];
+                let Node { id, next, .. } = slots[i];
+                match age(id) {
+                    Age::Expired => {
+                        index.swap_remove(&id);
+                        unlink(slots, free, bucket, i);
+                        at[lane] = next;
+                    }
+                    Age::Young => at[lane] = END,
+                    Age::Held => at[lane] = next,
+                }
             }
-            !lanes.is_empty()
+            !bucket.is_empty()
         });
     }
 
-    // FIFO among the waiters `free` could serve. Others are never visited.
+    /// FIFO among the waiters `free` could serve. Others are never visited.
     pub(super) fn select<T>(
         &self,
         free: Class,
         choose: impl Fn(RequestId) -> Option<T>,
-    ) -> Option<Grant<T>> {
-        let pick = serving(free);
-        self.roots.iter().find_map(|(root, lanes)| {
-            lanes.ordered(pick).find_map(|(lane, index, id)| {
-                choose(id).map(|value| Grant {
-                    root: root.clone(),
-                    id,
-                    value,
-                    lane,
-                    index,
-                })
-            })
+    ) -> Option<(RequestId, usize, T)> {
+        self.roots.values().find_map(|bucket| {
+            let at = std::array::from_fn(|lane| {
+                if lane as Class & free != 0 {
+                    bucket.0[lane].first
+                } else {
+                    END
+                }
+            });
+            self.merged(at)
+                .find_map(|(i, &id)| choose(id).map(|t| (id, i, t)))
         })
     }
 
-    pub(super) fn grant<T>(&mut self, grant: &Grant<T>) {
-        if let Some(lanes) = self.roots.to_back(&grant.root) {
-            let removed = lanes.0[grant.lane].remove(grant.index);
-            debug_assert_eq!(removed.map(|(_, id)| id), Some(grant.id));
-            self.len -= 1;
-            if lanes.is_empty() {
-                self.roots.remove(&grant.root);
+    pub(super) fn start(&mut self, root: &Option<SessionId>, id: RequestId) {
+        if let Some(&i) = self.index.get(&id) {
+            self.grant(root, i);
+        }
+    }
+
+    pub(super) fn grant(&mut self, root: &Option<SessionId>, i: usize) {
+        if let Some(bucket) = self.roots.to_back(root) {
+            self.index.swap_remove(&self.slots[i].id);
+            unlink(&mut self.slots, &mut self.free, bucket, i);
+            if bucket.is_empty() {
+                self.roots.remove(root);
             }
         }
     }

@@ -110,7 +110,7 @@ impl Micro {
     }
 }
 
-pub const CAP: Micro = Micro(50_000);
+pub const CAP: Micro = Micro(20_000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
 pub struct Spend(u64);
@@ -288,21 +288,6 @@ impl RequestId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum Effort {
-    Max,
-    High,
-}
-
-impl Effort {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Max => "max",
-            Self::High => "high",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum Gpu {
     Rtx5090,
@@ -325,12 +310,6 @@ impl Gpu {
         match self {
             Self::Rtx5090 => "RTX 5090",
             Self::Rtx3090 => "RTX 3090",
-        }
-    }
-    pub const fn effort(self) -> Effort {
-        match self {
-            Self::Rtx5090 => Effort::Max,
-            Self::Rtx3090 => Effort::High,
         }
     }
 }
@@ -381,7 +360,7 @@ mod tests {
     #[test]
     fn spend_rounds_up_and_saturates() {
         assert_eq!(Spend::of(Tokens::new(1), Micro::new(1)), Spend::new(1));
-        assert_eq!(Spend::of(Tokens::new(1_000_000), CAP).get(), 50_000);
+        assert_eq!(Spend::of(Tokens::new(1_000_000), CAP).get(), 20_000);
         assert_eq!(
             Spend::of(Tokens::new(u32::MAX), Micro::new(u64::MAX)),
             Spend::new(u64::MAX)

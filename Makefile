@@ -1,4 +1,4 @@
-.PHONY: all verify install bench profile dst mutants fuzz
+.PHONY: all verify install bench profile dst mutants fuzz baseline baseline-build
 all:
 	cargo build --locked --release
 
@@ -13,6 +13,12 @@ dst:
 
 bench:
 	cargo bench --locked -p ai-deals-core --bench core
+
+baseline-build:
+	nice -n 10 cargo build --locked --offline --release --example baseline --target-dir target/baseline -j 2
+
+baseline: baseline-build
+	python3 benchmarks/baseline.py $(BASELINE_ARGS)
 
 profile:
 	bin=$$(cargo bench --locked -p ai-deals-core --bench core --profile profiling --no-run --message-format=json 2>/dev/null | jq -r 'select(.executable != null) | .executable' | tail -1); \

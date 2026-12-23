@@ -8,9 +8,13 @@ use ai_deals_core::{
     book::{Heartbeat, MAX_SELLERS, Market, Offer, Speeds, TTL_MS},
     core::{
         Arrival, Attempt, Cause, Core, Dispatch, EJECT_MAX_MS, Effect, GPU_DOWN_MS, Input, Lane,
-        MAX_WAITING, REPLY, Refusal, Usage, WAIT_LIMIT_MS, reply_budget,
+        MAX_TRIED, MAX_WAITING, REPLY, Refusal, Usage, WAIT_LIMIT_MS,
+        pacing::{Decision, Pacing, Signal},
+        reply_budget,
     },
-    domain::{CAP, Gpu, Millis, ModelId, RequestId, SellerId, SessionId, Spend, Tokens, Tps},
+    domain::{
+        CAP, Gpu, Millis, ModelId, RequestId, Score, SellerId, SessionId, Spend, Tokens, Tps,
+    },
     exchange::{Event as Wire, Exchange, Step},
 };
 use rand::{Rng as _, RngCore, SeedableRng};
@@ -33,6 +37,8 @@ const SELLERS: [&str; 6] = ["alpha", "bravo", "charlie", "delta", "echo", "foxtr
 const SESSIONS: u64 = 12;
 const STEPS: usize = 4_000;
 const START: Millis = Millis::new(1_800_000_000_000);
+
+type SimResult<T> = Result<T, &'static str>;
 
 struct Rng(ChaCha8Rng);
 
@@ -91,6 +97,10 @@ enum Event {
     Duplicate,
     Books,
     Tick,
+    Wake,
+    RetryReady {
+        id: RequestId,
+    },
     Fail {
         id: RequestId,
         attempt: u32,
@@ -124,6 +134,8 @@ struct Live {
     current: Option<Dispatch>,
     committed: Option<Option<SellerId>>,
     tried: Vec<ModelId>,
+    throttles: usize,
+    deferred: bool,
     gpus: u8,
     // The reply being relayed, driven through the same exchange as the shell.
     wire: Option<Exchange>,
@@ -143,6 +155,7 @@ struct World {
     seq: u64,
     queue: BTreeMap<(Millis, u64), Event>,
     core: Core,
+    pacing: Option<Pacing>,
     effects: Vec<Effect>,
     live: BTreeMap<RequestId, Live>,
     next_id: u64,
@@ -156,6 +169,7 @@ struct World {
     trace: DefaultHasher,
     stats: Stats,
     armed: Option<Millis>,
+    woken: Option<Millis>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -176,7 +190,7 @@ fn num(n: u64) -> Option<Number> {
 }
 
 impl World {
-    fn new(seed: u64) -> Self {
+    fn new(seed: u64, paced: bool) -> Self {
         let mut rng = Rng::seeded(seed);
         let swarm = Swarm::draw(&mut rng);
         let mut w = Self {
@@ -185,7 +199,12 @@ impl World {
             now: START,
             seq: 0,
             queue: BTreeMap::new(),
-            core: Core::default(),
+            core: if paced {
+                Core::paced(false)
+            } else {
+                Core::default()
+            },
+            pacing: paced.then(Pacing::default),
             effects: Vec::with_capacity(64),
             live: BTreeMap::new(),
             next_id: 1,
@@ -199,6 +218,7 @@ impl World {
             trace: DefaultHasher::new(),
             stats: Stats::default(),
             armed: None,
+            woken: None,
         };
         w.schedule(0, Event::Books);
         w.schedule(0, Event::Arrive);
@@ -316,29 +336,42 @@ impl World {
             _ => self.rng.below(120_000) as u32,
         });
         let requested = Tokens::new(self.rng.below(40_000) as u32);
-        self.live.insert(
-            id,
-            Live {
-                lane,
-                session: session.clone(),
-                context,
-                attempt: 0,
-                current: None,
-                committed: None,
-                tried: Vec::new(),
-                gpus: 0,
-                wire: None,
-            },
-        );
-        self.stats.arrived += 1;
-        self.step(Input::Arrive(Arrival {
+        self.submit(Arrival {
             root: SessionId::try_from(format!("root{}", id.get() % 15)).ok(),
             id,
             session,
             lane,
             context,
             requested,
-        }));
+        });
+    }
+
+    fn submit(&mut self, arrival: Arrival) {
+        let Arrival {
+            id,
+            lane,
+            context,
+            requested,
+            ..
+        } = arrival;
+        self.live.insert(
+            id,
+            Live {
+                lane,
+                session: arrival.session.clone(),
+                context,
+                attempt: 0,
+                current: None,
+                committed: None,
+                tried: Vec::new(),
+                throttles: 0,
+                deferred: false,
+                gpus: 0,
+                wire: None,
+            },
+        );
+        self.stats.arrived += 1;
+        self.step(Input::Arrive(arrival));
         let touched = self.effects.iter().any(|e| matches!(e, Effect::Dispatch { id: x, .. } | Effect::Reject { id: x, .. } if *x == id));
         assert!(touched || self.core.holds(id), "arrival {id:?} vanished");
         if reply_budget(context, requested).is_none() {
@@ -357,15 +390,58 @@ impl World {
 
     fn step(&mut self, input: Input) {
         format!("{:?}{input:?}", self.now).hash(&mut self.trace);
-        let mut out = std::mem::take(&mut self.effects);
-        out.clear();
-        self.core.step(self.now, input, &mut out);
-        self.core
-            .check()
-            .unwrap_or_else(|v| panic!("core invariant: {v}"));
+        self.effects.clear();
+        self.core.step(self.now, input, &mut self.effects);
+        self.observe_effects(false);
+    }
+
+    fn permit(&mut self) -> SimResult<Option<RequestId>> {
+        let Some(pacing) = self.pacing.filter(|_| self.core.needs_permit()) else {
+            return Ok(None);
+        };
+        let (next, action) = pacing.transition(self.now, Signal::Start { spacing_ms: 50 });
+        if action == Decision::Requeue {
+            let wait = i64::try_from(pacing.wait_ms(self.now)).map_err(|_| "pacing wait")?;
+            assert!(wait > 0);
+            // The shell's permit loop sleeps out the pacing wait. Without this
+            // event only an unrelated one would lead to the permit.
+            let at = self.now.after(wait);
+            if self.woken != Some(at) {
+                self.woken = Some(at);
+                self.schedule(wait, Event::Wake);
+            }
+            return Ok(None);
+        }
+        assert_eq!(action, Decision::Send);
+        assert_eq!(pacing.wait_ms(self.now), 0);
+        self.effects.clear();
+        let granted = self.core.grant_cloud(self.now, &mut self.effects);
+        let id = match self.effects.as_slice() {
+            [] if !granted => None,
+            [Effect::Dispatch { id, dispatch }]
+                if granted && matches!(dispatch.attempt, Attempt::Cloud(_)) =>
+            {
+                assert!(self.core.start_cloud(self.now, *id));
+                self.pacing = Some(next);
+                Some(*id)
+            }
+            _ => return Err("a permit must launch exactly one cloud attempt or remain unused"),
+        };
+        (self.now, id).hash(&mut self.trace);
+        self.observe_effects(granted);
+        Ok(id)
+    }
+
+    fn observe_effects(&mut self, granted: bool) {
+        assert_eq!(self.core.check(), Ok(()));
+        let out = std::mem::take(&mut self.effects);
+        let before = self.stats.cloud;
         for e in &out {
             format!("{e:?}").hash(&mut self.trace);
             self.observe(e);
+        }
+        if self.pacing.is_some() {
+            assert_eq!(self.stats.cloud - before, u64::from(granted));
         }
         assert_eq!(
             self.core.cards().map(|c| c.busy),
@@ -374,6 +450,7 @@ impl World {
         );
         assert!(self.busy.iter().all(|&b| b <= Gpu::SLOTS));
         let status = self.core.status(self.now);
+        assert_eq!(status.inflight, self.live.len());
         assert_eq!(
             status.sessions,
             self.affinity.len(),
@@ -407,7 +484,7 @@ impl World {
             prior == 0 || (prior == 1 && l.tried.last() == Some(&route.model)),
             "only one immediate retry is allowed per model"
         );
-        assert!(l.tried.len() < ai_deals_core::core::MAX_TRIED);
+        assert!(l.tried.len() + l.throttles < MAX_TRIED);
         let beat = self.beat.as_ref().expect("cloud without books");
         assert!(
             route.score > beat.local,
@@ -431,7 +508,9 @@ impl World {
                 .find(|x| &x.id == s)
                 .expect("seller outside book");
             assert!(
-                seller.output <= CAP && seller.output <= route.output && seller.input == p.input
+                seller.output <= CAP
+                    && seller.output <= route.output
+                    && seller.input_at(route.floor) == p.input
             );
             assert!(seller.floor >= route.floor, "seller below route floor");
             assert!(
@@ -493,22 +572,20 @@ impl World {
     fn observe(&mut self, e: &Effect) {
         match e {
             Effect::Dispatch { id, dispatch } => {
-                let l = self
-                    .live
-                    .get(id)
-                    .expect("dispatch for unknown request")
-                    .clone();
+                let l = self.live.get(id).expect("dispatch for unknown request");
+                assert!(usize::try_from(l.attempt).is_ok_and(|n| n < MAX_TRIED + Gpu::ALL.len()));
+                assert!(!l.deferred, "retry dispatched before readiness");
                 assert!(l.committed.is_none(), "replay after output");
                 assert!(l.current.is_none(), "two attempts at once");
                 let budget = reply_budget(l.context, Tokens::new(u32::MAX)).expect("budget");
                 assert!(dispatch.max_tokens <= budget && dispatch.max_tokens.get() >= 1);
                 match &dispatch.attempt {
                     Attempt::Cloud(route) => {
-                        self.check_cloud(&l, dispatch, route);
+                        self.check_cloud(l, dispatch, route);
                         self.stats.cloud += 1;
                     }
                     Attempt::Local(g) => {
-                        self.check_local(&l, *g);
+                        self.check_local(l, *g);
                         self.busy[g.index()] += 1;
                         self.stats.local += 1;
                     }
@@ -521,7 +598,7 @@ impl World {
                     Attempt::Local(g) => l.gpus |= g.bit(),
                 }
                 let attempt = l.attempt;
-                self.gateway(*id, attempt, dispatch.clone());
+                self.gateway(*id, attempt, dispatch);
             }
             Effect::Reject {
                 id,
@@ -560,7 +637,7 @@ impl World {
         }
     }
 
-    fn gateway(&mut self, id: RequestId, attempt: u32, d: Dispatch) {
+    fn gateway(&mut self, id: RequestId, attempt: u32, d: &Dispatch) {
         let delay = 1 + self.rng.below(3_000) as i64;
         let fail = self.faults
             && self.rng.chance(match d.attempt {
@@ -569,6 +646,9 @@ impl World {
             });
         if fail {
             let cause = match self.rng.below(5) {
+                3 if self.pacing.is_some() && matches!(d.attempt, Attempt::Cloud(_)) => {
+                    Cause::Status(429)
+                }
                 0 => Cause::Connect,
                 1 => Cause::Timeout,
                 2 => Cause::Stream,
@@ -615,7 +695,7 @@ impl World {
             .filter(|l| l.attempt == attempt && l.current.is_some())
     }
 
-    fn release(&mut self, id: RequestId) -> Option<Live> {
+    fn release(&mut self, id: RequestId) -> Option<()> {
         let l = self.live.get_mut(&id)?;
         if let Some(Dispatch {
             attempt: Attempt::Local(g),
@@ -624,23 +704,56 @@ impl World {
         {
             self.busy[g.index()] -= 1;
         }
-        Some(l.clone())
+        Some(())
     }
 
-    fn fail(&mut self, id: RequestId, attempt: u32, cause: Cause) {
-        let Some(l) = self.current(id, attempt) else {
+    fn throttle(&mut self) {
+        let Some(pacing) = self.pacing else {
             return;
         };
-        if l.committed.is_some() {
-            return;
+        let signal = Signal::Limited {
+            status: 429,
+            retry_ms: Some(2_000),
+            backoff_ms: 1_000,
+        };
+        let remaining = pacing.cooldown_ms(self.now);
+        let (next, action) = pacing.transition(self.now, signal);
+        if remaining == 0 {
+            assert_eq!(action, Decision::SlowDown);
+            assert_eq!(next.cooldown_ms(self.now), 3_000);
+        } else {
+            assert_eq!(action, Decision::Unchanged);
+            assert_eq!(next.cooldown_ms(self.now), remaining.max(2_000));
         }
-        let was = l.current.clone().unwrap();
+        self.pacing = Some(next);
+    }
+
+    fn fail(&mut self, id: RequestId, attempt: u32, cause: Cause) -> SimResult<()> {
+        let Some(was) = self
+            .current(id, attempt)
+            .filter(|l| l.committed.is_none())
+            .and_then(|l| l.current.clone())
+        else {
+            return Ok(());
+        };
         let billed = matches!(was.attempt, Attempt::Cloud(_))
             && matches!(cause, Cause::Status(_) | Cause::Stream)
+            && self.faults
             && self.rng.chance(15);
         let failure = self.failing_reply(cause, billed);
         assert_eq!(failure.cause, cause, "exchange misread the reply");
-        if matches!(was.attempt, Attempt::Cloud(_)) {
+        let l = self.live.get_mut(&id).ok_or("failed attempt disappeared")?;
+        if let Attempt::Cloud(route) = &was.attempt {
+            if matches!(cause, Cause::Status(401..=403)) {
+                l.lane = Lane::Local;
+            } else if cause == Cause::Status(429) {
+                assert_eq!(l.tried.pop().as_ref(), Some(&route.model));
+                l.throttles += 1;
+                self.throttle();
+            }
+            if !matches!(cause, Cause::Status(400 | 404 | 413)) {
+                self.pristine = false;
+            }
             if let Some(usage) = failure.bill {
                 assert!(billed, "bill from a reply that carried none");
                 let before = self.stats.overcharges;
@@ -653,26 +766,33 @@ impl World {
             } else {
                 assert!(!billed, "the failed attempt's bill was lost");
             }
-            if matches!(cause, Cause::Status(401 | 402 | 403 | 429)) {
-                self.live.get_mut(&id).unwrap().lane = Lane::Local;
-            }
+        } else if let Attempt::Local(g) = was.attempt
+            && matches!(cause, Cause::Connect | Cause::Timeout)
+        {
+            *self.down.get_mut(g.index()).ok_or("unknown GPU")? = self.now.after(GPU_DOWN_MS);
         }
-        self.release(id);
-        match was.attempt {
-            Attempt::Local(g) if matches!(cause, Cause::Connect | Cause::Timeout) => {
-                self.down[g.index()] = self.now.after(GPU_DOWN_MS);
-            }
-            Attempt::Cloud(_) if !matches!(cause, Cause::Status(400 | 404 | 413)) => {
-                self.pristine = false
-            }
-            _ => (),
-        }
+        self.release(id).ok_or("failed attempt disappeared")?;
         self.stats.failovers += 1;
-        self.step(Input::Failed {
-            id,
-            cause: failure.cause,
-            seller: None,
-        });
+        if self.pacing.is_some() && !matches!(cause, Cause::Status(400..=499)) {
+            self.effects.clear();
+            let deferred =
+                self.core
+                    .defer_failure(self.now, id, failure.cause, None, &mut self.effects);
+            assert_eq!(self.core.holds(id), deferred);
+            if deferred {
+                self.live.get_mut(&id).ok_or("missing retry")?.deferred = true;
+                let delay = self.rng.0.random_range(1_000..5_000);
+                self.schedule(delay, Event::RetryReady { id });
+            }
+            self.observe_effects(false);
+        } else {
+            self.step(Input::Failed {
+                id,
+                cause: failure.cause,
+                seller: None,
+            });
+        }
+        Ok(())
     }
 
     // Cut bytes at random places, as a socket would.
@@ -755,7 +875,7 @@ impl World {
             format!("{quiet}data: {{\"choices\":[{{\"delta\":{{\"content\":\"a\"}}}}]}}\n");
         let steps = self.feed(&mut wire, opening.as_bytes());
         assert!(
-            matches!(steps.first(), Some(Step::Commit(_))),
+            matches!(steps.first(), Some(Step::Commit { leftover: 0, .. })),
             "a visible reply did not commit: {steps:?}"
         );
         let live = self.live.get_mut(&id).unwrap();
@@ -907,7 +1027,7 @@ impl World {
         assert!(self.core.holds(id), "duplicate evicted the original");
     }
 
-    fn handle(&mut self, event: Event) {
+    fn handle(&mut self, event: Event) -> SimResult<()> {
         match event {
             Event::Arrive => {
                 if self.faults {
@@ -955,7 +1075,18 @@ impl World {
             // Sans-IO timers: the core names its next deadline and the world
             // ticks only then. A missed deadline strands requests at drain.
             Event::Tick => self.step(Input::Tick),
-            Event::Fail { id, attempt, cause } => self.fail(id, attempt, cause),
+            // `permit` follows every event; this one only ends a pacing wait.
+            Event::Wake => (),
+            Event::RetryReady { id } => {
+                if let Some(l) = self.live.get_mut(&id) {
+                    assert!(l.deferred);
+                    l.deferred = false;
+                }
+                self.effects.clear();
+                self.core.retry_ready(self.now, id, &mut self.effects);
+                self.observe_effects(false);
+            }
+            Event::Fail { id, attempt, cause } => self.fail(id, attempt, cause)?,
             Event::Commit {
                 id,
                 attempt,
@@ -977,28 +1108,45 @@ impl World {
             Event::Finish { id, attempt } => self.finish(id, attempt),
             Event::Cancel { id } => self.cancel(id),
         }
+        Ok(())
     }
 
-    fn pop(&mut self) -> bool {
-        let Some(((at, _), event)) = self.queue.pop_first() else {
-            return false;
-        };
+    fn pop(&mut self) -> SimResult<()> {
+        let ((at, _), event) = self.queue.pop_first().ok_or("empty event queue")?;
         assert!(at >= self.now, "time went backwards");
         self.now = at;
-        self.handle(event);
-        true
+        self.handle(event)
     }
 
-    fn run(mut self) -> (u64, Stats) {
-        for _ in 0..STEPS {
-            assert!(self.pop());
+    fn advance_to(&mut self, at: Millis) -> SimResult<()> {
+        assert!(at >= self.now);
+        while self
+            .queue
+            .first_key_value()
+            .is_some_and(|((time, _), _)| *time <= at)
+        {
+            self.pop()?;
         }
+        self.now = at;
+        Ok(())
+    }
+
+    fn run(mut self) -> SimResult<(u64, Stats)> {
+        for _ in 0..STEPS {
+            self.pop()?;
+            self.permit()?;
+        }
+        self.drain()
+    }
+
+    fn drain(mut self) -> SimResult<(u64, Stats)> {
         self.faults = false;
         let deadline = self
             .now
             .after(WAIT_LIMIT_MS + TTL_MS + MARATHON_MS as i64 + 120_000);
         while !self.live.is_empty() && self.now < deadline {
-            assert!(self.pop());
+            self.pop()?;
+            self.permit()?;
         }
         assert!(
             self.live.is_empty(),
@@ -1006,8 +1154,16 @@ impl World {
             self.live.keys().take(8).collect::<Vec<_>>()
         );
         let status = self.core.status(self.now);
-        assert_eq!((status.inflight, status.waiting), (0, 0));
+        assert_eq!(
+            (status.inflight, status.waiting, status.cloud_busy),
+            (0, 0, 0)
+        );
+        assert!(!self.core.needs_permit());
         assert_eq!(self.busy, [0, 0]);
+        assert_eq!(
+            self.stats.arrived,
+            self.stats.finished + self.stats.cancelled + self.stats.rejected.iter().sum::<u64>()
+        );
         assert_eq!(
             status.ledger.arrived,
             self.stats.arrived + self.stats.duplicates
@@ -1030,7 +1186,7 @@ impl World {
                 self.stats.failovers
             )
         );
-        (self.trace.finish(), self.stats)
+        Ok((self.trace.finish(), self.stats))
     }
 }
 
@@ -1140,16 +1296,21 @@ fn admission_burst(seed: u64) -> Stats {
 }
 
 #[test]
-fn simulation_holds_every_invariant() {
+fn simulation_holds_every_invariant() -> Result<(), String> {
     use rayon::prelude::*;
     let seeds = seeds();
-    let burst = admission_burst(seeds[0]);
-    let outcome: Result<Stats, u64> = seeds
+    let burst = admission_burst(*seeds.first().ok_or("no DST seeds")?);
+    let total = seeds
         .into_par_iter()
-        .map(|seed| std::panic::catch_unwind(|| World::new(seed).run().1).map_err(|_| seed))
-        .try_reduce(Stats::default, |a, b| Ok(a.add(b)));
-    let total = outcome
-        .unwrap_or_else(|seed| panic!("DST failed: rerun with DST_SEED={seed}"))
+        .flat_map_iter(|seed| [false, true].map(|paced| (seed, paced)))
+        .map(|(seed, paced)| {
+            std::panic::catch_unwind(|| World::new(seed, paced).run())
+                .map_err(|_| "invariant failed")
+                .flatten()
+                .map(|(_, stats)| stats)
+                .map_err(|error| format!("{error}: rerun with DST_SEED={seed}, paced={paced}"))
+        })
+        .try_reduce(Stats::default, |a, b| Ok(a.add(b)))?
         .add(burst);
     assert!(
         total.cloud > 0
@@ -1162,15 +1323,181 @@ fn simulation_holds_every_invariant() {
         "{total:?}"
     );
     eprintln!("{total:?}");
+    Ok(())
 }
 
 #[test]
-fn simulation_is_deterministic() {
+fn simulation_is_deterministic() -> SimResult<()> {
     for seed in seeds().into_iter().take(8) {
-        assert_eq!(
-            World::new(seed).run().0,
-            World::new(seed).run().0,
-            "seed {seed} diverged"
-        );
+        for paced in [false, true] {
+            assert_eq!(
+                World::new(seed, paced).run()?,
+                World::new(seed, paced).run()?,
+                "seed {seed}, paced={paced} diverged"
+            );
+        }
     }
+    Ok(())
+}
+
+fn paced_world() -> Result<World, Box<dyn std::error::Error>> {
+    let mut w = World::new(0xA1DE_A150, true);
+    w.faults = false;
+    let offer = Offer {
+        provider_id: Some("alpha".into()),
+        effective_input_per_1m: num(100),
+        effective_output_per_1m: num(1_000),
+        direct_input_per_1m: num(100_000),
+        direct_output_per_1m: num(500_000),
+        healthy: true,
+        available: true,
+        pricing_mode: Some("per_token".into()),
+        ..Offer::default()
+    };
+    let offers = [offer];
+    let mut markets = Vec::with_capacity(MAX_TRIED);
+    for i in 0..MAX_TRIED {
+        markets.push(Market::new(
+            ModelId::try_from(format!("model-{i}"))?,
+            Score::try_from(55.0)?,
+            START,
+            &offers,
+            &Speeds::new(),
+            START,
+        )?);
+    }
+    let beat = Heartbeat::new(START, Score::try_from(24.0)?, markets);
+    w.beat = Some(beat.clone());
+    w.step(Input::Books(beat));
+    Ok(w)
+}
+
+#[test]
+fn revocations_preserve_position_and_original_expiry() -> Result<(), Box<dyn std::error::Error>> {
+    let mut w = paced_world()?;
+    let id = RequestId::new(1);
+    let arrive = |n| {
+        Input::Arrive(Arrival {
+            id: RequestId::new(n),
+            root: None,
+            session: None,
+            lane: Lane::Auto,
+            context: Tokens::new(100),
+            requested: Tokens::new(100),
+        })
+    };
+    let c = &mut w.core;
+    let mut out = Vec::new();
+    c.step(START, arrive(1), &mut out);
+    for offset in 1..=32 {
+        let at = START.after(offset * 1000);
+        assert!(c.grant_cloud(at, &mut out));
+        assert!(matches!(out.as_slice(), [Effect::Dispatch { id: job, .. }] if *job == id));
+        out.clear();
+        if offset == 32 {
+            c.step(at, arrive(2), &mut out);
+        }
+        c.revoke_cloud(at, id, &mut out);
+        assert!(out.is_empty());
+        let status = c.status(at);
+        assert_eq!(
+            (
+                status.ledger.cloud,
+                status.cloud_busy,
+                status.ledger.failovers
+            ),
+            (0, 0, 0)
+        );
+        c.check()?;
+    }
+    let retry = START.after(33_000);
+    assert!(c.grant_cloud(retry, &mut out));
+    assert!(matches!(out.as_slice(), [Effect::Dispatch { id: job, .. }] if *job == id));
+    out.clear();
+    c.revoke_cloud(retry, id, &mut out);
+    let at = START.after(WAIT_LIMIT_MS);
+    c.step(at, Input::Tick, &mut out);
+    assert!(matches!(
+        out.as_slice(),
+        [Effect::Reject { id: expired, refusal: Refusal::Waited },
+         Effect::Dispatch { id: young, dispatch: Dispatch { attempt: Attempt::Local(_), .. } }]
+            if *expired == id && *young == RequestId::new(2)
+    ));
+    assert!(!c.holds(id));
+    assert_eq!(c.status(at).waiting, 0);
+    c.check()?;
+    Ok(())
+}
+
+#[test]
+fn shared_throttle_preserves_root_turns_and_skips_cancellations()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut w = paced_world()?;
+    for (id, root) in [(1, "a"), (2, "a"), (3, "a"), (4, "b"), (5, "b"), (6, "c")] {
+        w.submit(Arrival {
+            id: RequestId::new(id),
+            root: Some(SessionId::try_from(root)?),
+            session: None,
+            lane: Lane::Auto,
+            context: Tokens::new(100),
+            requested: Tokens::new(100),
+        });
+    }
+    assert_eq!(w.permit()?, Some(RequestId::new(1)));
+    w.fail(RequestId::new(1), 1, Cause::Status(429))?;
+    w.cancel(RequestId::new(4));
+    assert_eq!(w.core.status(w.now).cloud_busy, 0);
+    for (offset, id) in [
+        (2_999, None),
+        (3_000, Some(5)),
+        (3_049, None),
+        (3_050, Some(6)),
+        (3_100, Some(2)),
+        (3_150, Some(3)),
+        (3_200, Some(1)),
+    ] {
+        w.advance_to(START.after(offset))?;
+        assert_eq!(w.permit()?, id.map(RequestId::new));
+        if id == Some(5) {
+            w.fail(RequestId::new(5), 1, Cause::Status(503))?;
+            w.cancel(RequestId::new(5));
+        }
+    }
+    let (_, stats) = w.drain()?;
+    assert_eq!((stats.cloud, stats.finished, stats.cancelled), (6, 4, 2));
+    Ok(())
+}
+
+#[test]
+fn throttles_and_deferred_retries_share_the_cloud_budget() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut w = paced_world()?;
+    let id = RequestId::new(1);
+    w.submit(Arrival {
+        id,
+        root: None,
+        session: None,
+        lane: Lane::Auto,
+        context: Tokens::new(100),
+        requested: Tokens::new(100),
+    });
+    assert_eq!(w.permit()?, Some(id));
+    w.fail(id, 1, Cause::Status(429))?;
+    w.advance_to(START.after(3_000))?;
+    assert_eq!(w.permit()?, Some(id));
+    w.fail(id, 2, Cause::Status(503))?;
+    w.advance_to(START.after(3_050))?;
+    assert_eq!(w.permit()?, None);
+    assert_eq!(w.core.status(w.now).cloud_busy, 0);
+    w.advance_to(START.after(8_000))?;
+    for attempt in 3..=u32::try_from(MAX_TRIED)? {
+        assert_eq!(w.permit()?, Some(id));
+        w.fail(id, attempt, Cause::Status(404))?;
+        w.advance_to(w.now.after(50))?;
+    }
+    assert_eq!(w.permit()?, None);
+    let (_, stats) = w.drain()?;
+    assert_eq!(stats.cloud, u64::try_from(MAX_TRIED)?);
+    assert_eq!((stats.local, stats.finished), (1, 1));
+    Ok(())
 }

@@ -9,6 +9,18 @@ pub const SCAN_CONCURRENCY: usize = 5;
 pub const PAGE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const MAX_PAGE: usize = 12_000_000;
 
+/// Flush small SSE frames without waiting for a delayed ACK on reused connections.
+pub fn low_latency(
+    listener: tokio::net::TcpListener,
+) -> impl axum::serve::Listener<Io = tokio::net::TcpStream, Addr = std::net::SocketAddr> {
+    use axum::serve::ListenerExt;
+    listener.tap_io(|socket| {
+        if let Err(error) = socket.set_nodelay(true) {
+            eprintln!("ai-deals: setting TCP_NODELAY: {error}");
+        }
+    })
+}
+
 pub fn client() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .tcp_nodelay(true)

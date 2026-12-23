@@ -1,6 +1,6 @@
 use ai_deals_core::{
     book::{Heartbeat, Market, Offer, Speeds},
-    core::{Arrival, Core, Effect, Input, Lane, Usage},
+    core::{Arrival, Cause, Core, Effect, Input, Lane, Usage},
     domain::{Gpu, Millis, ModelId, RequestId, Score, SellerId, SessionId, Spend, Tokens, Tps},
     wire::{Body, Precommit, Tail, Verdict},
 };
@@ -47,23 +47,7 @@ fn speeds() -> Speeds {
 }
 
 fn heartbeat() -> Heartbeat {
-    let speeds = speeds();
-    let book = offers(64);
-    let markets = MODELS
-        .iter()
-        .map(|(m, s)| {
-            Market::new(
-                ModelId::try_from(*m).unwrap(),
-                Score::try_from(*s).unwrap(),
-                NOW,
-                &book,
-                &speeds,
-                NOW,
-            )
-            .unwrap()
-        })
-        .collect();
-    Heartbeat::new(NOW, Score::try_from(24.0).unwrap(), markets)
+    heartbeat_from(&offers(64))
 }
 
 fn arrival(id: u64, lane: Lane) -> Input {
@@ -99,6 +83,163 @@ fn sse() -> Vec<u8> {
     s.extend_from_slice(br#"data: {"choices":[{"index":0,"delta":{"content":"Here"}}]}"#);
     s.extend_from_slice(b"\n\n");
     s
+}
+
+fn surrogate_body() -> Vec<u8> {
+    let mut body = Vec::with_capacity(64 * 1024);
+    body.extend_from_slice(br#"{"model":"auto","stream":true,"max_tokens":16000,"messages":["#);
+    for i in 0..50 {
+        if i > 0 {
+            body.push(b',');
+        }
+        body.extend_from_slice(br#"{"role":"user","content":""#);
+        body.resize(body.len() + 200, b'x');
+        body.extend_from_slice(br#"\ud800"}"#);
+    }
+    body.extend_from_slice(b"]}");
+    body
+}
+
+fn retry_benches(c: &mut Criterion) {
+    let beat = heartbeat();
+    let body = chat_body(30);
+    let mut g = c.benchmark_group("retry");
+    g.throughput(Throughput::Elements(1));
+    // One arrival, then the full MAX_TRIED-style walk: every failed attempt
+    // re-renders the outbound body for the next seller.
+    g.bench_function("failed_attempt_render_walk", |b| {
+        let parsed = Body::parse(&body).unwrap();
+        let mut out = Vec::with_capacity(16);
+        let mut retry = Vec::with_capacity(256);
+        let mut rendered = Vec::with_capacity(body.len() + 1024);
+        let mut id = 2_000_000u64;
+        let mut core = core_for(&beat);
+        b.iter(|| {
+            id += 1;
+            let rid = RequestId::new(id);
+            out.clear();
+            core.step(NOW, arrival(id, Lane::Auto), &mut out);
+            let mut attempts = 0usize;
+            for _ in 0..16u32 {
+                retry.clear();
+                core.step(
+                    NOW,
+                    Input::Failed {
+                        id: rid,
+                        cause: Cause::Status(503),
+                        seller: None,
+                    },
+                    &mut retry,
+                );
+                match retry.first() {
+                    Some(Effect::Dispatch { dispatch, .. }) => {
+                        rendered.clear();
+                        parsed.render(dispatch, &mut rendered);
+                        attempts += 1;
+                    }
+                    _ => break,
+                }
+            }
+            retry.clear();
+            core.step(NOW, Input::Cancelled { id: rid }, &mut retry);
+            black_box((attempts, rendered.len()))
+        });
+    });
+    g.finish();
+}
+
+fn core_for(beat: &Heartbeat) -> Core {
+    let mut core = Core::default();
+    let mut out = Vec::with_capacity(16);
+    core.step(NOW, Input::Books(beat.clone()), &mut out);
+    core
+}
+
+fn queue_benches(c: &mut Criterion) {
+    let mut g = c.benchmark_group("queue");
+    g.throughput(Throughput::Elements(1));
+    // Client cancellation across a waiting local queue: cancel a spread of
+    // queued requests and wake the survivors.
+    g.bench_function("cancel_queued_requests", |b| {
+        b.iter_batched(
+            || {
+                let mut core = Core::default();
+                let mut out = Vec::with_capacity(64);
+                (0..64).for_each(|i| core.step(NOW, arrival(i, Lane::Local), &mut out));
+                (core, out)
+            },
+            |(mut core, mut out)| {
+                out.clear();
+                for i in (0..64).step_by(4) {
+                    core.step(
+                        NOW,
+                        Input::Cancelled {
+                            id: RequestId::new(i),
+                        },
+                        &mut out,
+                    );
+                }
+                black_box(out.len())
+            },
+            BatchSize::SmallInput,
+        );
+    });
+    g.finish();
+}
+
+fn refresh_benches(c: &mut Criterion) {
+    let mut g = c.benchmark_group("refresh");
+    let book = offers(4096);
+    g.throughput(Throughput::Elements((book.len() * MODELS.len()) as u64));
+    g.bench_function("heartbeat_build_4096_offers", |b| {
+        b.iter(|| black_box(heartbeat_from(&book)))
+    });
+    g.throughput(Throughput::Elements(1));
+    // Market refresh while requests are inflight: the Books swap cost the
+    // scheduler pays every 30s beat.
+    g.bench_function("books_swap_inflight", |b| {
+        let mut core = Core::default();
+        let mut out = Vec::with_capacity(256);
+        core.step(NOW, Input::Books(heartbeat()), &mut out);
+        (0..200).for_each(|i| core.step(NOW, arrival(i, Lane::Auto), &mut out));
+        let beat = heartbeat_from(&book);
+        b.iter_batched(
+            || beat.clone(),
+            |fresh| {
+                out.clear();
+                black_box(core.replace_books(NOW, fresh, &mut out))
+            },
+            BatchSize::SmallInput,
+        );
+    });
+    // Status/plan rendering on a populated scheduler after the refresh.
+    g.bench_function("status_populated_plan", |b| {
+        let mut core = Core::default();
+        let mut out = Vec::with_capacity(256);
+        core.step(NOW, Input::Books(heartbeat_from(&book)), &mut out);
+        (0..200).for_each(|i| core.step(NOW, arrival(i, Lane::Auto), &mut out));
+        b.iter(|| black_box(core.status(NOW).plan.len()));
+    });
+    g.finish();
+}
+
+fn heartbeat_from(book: &[Offer]) -> Heartbeat {
+    let speeds = speeds();
+    let markets = MODELS
+        .iter()
+        .map(|(m, s)| {
+            Market::new(
+                ModelId::try_from(*m).unwrap(),
+                Score::try_from(*s).unwrap(),
+                NOW,
+                book,
+                &speeds,
+                NOW,
+            )
+            .unwrap()
+        })
+        .collect();
+    Heartbeat::new(NOW, Score::try_from(24.0).unwrap(), markets)
 }
 
 fn core_benches(c: &mut Criterion) {
@@ -274,6 +415,29 @@ fn wire_benches(c: &mut Criterion) {
         max_tokens: Tokens::new(16_384),
     };
     let mut g = c.benchmark_group("wire");
+    for size in [
+        1024,
+        16384,
+        65536,
+        262144,
+        1 << 20,
+        4 << 20,
+        16 << 20,
+        64 << 20,
+    ] {
+        g.throughput(Throughput::Bytes(size as u64));
+        g.bench_with_input(
+            criterion::BenchmarkId::new("parse", size),
+            &size,
+            |b, &size| {
+                let mut payload = br#"{"messages":[{"role":"user","content":""#.to_vec();
+                payload.resize(size - 4, b'x');
+                payload.extend_from_slice(br#""}]}"#);
+                assert!(Body::parse(&payload).is_ok());
+                b.iter(|| Body::parse(black_box(&payload)));
+            },
+        );
+    }
     g.throughput(Throughput::Bytes(body.len() as u64));
     g.bench_function("parse_render_chat_body", |b| {
         let mut out = Vec::with_capacity(body.len() + 1024);
@@ -298,7 +462,17 @@ fn wire_benches(c: &mut Criterion) {
             black_box(verdict)
         });
     });
-    let mut tail_stream = stream.clone();
+    let surrogate = surrogate_body();
+    g.throughput(Throughput::Bytes(surrogate.len() as u64));
+    g.bench_function("parse_render_lone_surrogate", |b| {
+        let mut out = Vec::with_capacity(surrogate.len() + 1024);
+        b.iter(|| {
+            let parsed = Body::parse(black_box(&surrogate)).unwrap();
+            parsed.render(&dispatch, &mut out);
+            black_box(out.len())
+        });
+    });
+    let mut tail_stream = stream;
     tail_stream.extend_from_slice(br#"data: {"choices":[],"usage":{"prompt_tokens":40000,"completion_tokens":2000,"cost":0.000005}}"#);
     tail_stream.extend_from_slice(b"\n\ndata: [DONE]\n\n");
     g.throughput(Throughput::Bytes(tail_stream.len() as u64));
@@ -312,5 +486,13 @@ fn wire_benches(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, core_benches, book_benches, wire_benches);
+criterion_group!(
+    benches,
+    core_benches,
+    retry_benches,
+    queue_benches,
+    refresh_benches,
+    book_benches,
+    wire_benches
+);
 criterion_main!(benches);

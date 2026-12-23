@@ -21,7 +21,9 @@ name = "ai-deals-core"
 version = "0.2.0"
 dependencies = [
  "arrayvec",
+ "bytes",
  "hashlink",
+ "indexmap",
  "memchr",
  "serde",
  "serde_json",

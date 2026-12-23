@@ -48,7 +48,28 @@ function track(ctx: ExtensionContext, id: string) {
   }
 }
 
-export default function deals(pi: ExtensionAPI) {
+function sharedRegistry() {
+  let shared: ExtensionContext['modelRegistry'] | undefined;
+  for (const ctx of sessions.values()) {
+    if (shared && shared !== ctx.modelRegistry) return;
+    shared = ctx.modelRegistry;
+  }
+  return shared;
+}
+
+async function localAvailable(): Promise<boolean> {
+  try {
+    const response = await fetch(`${daemon}/v1/models`, {signal:AbortSignal.timeout(1000)});
+    if (!response.ok) return false;
+    const {data} = await response.json() as {data: {id:string}[]};
+    return data.some(model => model.id === 'local');
+  } catch (error) {
+    console.warn(`ai-deals: could not discover local model: ${error}`);
+    return false;
+  }
+}
+
+export default async function deals(pi: ExtensionAPI) {
   const opened = (_event: unknown, ctx: ExtensionContext) => track(ctx, ctx.sessionManager.getSessionId());
   pi.on('session_start', opened);
   pi.on('session_switch', opened);
@@ -82,11 +103,11 @@ export default function deals(pi: ExtensionAPI) {
   pi.registerProvider('ai-deals', {
     api:'ai-deals-router', baseUrl:`${daemon}/v1`, apiKey:'unused-by-extension',
     models:[
-      {id:'auto', name:'Smartest model at most $0.05/M output, else local Qwen'},
-      {id:'local', name:'Local Qwen (5090 max, 3090 high)'},
+      {id:'auto', name:'Smartest eligible model at most $0.02/M output'},
+      ...await localAvailable() ? [{id:'local', name:'Local Qwen (5090, 3090)'}] : [],
     ].map(model => ({
       ...model, input:['text'], contextWindow, maxTokens,
-      reasoning:true, thinking:{mode:'effort', efforts:[Effort.Max], defaultLevel:Effort.Max, requiresEffort:true},
+      reasoning:true, thinking:{mode:'effort', efforts:[Effort.Medium], defaultLevel:Effort.Medium, requiresEffort:true},
       cost:{input:0, output:0, cacheRead:0, cacheWrite:0},
     })),
     streamSimple(selected, context, options = {}) {
@@ -113,14 +134,21 @@ export default function deals(pi: ExtensionAPI) {
       const model: Model<'openai-completions'> = {
         ...selected, api:'openai-completions', baseUrl:`${daemon}/v1`, headers:{...selected.headers, ...headers},
       };
-      const registry = owner?.modelRegistry;
-      if (!registry || selected.id === 'local') {
+      if (selected.id === 'local') {
         return streamSimple(model, context, {...request, apiKey:'local'});
       }
+      const registry = (sessionId ? sessions.get(sessionId)?.modelRegistry : undefined)
+        ?? owner?.modelRegistry
+        ?? sharedRegistry();
       const out = createAssistantMessageEventStream();
+      if (!registry) {
+        out.fail(new Error('No unambiguous OMP registry for this request'));
+        return out;
+      }
       void registry.getApiKeyForProvider('surplus', sessionId, {signal})
         .then(async apiKey => {
-          for await (const event of streamSimple(model, context, {...request, apiKey:apiKey ?? 'local'})) out.push(event);
+          if (!apiKey) throw new Error('ai-deals: missing Surplus credentials for Auto');
+          for await (const event of streamSimple(model, context, {...request, apiKey})) out.push(event);
         })
         .catch(error => out.fail(error instanceof Error ? error : new Error(String(error))));
       return out;
