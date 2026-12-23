@@ -8,12 +8,15 @@
     clippy::indexing_slicing
 )]
 
+mod codegen;
 mod http;
+mod suite;
+mod tool;
 mod workload;
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use clap::{Command, arg, value_parser};
+use clap::{ArgMatches, Command, arg, value_parser};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::{
@@ -61,19 +64,25 @@ struct Case {
     settle: u64,
 }
 
+/// Without a subcommand the arguments describe one case, run in this process.
+fn cli() -> Command {
+    Command::new("baseline")
+        .about("Synthetic only. Core bypasses pacing; HTTP uses two private loopback listeners and the real scheduler. Copy reports payload bytes, not DRAM traffic.")
+        .args_conflicts_with_subcommands(true)
+        .arg(arg!(--mode <MODE>).value_parser(["copy", "core", "http"]).default_value("core"))
+        .arg(arg!(--bytes <N> "Exact input bytes").value_parser(value_parser!(usize)).default_value("65536"))
+        .arg(arg!(--requests <N> "Timed operations after warmup").value_parser(value_parser!(usize)).default_value("256"))
+        .arg(arg!(--concurrency <N> "Closed-loop client limit").value_parser(value_parser!(usize)).default_value("1"))
+        .arg(arg!(--workers <N> "Tokio runtime threads").value_parser(value_parser!(usize)).default_value("2"))
+        .arg(arg!(--"delay-ms" <N> "Synthetic upstream delay per request").value_parser(value_parser!(u64)).default_value("0"))
+        .arg(arg!(--stream "Return multi-frame SSE instead of JSON"))
+        .arg(arg!(--cold "Disable HTTP connection reuse"))
+        .subcommand(suite::command())
+        .subcommand(codegen::command())
+}
+
 impl Case {
-    fn parse() -> Result<Self> {
-        let args = Command::new("baseline")
-            .about("Synthetic only. Core bypasses pacing; HTTP uses two private loopback listeners and the real scheduler. Copy reports payload bytes, not DRAM traffic.")
-            .arg(arg!(--mode <MODE>).value_parser(["copy", "core", "http"]).default_value("core"))
-            .arg(arg!(--bytes <N> "Exact input bytes").value_parser(value_parser!(usize)).default_value("65536"))
-            .arg(arg!(--requests <N> "Timed operations after warmup").value_parser(value_parser!(usize)).default_value("256"))
-            .arg(arg!(--concurrency <N> "Closed-loop client limit").value_parser(value_parser!(usize)).default_value("1"))
-            .arg(arg!(--workers <N> "Tokio runtime threads").value_parser(value_parser!(usize)).default_value("2"))
-            .arg(arg!(--"delay-ms" <N> "Synthetic upstream delay per request").value_parser(value_parser!(u64)).default_value("0"))
-            .arg(arg!(--stream "Return multi-frame SSE instead of JSON"))
-            .arg(arg!(--cold "Disable HTTP connection reuse"))
-            .get_matches();
+    fn parse(args: &ArgMatches) -> Result<Self> {
         let num = |name| {
             args.get_one::<usize>(name)
                 .copied()
@@ -258,7 +267,20 @@ async fn exercise(case: &Case, input: Bytes) -> Result<(Duration, Vec<Sample>)> 
 }
 
 fn main() -> Result<()> {
-    let case = Case::parse()?;
+    let args = cli().get_matches();
+    let runner = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    };
+    match args.subcommand() {
+        Some(("suite", args)) => runner()?.block_on(suite::run(args)),
+        Some(("codegen", args)) => runner()?.block_on(codegen::run(args)),
+        _ => run_case(Case::parse(&args)?),
+    }
+}
+
+fn run_case(case: Case) -> Result<()> {
     #[cfg(feature = "dhat-heap")]
     let _profiler = dhat::Profiler::new_heap();
     let input = if case.mode == Mode::Copy {
