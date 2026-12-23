@@ -15,6 +15,7 @@ use ai_deals_core::{
     domain::{
         CAP, Gpu, Millis, ModelId, RequestId, Score, SellerId, SessionId, Spend, Tokens, Tps,
     },
+    exchange::{Event as Wire, Exchange, Step},
 };
 use rand::{Rng as _, RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -96,6 +97,7 @@ enum Event {
     Duplicate,
     Books,
     Tick,
+    Wake,
     RetryReady {
         id: RequestId,
     },
@@ -135,6 +137,8 @@ struct Live {
     throttles: usize,
     deferred: bool,
     gpus: u8,
+    // The reply being relayed, driven through the same exchange as the shell.
+    wire: Option<Exchange>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -164,6 +168,8 @@ struct World {
     faults: bool,
     trace: DefaultHasher,
     stats: Stats,
+    armed: Option<Millis>,
+    woken: Option<Millis>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -211,9 +217,10 @@ impl World {
             faults: true,
             trace: DefaultHasher::new(),
             stats: Stats::default(),
+            armed: None,
+            woken: None,
         };
         w.schedule(0, Event::Books);
-        w.schedule(1_000, Event::Tick);
         w.schedule(0, Event::Arrive);
         w
     }
@@ -361,6 +368,7 @@ impl World {
                 throttles: 0,
                 deferred: false,
                 gpus: 0,
+                wire: None,
             },
         );
         self.stats.arrived += 1;
@@ -394,7 +402,15 @@ impl World {
         };
         let (next, action) = pacing.transition(self.now, Signal::Start { spacing_ms: 50 });
         if action == Decision::Requeue {
-            assert!(pacing.wait_ms(self.now) > 0);
+            let wait = i64::try_from(pacing.wait_ms(self.now)).map_err(|_| "pacing wait")?;
+            assert!(wait > 0);
+            // The shell's permit loop sleeps out the pacing wait. Without this
+            // event only an unrelated one would lead to the permit.
+            let at = self.now.after(wait);
+            if self.woken != Some(at) {
+                self.woken = Some(at);
+                self.schedule(wait, Event::Wake);
+            }
             return Ok(None);
         }
         assert_eq!(action, Decision::Send);
@@ -445,6 +461,12 @@ impl World {
             assert!(route.output <= CAP, "status plans over cap");
         }
         self.effects = out;
+        if let Some(at) = self.core.alarm()
+            && self.armed != Some(at)
+        {
+            self.armed = Some(at);
+            self.schedule(at.since(self.now).max(0), Event::Tick);
+        }
     }
 
     fn usable(&self, l: &Live, g: Gpu) -> bool {
@@ -708,17 +730,21 @@ impl World {
     }
 
     fn fail(&mut self, id: RequestId, attempt: u32, cause: Cause) -> SimResult<()> {
-        let Some(l) = self.live.get_mut(&id) else {
-            return Ok(());
-        };
-        let Some(d) = l
-            .current
-            .as_ref()
-            .filter(|_| l.attempt == attempt && l.committed.is_none())
+        let Some(was) = self
+            .current(id, attempt)
+            .filter(|l| l.committed.is_none())
+            .and_then(|l| l.current.clone())
         else {
             return Ok(());
         };
-        if let Attempt::Cloud(route) = &d.attempt {
+        let billed = matches!(was.attempt, Attempt::Cloud(_))
+            && matches!(cause, Cause::Status(_) | Cause::Stream)
+            && self.faults
+            && self.rng.chance(15);
+        let failure = self.failing_reply(cause, billed);
+        assert_eq!(failure.cause, cause, "exchange misread the reply");
+        let l = self.live.get_mut(&id).ok_or("failed attempt disappeared")?;
+        if let Attempt::Cloud(route) = &was.attempt {
             if matches!(cause, Cause::Status(401..=403)) {
                 l.lane = Lane::Local;
             } else if cause == Cause::Status(429) {
@@ -729,12 +755,8 @@ impl World {
             if !matches!(cause, Cause::Status(400 | 404 | 413)) {
                 self.pristine = false;
             }
-            if self.faults && self.rng.chance(15) {
-                let usage = Usage {
-                    prompt: Tokens::new(0),
-                    completion: Tokens::new(1),
-                    charged: Some(Spend::new(2)),
-                };
+            if let Some(usage) = failure.bill {
+                assert!(billed, "bill from a reply that carried none");
                 let before = self.stats.overcharges;
                 self.step(Input::Billed {
                     id,
@@ -742,8 +764,10 @@ impl World {
                     usage,
                 });
                 assert_eq!(self.stats.overcharges, before + 1);
+            } else {
+                assert!(!billed, "the failed attempt's bill was lost");
             }
-        } else if let Attempt::Local(g) = d.attempt
+        } else if let Attempt::Local(g) = was.attempt
             && matches!(cause, Cause::Connect | Cause::Timeout)
         {
             *self.down.get_mut(g.index()).ok_or("unknown GPU")? = self.now.after(GPU_DOWN_MS);
@@ -752,9 +776,9 @@ impl World {
         self.stats.failovers += 1;
         if self.pacing.is_some() && !matches!(cause, Cause::Status(400..=499)) {
             self.effects.clear();
-            let deferred = self
-                .core
-                .defer_failure(self.now, id, cause, None, &mut self.effects);
+            let deferred =
+                self.core
+                    .defer_failure(self.now, id, failure.cause, None, &mut self.effects);
             assert_eq!(self.core.holds(id), deferred);
             if deferred {
                 self.live.get_mut(&id).ok_or("missing retry")?.deferred = true;
@@ -765,11 +789,74 @@ impl World {
         } else {
             self.step(Input::Failed {
                 id,
-                cause,
+                cause: failure.cause,
                 seller: None,
             });
         }
         Ok(())
+    }
+
+    // Cut bytes at random places, as a socket would.
+    fn pieces(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut cuts: Vec<usize> = (0..self.rng.below(5))
+            .map(|_| self.rng.below(bytes.len() as u64 + 1) as usize)
+            .chain([bytes.len()])
+            .collect();
+        cuts.sort_unstable();
+        let mut start = 0;
+        cuts.into_iter()
+            .map(|end| {
+                let piece = bytes[start..end].to_vec();
+                start = end;
+                piece
+            })
+            .collect()
+    }
+
+    fn feed(&mut self, ex: &mut Exchange, bytes: &[u8]) -> Vec<Step> {
+        self.pieces(bytes)
+            .iter()
+            .map(|p| ex.feed(Wire::Chunk(p)))
+            .filter(|s| *s != Step::Wait)
+            .collect()
+    }
+
+    // An upstream reply that should fail with `cause`, as bytes on the wire.
+    fn failing_reply(&mut self, cause: Cause, billed: bool) -> ai_deals_core::exchange::Failure {
+        const BILL: &str =
+            r#""usage":{"prompt_tokens":0,"completion_tokens":1,"buyer_cost_micro":2}"#;
+        let bill = if billed {
+            format!(",{BILL}")
+        } else {
+            String::new()
+        };
+        let mut ex = Exchange::new(cause == Cause::Stream || self.rng.chance(80));
+        let steps = match cause {
+            Cause::Connect => vec![ex.feed(Wire::Unreachable(cause))],
+            Cause::Timeout => {
+                if self.rng.chance(50) {
+                    ex.feed(Wire::Head { status: 200 });
+                }
+                vec![ex.feed(Wire::Expired)]
+            }
+            Cause::Stream => {
+                ex.feed(Wire::Head { status: 200 });
+                let quiet = "data: {\"choices\":[]}\n".repeat(self.rng.below(3) as usize);
+                let line = format!("{quiet}data: {{\"error\":{{\"message\":\"x\"}}{bill}}}\n");
+                self.feed(&mut ex, line.as_bytes())
+            }
+            Cause::Status(status) => {
+                ex.feed(Wire::Head { status });
+                let body = format!("{{\"error\":{{\"message\":\"x\"}}{bill}}}");
+                let mut steps = self.feed(&mut ex, body.as_bytes());
+                steps.push(ex.feed(Wire::End));
+                steps
+            }
+        };
+        match steps.as_slice() {
+            [Step::Fail(failure)] => failure.clone(),
+            other => panic!("{cause:?} reply gave {other:?}"),
+        }
     }
 
     fn commit(&mut self, id: RequestId, attempt: u32, seller: Option<SellerId>) {
@@ -782,7 +869,19 @@ impl World {
             Attempt::Cloud(r) => seller.clone().filter(|s| r.serves(s)),
             Attempt::Local(_) => None,
         };
-        self.live.get_mut(&id).unwrap().committed = Some(kept.clone());
+        let mut wire = Exchange::new(true);
+        wire.feed(Wire::Head { status: 200 });
+        let quiet = "data: {\"choices\":[]}\n: ping\n".repeat(self.rng.below(3) as usize);
+        let opening =
+            format!("{quiet}data: {{\"choices\":[{{\"delta\":{{\"content\":\"a\"}}}}]}}\n");
+        let steps = self.feed(&mut wire, opening.as_bytes());
+        assert!(
+            matches!(steps.first(), Some(Step::Commit { leftover: 0, .. })),
+            "a visible reply did not commit: {steps:?}"
+        );
+        let live = self.live.get_mut(&id).unwrap();
+        live.committed = Some(kept.clone());
+        live.wire = Some(wire);
         if let Some(s) = session {
             let a = self.affinity.entry(s).or_default();
             match d.attempt {
@@ -836,11 +935,31 @@ impl World {
                 }
                 Attempt::Local(_) => false,
             });
+        let mut wire = l.wire.clone().expect("finished before commit");
+        let mut rest = "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n"
+            .repeat(self.rng.below(4) as usize);
+        if let Some(u) = usage {
+            let cost = u.charged.map_or(String::new(), |c| {
+                format!(",\"buyer_cost_micro\":{}", c.get())
+            });
+            rest.push_str(&format!(
+                "data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{}{cost}}}}}\n",
+                u.prompt.get(),
+                u.completion.get()
+            ));
+        }
+        rest.push_str("data: [DONE]\n\n");
+        let relayed = self.feed(&mut wire, rest.as_bytes());
+        assert!(relayed.iter().all(|s| *s == Step::Relay));
+        let Step::Finish(seen) = wire.feed(Wire::End) else {
+            panic!("relay did not finish");
+        };
+        assert_eq!(seen, usage, "the relay misread the bill");
         let before = self.stats.overcharges;
         self.release(id);
         self.live.remove(&id);
         self.stats.finished += 1;
-        self.step(Input::Finished { id, usage });
+        self.step(Input::Finished { id, usage: seen });
         assert_eq!(
             self.stats.overcharges - before,
             u64::from(over),
@@ -955,10 +1074,11 @@ impl World {
                     self.schedule(next, Event::Books);
                 }
             }
-            Event::Tick => {
-                self.step(Input::Tick);
-                self.schedule(1_000, Event::Tick);
-            }
+            // Sans-IO timers: the core names its next deadline and the world
+            // ticks only then. A missed deadline strands requests at drain.
+            Event::Tick => self.step(Input::Tick),
+            // `permit` follows every event; this one only ends a pacing wait.
+            Event::Wake => (),
             Event::RetryReady { id } => {
                 if let Some(l) = self.live.get_mut(&id) {
                     assert!(l.deferred);

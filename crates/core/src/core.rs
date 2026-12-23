@@ -1,10 +1,10 @@
 pub mod pacing;
 mod queue;
 use crate::{
-    book::{Heartbeat, Market, Route},
+    book::{Heartbeat, Market, Route, TTL_MS},
     domain::{CAP, Gpu, Millis, ModelId, RequestId, SellerId, SessionId, Spend, Tokens},
 };
-use queue::Queue;
+use queue::{Age, CLOUD, Class, Queue};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -315,6 +315,10 @@ pub struct Core {
     requests: BTreeMap<RequestId, Request>,
     sessions: Sessions,
     ledger: Ledger,
+    // Sans-IO timer: no later than the next moment a Tick changes anything.
+    // It may run early, never late. Exact again after every Tick.
+    alarm: Option<Millis>,
+    ticked: Millis,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -325,6 +329,8 @@ pub enum Violation {
     Queue,
     #[error("bounds exceeded")]
     Bounds,
+    #[error("alarm {0:?} is later than a pending deadline {1:?}")]
+    Alarm(Option<Millis>, Millis),
 }
 
 #[derive(Debug, Default)]
@@ -396,6 +402,7 @@ impl Core {
 
     pub fn pause_cloud(&mut self, now: Millis, delay_ms: i64, out: &mut Vec<Effect>) {
         self.paused_until = now.after(delay_ms);
+        self.arm(self.paused_until);
         self.wake(now, out);
     }
 
@@ -408,6 +415,8 @@ impl Core {
         out: &mut Vec<Effect>,
     ) {
         let until = now.after(retry_ms.clamp(1_000, pacing::MAX_PAUSE_MS) as i64);
+        // Either a seller block or the global pause ends here.
+        self.arm(until);
         if matches!(self.recovery, Recovery::Normal) {
             self.recovery = Recovery::Probe;
         }
@@ -469,16 +478,17 @@ impl Core {
         self.ready_to_grant(now)
             && self
                 .waiting
-                .iter()
-                .any(|&id| self.cloud_candidate(now, id).is_some())
+                .select(CLOUD, |id| self.cloud_candidate(now, id))
+                .is_some()
     }
 
     pub fn grant_cloud(&mut self, now: Millis, out: &mut Vec<Effect>) -> bool {
         if !self.ready_to_grant(now) {
             return false;
         }
-        let Some((id, _, (since, choice))) =
-            self.waiting.select(|id| self.cloud_candidate(now, id))
+        let Some((id, _, (since, choice))) = self
+            .waiting
+            .select(CLOUD, |id| self.cloud_candidate(now, id))
         else {
             return false;
         };
@@ -529,10 +539,12 @@ impl Core {
         };
         self.waiting.start(&req.root, id);
         self.pending = None;
-        if !matches!(self.recovery, Recovery::Normal) {
-            self.recovery = Recovery::Pending(id, now.after(2_000));
-        }
         req.phase = Phase::Trying(attempt);
+        if !matches!(self.recovery, Recovery::Normal) {
+            let until = now.after(2_000);
+            self.recovery = Recovery::Pending(id, until);
+            self.arm(until);
+        }
         self.ledger.cloud = self.ledger.cloud.saturating_add(1);
         true
     }
@@ -566,6 +578,9 @@ impl Core {
                 },
                 out,
             );
+        } else {
+            // A tick during the grant saw no wait deadline for it.
+            self.arm(since.after(WAIT_LIMIT_MS));
         }
         self.wake(now, out);
     }
@@ -591,6 +606,10 @@ impl Core {
         self.forgive(&beat);
         for (model, supply) in &mut self.supply {
             supply.refresh(beat.markets().iter().find(|m| m.model == *model));
+        }
+        // A route disappears when its book goes stale.
+        for market in beat.markets() {
+            self.arm(market.book.after(TTL_MS));
         }
         let previous = self.beat.replace(beat);
         self.wake(now, out);
@@ -748,7 +767,13 @@ impl Core {
         };
         match self.admission(now, req) {
             Admission::Dispatch(attempt) => self.launch(id, attempt, out),
-            Admission::Wait => self.waiting.push(&req.root, id),
+            Admission::Wait => {
+                let Phase::Waiting { since, .. } = req.phase else {
+                    return;
+                };
+                self.waiting.push(&req.root, Self::class(req), id);
+                self.arm(since.after(WAIT_LIMIT_MS));
+            }
             Admission::Refuse(reason) => {
                 self.requests.remove(&id);
                 self.refuse(id, reason, out);
@@ -829,31 +854,103 @@ impl Core {
         }
     }
 
+    // Static while waiting: lane, tried models and tried cards only change
+    // on a failed attempt, which leaves the queue first.
+    fn class(req: &Request) -> Class {
+        let cloud = if Self::cloud_allowed(req) { CLOUD } else { 0 };
+        Gpu::ALL
+            .into_iter()
+            .filter(|&g| {
+                !matches!(req.lane, Lane::Pinned(pin) if pin != g) && req.gpus & g.bit() == 0
+            })
+            .fold(cloud, |c, g| c | g.bit() << 1)
+    }
+
+    // What could start now. A waiter outside these lanes has no attempt.
+    fn free(&self, now: Millis, cloud: bool) -> Class {
+        Gpu::ALL
+            .into_iter()
+            .filter(|g| {
+                let c = &self.cards[g.index()];
+                !self.no_local && c.busy < Gpu::SLOTS && c.down_until <= now
+            })
+            .fold(
+                if cloud && self.cloud_busy < self.cloud_cap() {
+                    CLOUD
+                } else {
+                    0
+                },
+                |c, g| c | g.bit() << 1,
+            )
+    }
+
     fn wake(&mut self, now: Millis, out: &mut Vec<Effect>) {
         if self.waiting.len() == 0 {
             return;
         }
+        // A gated cloud start needs a permit, so only `grant_cloud` makes one.
         let cloud = !self.gated
+            && now >= self.paused_until
             && self
                 .routes(now)
                 .any(|(m, _)| !self.is_ejected(&m.model, now));
-        while (cloud && self.cloud_busy < self.cloud_cap())
-            || (!self.no_local
-                && self
-                    .cards
-                    .iter()
-                    .any(|c| c.busy < Gpu::SLOTS && c.down_until <= now))
-        {
-            let Some((id, index, attempt)) = self.waiting.select(|id| {
+        loop {
+            let free = self.free(now, cloud);
+            if free == 0 {
+                break;
+            }
+            let Some((id, slot, attempt)) = self.waiting.select(free, |id| {
                 let req = self.requests.get(&id)?;
                 req.phase.eligible(now)?;
                 self.next_attempt(now, req).map(Choice::dispatch)
             }) else {
                 break;
             };
-            self.waiting.grant(&self.requests[&id].root, index);
+            self.waiting.grant(&self.requests[&id].root, slot);
             self.launch(id, attempt, out);
         }
+    }
+
+    fn arm(&mut self, at: Millis) {
+        self.alarm = Some(self.alarm.map_or(at, |a| a.min(at)));
+    }
+
+    /// The next time a Tick can change anything. The shell sleeps until then.
+    pub fn alarm(&self) -> Option<Millis> {
+        self.alarm
+    }
+
+    // Every moment after which a tick could act. Past ones are inert.
+    fn deadlines(&self) -> impl Iterator<Item = Millis> + '_ {
+        let waits = self.waiting.lanes().filter_map(|mut lane| {
+            lane.find_map(|id| match self.requests.get(id)?.phase {
+                Phase::Waiting { since, .. } => Some(since.after(WAIT_LIMIT_MS)),
+                _ => None,
+            })
+        });
+        let cards = self.cards.iter().map(|c| c.down_until);
+        let bans = self.ejected.values().copied();
+        let blocks = self
+            .supply
+            .values()
+            .flat_map(|s| s.blocked.values().copied());
+        let stale = self
+            .beat
+            .iter()
+            .flat_map(|b| b.markets())
+            .map(|m| m.book.after(TTL_MS));
+        // Permits stop waiting on an unproven start when this passes.
+        let probe = match self.recovery {
+            Recovery::Pending(_, until) => Some(until),
+            _ => None,
+        };
+        waits
+            .chain(cards)
+            .chain(bans)
+            .chain(blocks)
+            .chain(stale)
+            .chain(probe)
+            .chain([self.paused_until])
     }
 
     pub fn defer_failure(
@@ -929,6 +1026,7 @@ impl Core {
                 self.release(Some(g));
                 if matches!(cause, Cause::Connect | Cause::Timeout) {
                     self.cards[g.index()].down_until = now.after(GPU_DOWN_MS);
+                    self.arm(now.after(GPU_DOWN_MS));
                 }
             }
         }
@@ -942,7 +1040,8 @@ impl Core {
             && (self.could_wait(now, req) || self.next_attempt(now, req).is_some())
         {
             if self.waiting.len() < MAX_WAITING {
-                self.waiting.push(&req.root, id);
+                self.waiting.push(&req.root, Self::class(req), id);
+                self.arm(now.after(WAIT_LIMIT_MS));
                 return true;
             }
             self.requests.remove(&id);
@@ -994,6 +1093,7 @@ impl Core {
             }
         }
         self.ejected.insert(model.clone(), now.after(EJECT_MAX_MS));
+        self.arm(now.after(EJECT_MAX_MS));
     }
 
     fn committed(&mut self, id: RequestId, seller: Option<SellerId>) {
@@ -1121,18 +1221,20 @@ impl Core {
 
     fn tick(&mut self, now: Millis, out: &mut Vec<Effect>) {
         self.waiting.expire(|id| {
-            let expired = self.requests.get(&id).is_some_and(|r| {
-                matches!(r.phase, Phase::Waiting { since, .. } if now.since(since) >= WAIT_LIMIT_MS)
-            });
-            if expired {
-                self.requests.remove(&id);
-                self.ledger.rejected = self.ledger.rejected.saturating_add(1);
-                out.push(Effect::Reject {
-                    id,
-                    refusal: Refusal::Waited,
-                });
+            let Some(&Phase::Waiting { since, .. }) = self.requests.get(&id).map(|r| &r.phase)
+            else {
+                return Age::Held;
+            };
+            if now.since(since) < WAIT_LIMIT_MS {
+                return Age::Young;
             }
-            expired
+            self.requests.remove(&id);
+            self.ledger.rejected = self.ledger.rejected.saturating_add(1);
+            out.push(Effect::Reject {
+                id,
+                refusal: Refusal::Waited,
+            });
+            Age::Expired
         });
         self.ejected.retain(|_, until| now < *until);
         self.supply.retain(|model, supply| {
@@ -1151,6 +1253,8 @@ impl Core {
             true
         });
         self.wake(now, out);
+        self.alarm = self.deadlines().filter(|&d| d > now).min();
+        self.ticked = now;
     }
 
     pub fn check(&self) -> Result<(), Violation> {
@@ -1189,6 +1293,13 @@ impl Core {
             && self.supply.len() <= MAX_PENALTIES;
         if !bounded {
             return Err(Violation::Bounds);
+        }
+        if let Some(late) = self
+            .deadlines()
+            .filter(|&d| d > self.ticked)
+            .find(|&d| self.alarm.is_none_or(|a| a > d))
+        {
+            return Err(Violation::Alarm(self.alarm, late));
         }
         Ok(())
     }
@@ -2719,14 +2830,18 @@ mod tests {
             broken(|c| c.cards[0].busy -= 1),
             Err(Violation::Slots(..))
         ));
+        assert!(matches!(
+            broken(|c| c.cards[0].down_until = T0.after(1)),
+            Err(Violation::Alarm(..))
+        ));
         assert_eq!(
-            broken(|c| c.waiting.push(&None, RequestId::new(100))),
+            broken(|c| c.waiting.push(&None, 0b111, RequestId::new(100))),
             Err(Violation::Queue)
         );
         assert_eq!(
             broken(|c| {
                 c.waiting.cancel(&None, RequestId::new(8));
-                c.waiting.push(&None, RequestId::new(0));
+                c.waiting.push(&None, 0b111, RequestId::new(0));
             }),
             Err(Violation::Queue)
         );
@@ -2745,7 +2860,7 @@ mod tests {
                 for i in 0..MAX_WAITING as u64 {
                     let id = RequestId::new(5_000 + i);
                     c.requests.insert(id, w.clone());
-                    c.waiting.push(&None, id);
+                    c.waiting.push(&None, 0b111, id);
                 }
             }),
             Err(Violation::Bounds)
@@ -2759,6 +2874,87 @@ mod tests {
             }),
             Err(Violation::Bounds)
         );
+    }
+
+    fn dispatched(effects: &[Effect]) -> Vec<(u64, Attempt)> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Dispatch { id, dispatch } => Some((id.get(), dispatch.attempt.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_freed_card_skips_waiters_it_cannot_serve_and_keeps_arrival_order() {
+        let mut c = Core::default();
+        for i in 0..8 {
+            run(&mut c, T0, arrive(i, &format!("busy{i}"), Lane::Local));
+        }
+        for (id, lane) in [
+            (10, Lane::Pinned(Gpu::Rtx3090)),
+            (11, Lane::Local),
+            (12, Lane::Pinned(Gpu::Rtx5090)),
+            (13, Lane::Pinned(Gpu::Rtx3090)),
+        ] {
+            assert!(run(&mut c, T0, arrive(id, "w", lane)).is_empty());
+        }
+        let finish = |c: &mut Core, id| {
+            dispatched(&run(
+                c,
+                T0,
+                Input::Finished {
+                    id: RequestId::new(id),
+                    usage: None,
+                },
+            ))
+        };
+        assert_eq!(finish(&mut c, 0), [(11, Attempt::Local(Gpu::Rtx5090))]);
+        assert_eq!(finish(&mut c, 1), [(12, Attempt::Local(Gpu::Rtx5090))]);
+        assert_eq!(finish(&mut c, 2), []);
+        assert_eq!(finish(&mut c, 4), [(10, Attempt::Local(Gpu::Rtx3090))]);
+        assert_eq!(finish(&mut c, 5), [(13, Attempt::Local(Gpu::Rtx3090))]);
+        assert_eq!(c.waiting.len(), 0);
+    }
+
+    #[test]
+    fn the_alarm_names_the_next_moment_a_tick_matters() {
+        let mut c = Core::default();
+        assert_eq!(c.alarm(), None);
+        for i in 0..9 {
+            run(&mut c, T0, arrive(i, &format!("s{i}"), Lane::Local));
+        }
+        assert_eq!(c.alarm(), Some(T0.after(WAIT_LIMIT_MS)));
+        let failed_at = T0.after(5);
+        run(
+            &mut c,
+            failed_at,
+            Input::Failed {
+                id: RequestId::new(0),
+                cause: Cause::Timeout,
+                seller: None,
+            },
+        );
+        let back = failed_at.after(GPU_DOWN_MS);
+        assert_eq!(c.alarm(), Some(back));
+        assert!(dispatched(&run(&mut c, back.after(-1), Input::Tick)).is_empty());
+        assert_eq!(c.alarm(), Some(back), "an early tick keeps the deadline");
+        assert_eq!(
+            dispatched(&run(&mut c, back, Input::Tick)),
+            [(8, Attempt::Local(Gpu::Rtx5090))]
+        );
+        // Request 0 already failed on the 5090, so only its wait limit is left.
+        assert_eq!(c.alarm(), Some(failed_at.after(WAIT_LIMIT_MS)));
+        let expired = run(&mut c, failed_at.after(WAIT_LIMIT_MS), Input::Tick);
+        assert!(matches!(
+            expired.as_slice(),
+            [Effect::Reject {
+                refusal: Refusal::Waited,
+                ..
+            }]
+        ));
+        assert_eq!(c.alarm(), None);
     }
 
     #[test]

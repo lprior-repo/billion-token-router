@@ -524,7 +524,7 @@ pub enum Verdict {
     Failed,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Precommit {
     buf: Vec<u8>,
     scanned: usize,
@@ -563,6 +563,11 @@ impl Precommit {
         Verdict::Pending
     }
 
+    /// The bytes held so far.
+    pub fn bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
     pub fn into_bytes(self) -> Vec<u8> {
         self.buf
     }
@@ -573,7 +578,7 @@ fn is_done(line: &[u8]) -> bool {
         .is_some_and(|data| data.trim_ascii() == b"[DONE]")
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Tail {
     buf: Vec<u8>,
     done: bool,

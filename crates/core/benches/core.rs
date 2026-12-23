@@ -1,7 +1,7 @@
 use ai_deals_core::{
     book::{Heartbeat, Market, Offer, Speeds},
     core::{Arrival, Cause, Core, Effect, Input, Lane, Usage},
-    domain::{Millis, ModelId, RequestId, Score, SellerId, SessionId, Spend, Tokens, Tps},
+    domain::{Gpu, Millis, ModelId, RequestId, Score, SellerId, SessionId, Spend, Tokens, Tps},
     wire::{Body, Precommit, Tail, Verdict},
 };
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
@@ -327,6 +327,38 @@ fn core_benches(c: &mut Criterion) {
             );
             core.step(NOW, Input::Cancelled { id: rid }, &mut out);
             black_box(matches!(out.first(), Some(Effect::Dispatch { .. })))
+        });
+    });
+    // A full queue pinned to one card must not slow a freed slot on the other.
+    let blocked = || {
+        let mut core = Core::default();
+        let mut out = Vec::with_capacity(64);
+        (0..8).for_each(|i| core.step(NOW, arrival(i, Lane::Local), &mut out));
+        (8..10_008).for_each(|i| core.step(NOW, arrival(i, Lane::Pinned(Gpu::Rtx3090)), &mut out));
+        (core, out)
+    };
+    g.bench_function("wake_with_10k_blocked_waiters", |b| {
+        let (mut core, mut out) = blocked();
+        let mut held = 0u64;
+        let mut next = 20_000u64;
+        b.iter(|| {
+            out.clear();
+            let id = RequestId::new(held);
+            core.step(NOW, Input::Finished { id, usage: None }, &mut out);
+            core.step(NOW, arrival(next, Lane::Local), &mut out);
+            held = next;
+            next += 1;
+            black_box(out.len())
+        });
+    });
+    g.bench_function("tick_with_10k_blocked_waiters", |b| {
+        let (mut core, mut out) = blocked();
+        let id = RequestId::new(0);
+        core.step(NOW, Input::Finished { id, usage: None }, &mut out);
+        b.iter(|| {
+            out.clear();
+            core.step(NOW, Input::Tick, &mut out);
+            black_box(out.len())
         });
     });
     g.bench_function("status", |b| {

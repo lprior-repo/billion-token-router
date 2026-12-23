@@ -1145,3 +1145,111 @@ proptest! {
         let _ = usage(&garbage);
     }
 }
+
+mod exchange_props {
+    use ai_deals_core::exchange::{Event, Exchange, Step};
+    use proptest::{collection, prelude::*};
+
+    const LINES: [&[u8]; 6] = [
+        b"data: {\"choices\":[]}\n",
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n",
+        b"data: {\"error\":{\"message\":\"boom\"}}\n",
+        b"data: {\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9,\"buyer_cost_micro\":11}}\n",
+        b": keep-alive\n",
+        b"\n",
+    ];
+    const BODIES: [&[u8]; 4] = [
+        br#"{"choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":1,"completion_tokens":2,"buyer_cost_micro":3}}"#,
+        br#"{"choices":[]}"#,
+        br#"{"error":{"message":"boom"},"usage":{"prompt_tokens":1,"completion_tokens":2}}"#,
+        b"not json",
+    ];
+
+    #[derive(Debug, PartialEq)]
+    struct Seen {
+        verdict: Option<String>,
+        relayed: Vec<u8>,
+        finish: Option<Step>,
+    }
+
+    // An error reply is read whole, so its body and bill never depend on the
+    // split. A stream that fails mid-scan stops at the chunk with the bad
+    // line, so only its cause is split-proof: usage in a later chunk is lost.
+    fn verdict(f: &ai_deals_core::exchange::Failure) -> String {
+        match f.cause {
+            ai_deals_core::core::Cause::Status(_) => format!("{f:?}"),
+            cause => format!("{cause:?}"),
+        }
+    }
+
+    // Feed one reply as the given pieces and record what came out.
+    fn drive(stream: bool, status: u16, body: &[u8], cuts: &[usize]) -> Seen {
+        let mut ex = Exchange::new(stream);
+        ex.feed(Event::Head { status });
+        let mut seen = Seen {
+            verdict: None,
+            relayed: Vec::new(),
+            finish: None,
+        };
+        let mut start = 0;
+        let ends = cuts.iter().map(|&c| c % (body.len() + 1));
+        let mut ends: Vec<usize> = ends.chain([body.len()]).collect();
+        ends.sort_unstable();
+        for end in ends {
+            let piece = &body[start..end];
+            start = end;
+            match ex.feed(Event::Chunk(piece)) {
+                Step::Wait => (),
+                Step::Commit { head, leftover } => {
+                    assert!(seen.verdict.is_none());
+                    assert_eq!(leftover, 0, "a short reply fits the scan window");
+                    seen.verdict = Some("commit".into());
+                    seen.relayed.extend_from_slice(&head);
+                }
+                Step::Relay => seen.relayed.extend_from_slice(piece),
+                Step::Fail(f) => {
+                    assert!(seen.verdict.is_none(), "failed after commit");
+                    seen.verdict = Some(verdict(&f));
+                }
+                Step::Finish(_) => unreachable!("a chunk cannot finish"),
+            }
+        }
+        match ex.feed(Event::End) {
+            Step::Commit { head, .. } => {
+                seen.verdict = Some("commit".into());
+                seen.relayed.extend_from_slice(&head);
+                seen.finish = Some(Step::Finish(ex.finish()));
+            }
+            Step::Fail(f) => seen.verdict = Some(verdict(&f)),
+            Step::Finish(usage) => seen.finish = Some(Step::Finish(usage)),
+            Step::Wait | Step::Relay => (),
+        }
+        seen
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2_000))]
+
+        #[test]
+        fn how_a_reply_is_split_never_changes_what_the_client_or_the_bill_sees(
+            stream in any::<bool>(),
+            status in prop_oneof![4 => Just(200u16), 1 => Just(429u16), 1 => Just(503u16)],
+            lines in collection::vec(0..LINES.len(), 0..12),
+            body in 0..BODIES.len(),
+            cuts in collection::vec(any::<usize>(), 0..8),
+        ) {
+            let bytes: Vec<u8> = if stream {
+                lines.iter().flat_map(|&i| LINES[i].iter().copied()).collect()
+            } else {
+                BODIES[body].to_vec()
+            };
+            let whole = drive(stream, status, &bytes, &[]);
+            let split = drive(stream, status, &bytes, &cuts);
+            prop_assert_eq!(&split, &whole);
+            if whole.verdict.as_deref() == Some("commit") {
+                prop_assert_eq!(&whole.relayed, &bytes, "the client gets every byte once");
+                prop_assert!(whole.finish.is_some());
+            }
+        }
+    }
+}
