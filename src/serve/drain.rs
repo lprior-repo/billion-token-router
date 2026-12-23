@@ -5,10 +5,11 @@ use axum::{
     response::Response,
 };
 use std::{future::IntoFuture, io, sync::Arc};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+#[cfg(unix)]
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::{
     net::TcpListener,
-    signal::unix::{SignalKind, signal},
+    sync::{OwnedSemaphorePermit, Semaphore},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -70,8 +71,33 @@ impl Drain {
     }
 
     pub(super) async fn serve(self, listener: TcpListener, router: Router) -> io::Result<()> {
-        let mut term = signal(SignalKind::terminate())?;
-        let mut interrupt = signal(SignalKind::interrupt())?;
+        #[cfg(unix)]
+        let unix_signals = {
+            let mut term = signal(SignalKind::terminate())?;
+            let mut interrupt = signal(SignalKind::interrupt())?;
+            let stopping = self.stopping.clone();
+            let drain = self.clone();
+            async move {
+                for _ in 0..2 {
+                    tokio::select! {
+                        _ = term.recv() => (),
+                        _ = interrupt.recv() => (),
+                    }
+                    if stopping.is_cancelled() {
+                        break;
+                    }
+                    drain.begin();
+                    eprintln!(
+                        "billion-token-router: draining active requests; new chats receive 503 Retry-After"
+                    );
+                }
+                eprintln!("billion-token-router: second stop signal, terminating active requests");
+            }
+        };
+        #[cfg(unix)]
+        let signals = unix_signals;
+        #[cfg(not(unix))]
+        let signals = tokio::signal::ctrl_c();
         let drain = self.clone();
         let flushed = CancellationToken::new();
         let signal_flush = flushed.clone();
@@ -83,22 +109,6 @@ impl Drain {
             .with_graceful_shutdown(shutdown)
             .into_future();
         tokio::pin!(server);
-        let signals = async {
-            for _ in 0..2 {
-                tokio::select! {
-                    _ = term.recv() => (),
-                    _ = interrupt.recv() => (),
-                }
-                if self.stopping.is_cancelled() {
-                    break;
-                }
-                self.begin();
-                eprintln!(
-                    "billion-token-router: draining active requests; new chats receive 503 Retry-After"
-                );
-            }
-            eprintln!("billion-token-router: second stop signal, terminating active requests");
-        };
         tokio::select! {
             result = &mut server => result,
             _ = signals => Ok(()),

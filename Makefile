@@ -1,4 +1,4 @@
-.PHONY: all verify install bench profile dst mutants fuzz baseline baseline-build
+.PHONY: all verify install install-macos bench profile dst mutants fuzz baseline baseline-build
 UNIT_DIR := $(HOME)/.config/systemd/user
 STATE_DIR := $(HOME)/.local/state
 UNITS := billion-token-router.service billion-token-router-scan.service billion-token-router-scan.timer
@@ -33,6 +33,20 @@ mutants:
 
 fuzz:
 	cd fuzz && for t in core_ops book_parse wire_body wire_stream; do cargo +nightly fuzz run --fuzz-dir . $$t -- -max_total_time=$${FUZZ_SECS:-120} || exit 1; done
+
+install:
+
+install-macos:
+	cargo install --locked --path . --root $(HOME)/.local --force
+	mkdir -p $(HOME)/Library/LaunchAgents $(HOME)/.local/state/billion-token-router
+	sed 's|/Users/REPLACE_ME|$(HOME)|g' launchd/com.surplus.billion-token-router.plist > $(HOME)/Library/LaunchAgents/com.surplus.billion-token-router.plist
+	sed 's|/Users/REPLACE_ME|$(HOME)|g' launchd/com.surplus.billion-token-router-scan.plist > $(HOME)/Library/LaunchAgents/com.surplus.billion-token-router-scan.plist
+	launchctl bootout gui/$$(id -u) $(HOME)/Library/LaunchAgents/com.surplus.billion-token-router.plist 2>/dev/null || true
+	launchctl bootout gui/$$(id -u) $(HOME)/Library/LaunchAgents/com.surplus.billion-token-router-scan.plist 2>/dev/null || true
+	launchctl bootstrap gui/$$(id -u) $(HOME)/Library/LaunchAgents/com.surplus.billion-token-router.plist
+	launchctl bootstrap gui/$$(id -u) $(HOME)/Library/LaunchAgents/com.surplus.billion-token-router-scan.plist
+	launchctl kickstart -k gui/$$(id -u)/com.surplus.billion-token-router
+	launchctl kickstart -k gui/$$(id -u)/com.surplus.billion-token-router.scan
 
 install:
 	cargo install --locked --path . --root $(HOME)/.local --force

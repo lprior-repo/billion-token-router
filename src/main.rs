@@ -22,10 +22,12 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{self, IsTerminal},
-    os::unix::{fs::DirBuilderExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
 };
+
+#[cfg(unix)]
+use std::os::unix::{fs::DirBuilderExt, process::CommandExt};
 
 const HOT: [&str; 7] = [
     "deepseek-v4.1-flash-1214",
@@ -180,15 +182,10 @@ impl Scan {
             .collect();
         if !lines.is_empty() {
             lines.push("Run billion-token-router --status for access details.".into());
-            let ok = Command::new("notify-send")
-                .args([
-                    "--app-name=Billion Token Router",
-                    "--expire-time=20000",
-                    &format!("AA ≥ {FLOOR} · up to 2¢/M output"),
-                    &lines.join("\n"),
-                ])
-                .status()?;
-            ensure!(ok.success(), "notification not delivered");
+            desktop_notify(
+                &format!("AA ≥ {FLOOR} · up to 2¢/M output"),
+                &lines.join("\n"),
+            )?;
         }
         save(dir, "notified.json", &active)
     }
@@ -331,19 +328,94 @@ impl Snapshot {
                 io::stdin().is_terminal() && io::stdout().is_terminal(),
                 "--use requires a terminal; try --check"
             );
-            return Err(Command::new("omp").args(args).exec().into());
+            return Err(exec_omp(&args).into());
         }
         Ok(())
     }
 }
+/// Desktop deal alert: libnotify on Linux, Notification Center on macOS,
+/// toast notifications on Windows.
+fn desktop_notify(title: &str, body: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            apple_quote(body),
+            apple_quote(title)
+        );
+        let ok = Command::new("osascript").arg("-e").arg(&script).status()?;
+        ensure!(ok.success(), "notification not delivered");
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        // Native Windows toast via WinRT, driven from PowerShell.
+        const PS: &str = r#"
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+$t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+$t.GetElementsByTagName('text').Item(0).AppendChild($t.CreateTextNode($args[0])) | Out-Null
+$t.GetElementsByTagName('text').Item(1).AppendChild($t.CreateTextNode($args[1])) | Out-Null
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Billion Token Router').Show([Windows.UI.Notifications.ToastNotification]::new($t))
+"#;
+        let script = env::temp_dir().join("billion-token-router-toast.ps1");
+        fs::write(&script, PS)?;
+        let ok = Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script)
+            .arg(title)
+            .arg(body)
+            .status()?;
+        let _ = fs::remove_file(&script);
+        ensure!(ok.success(), "notification not delivered");
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let ok = Command::new("notify-send")
+            .args([
+                "--app-name=Billion Token Router",
+                "--expire-time=20000",
+                title,
+                body,
+            ])
+            .status()?;
+        ensure!(ok.success(), "notification not delivered");
+        Ok(())
+    }
+}
+#[cfg(target_os = "macos")]
+fn apple_quote(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+/// Replace the current process with OMP on unix; spawn-and-exit elsewhere
+/// (Windows has no exec, but `--use` only runs from an interactive terminal).
+fn exec_omp(args: &[String]) -> io::Error {
+    #[cfg(unix)]
+    return Command::new("omp").args(args).exec();
+    #[cfg(not(unix))]
+    match Command::new("omp").args(args).status() {
+        Ok(status) => io::Error::other(format!("omp exited with {status}")),
+        Err(error) => error,
+    }
+}
 fn state_dir() -> Result<PathBuf> {
-    let dir = dirs::state_dir()
+    // dirs::state_dir is Linux-only; Windows uses roaming app data, macOS app support.
+    #[cfg(target_os = "macos")]
+    let base = dirs::data_dir();
+    #[cfg(windows)]
+    let base = dirs::data_dir();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = dirs::state_dir();
+    let dir = base
         .context("missing state directory")?
         .join("billion-token-router");
+    #[cfg(unix)]
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&dir)?;
+    #[cfg(not(unix))]
+    fs::DirBuilder::new().recursive(true).create(&dir)?;
     Ok(dir)
 }
 fn cli() -> clap::Command {
