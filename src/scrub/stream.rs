@@ -13,6 +13,7 @@ use std::{borrow::Cow, collections::VecDeque, fmt, ops::Range};
 const MAX_LINE: usize = 512 * 1024;
 const MAX_QUEUED: usize = 4 * MAX_LINE;
 const MAX_HELD: usize = 8 * 1024;
+const SIBLING_WAIT: usize = 4 * 1024;
 const OVERLAP: usize = 4 * 1024;
 const CONTEXT: usize = 256;
 const HOLD_FROM: usize = 8;
@@ -252,10 +253,14 @@ impl Stream {
             texts.push((channel, text.value));
         }
         line.logprobs = event.logprobs.iter().map(|at| shift(at, base)).collect();
-        for at in 0..self.channels.len() {
-            let same_choice = |c: usize| self.channels[c].id.0 == self.channels[at].id.0;
-            if texts.iter().any(|(c, _)| same_choice(*c)) && !texts.iter().any(|(c, _)| *c == at) {
-                self.decide_all(at);
+        if self.queued > SIBLING_WAIT {
+            for at in 0..self.channels.len() {
+                let same_choice = |c: usize| self.channels[c].id.0 == self.channels[at].id.0;
+                if texts.iter().any(|(c, _)| same_choice(*c))
+                    && !texts.iter().any(|(c, _)| *c == at)
+                {
+                    self.decide_all(at);
+                }
             }
         }
         self.enqueue(line);
@@ -847,6 +852,54 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_survives_no_interleaving_of_fields() {
+        for split in [8, 20, 35] {
+            let (first, second) = GHP.split_at(split);
+            let text = relay(
+                redactor(),
+                [
+                    event(json!({"content": first})),
+                    event(json!({"reasoning_content": "some words here "})),
+                    event(json!({"content": second})),
+                ],
+            );
+            assert_eq!(
+                joined(&text, "/choices/0/delta/content"),
+                MARKER,
+                "split {split}: {text}"
+            );
+            assert_eq!(
+                joined(&text, "/choices/0/delta/reasoning_content"),
+                "some words here ",
+                "split {split}: {text}"
+            );
+            let call = |index: u64, arguments: Value| json!({"index": index, "id": format!("call_{index}"), "function": {"name": "run", "arguments": arguments}});
+            let text = relay(
+                redactor(),
+                [
+                    event(json!({"tool_calls": [call(0, json!(first))]})),
+                    event(
+                        json!({"tool_calls": [call(0, json!("")), call(1, json!("plain words "))]}),
+                    ),
+                    event(
+                        json!({"tool_calls": [call(0, json!(second)), call(1, json!("more words"))]}),
+                    ),
+                ],
+            );
+            assert_eq!(
+                joined(&text, "/choices/0/delta/tool_calls/0/function/arguments"),
+                MARKER,
+                "split {split}: {text}"
+            );
+            assert_eq!(
+                joined(&text, "/choices/0/delta/tool_calls/1/function/arguments"),
+                "plain words more words",
+                "split {split}: {text}"
+            );
+        }
+    }
+
+    #[test]
     fn clean_events_keep_their_bytes_and_short_words_are_not_delayed() {
         let first = Bytes::from_static(
             b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"x\":1.50}\r\n\r\n",
@@ -866,7 +919,6 @@ mod tests {
         let held = event(json!({"content": "extraordinarily"}));
         let choice = json!({"index": 0, "delta": {}, "finish_reason": "stop"});
         let ends = [
-            event(json!({"tool_calls": [{"index": 0, "function": {"arguments": "{ "}}]})),
             Bytes::from(format!("data: {}\n\n", json!({"choices": [choice]}))),
             Bytes::from_static(b"data: [DONE]\n\n"),
         ];
@@ -878,6 +930,54 @@ mod tests {
         let mut stream = Stream::new(redactor());
         stream.push(&held);
         assert_eq!(stream.finish(), held);
+    }
+
+    #[test]
+    fn held_text_is_delayed_by_no_more_than_the_sibling_wait() {
+        let held = event(json!({"content": "extraordinarily"}));
+        let tool = event(json!({"tool_calls": [{"index": 0, "function": {"arguments": "x y "}}]}));
+        let mut stream = Stream::new(redactor());
+        assert_eq!(stream.push(&held), Bytes::new());
+        let mut pushed = held.len();
+        let mut received = Vec::new();
+        for at in 0..40 {
+            let out = stream.push(&tool);
+            pushed += tool.len();
+            received.extend_from_slice(&out);
+            assert!(
+                pushed - received.len() <= SIBLING_WAIT + 2 * tool.len(),
+                "push {at}: {pushed} pushed, {} received",
+                received.len()
+            );
+            if pushed <= SIBLING_WAIT + tool.len() {
+                assert!(
+                    received.is_empty(),
+                    "push {at}: flushed early at {pushed} bytes: {received:?}"
+                );
+            }
+            if at == 0 {
+                assert!(received.is_empty(), "first tool event leaked");
+            }
+        }
+        received.extend_from_slice(&stream.finish());
+        let mut expected = held.to_vec();
+        for _ in 0..40 {
+            expected.extend_from_slice(&tool);
+        }
+        assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn identical_events_are_each_scrubbed() {
+        let body = json!({
+            "id": "c1",
+            "system_fingerprint": GHP,
+            "choices": [{"index": 0, "delta": {"content": "hello there"}, "finish_reason": null}]
+        });
+        let data = Bytes::from(format!("data: {body}\n\n"));
+        let out = relay(redactor(), [data.clone(), data]);
+        assert!(!out.contains("ghp_"), "{out}");
+        assert_eq!(out.matches(MARKER).count(), 2, "{out}");
     }
 
     #[test]
