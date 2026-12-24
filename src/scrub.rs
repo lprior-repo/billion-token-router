@@ -61,23 +61,36 @@ pub fn bytes(body: Bytes) -> Bytes {
     }
 }
 
+/// Scrub a whole buffered request, response, or failure body, byte for byte,
+/// and also literally replace `bearer` if provided.
+pub fn body(body: Bytes, bearer: Option<&[u8]>) -> Bytes {
+    let body = bytes(body);
+    match bearer {
+        Some(token) => literal(body, token),
+        None => body,
+    }
+}
+
 /// Replace every literal occurrence of `token` — the client's own bearer —
-/// so a key pasted into a prompt does not reach the seller in the clear.
-/// Tokens shorter than four bytes are left alone: they match too often to be
-/// worth the churn.
+/// so a key pasted into a prompt or echoed by a seller does not pass in the
+/// clear. Tokens shorter than four bytes are left alone: they match too often
+/// to be worth the churn.
 pub fn literal(body: Bytes, token: &[u8]) -> Bytes {
     if token.len() < 4 || memmem::find(&body, token).is_none() {
         return body;
     }
     let mut out = Vec::with_capacity(body.len());
-    let mut rest = &body[..];
+    replace_literal(&body, token, &mut out);
+    Bytes::from(out)
+}
+
+fn replace_literal(mut rest: &[u8], token: &[u8], out: &mut Vec<u8>) {
     while let Some(at) = memmem::find(rest, token) {
         out.extend_from_slice(&rest[..at]);
         out.extend_from_slice(MARKER);
         rest = &rest[at + token.len()..];
     }
     out.extend_from_slice(rest);
-    Bytes::from(out)
 }
 
 /// Line-buffered scrubber for relayed reply streams. SSE lines end with
@@ -87,6 +100,7 @@ pub fn literal(body: Bytes, token: &[u8]) -> Bytes {
 #[derive(Default)]
 pub struct Stream {
     pending: Vec<u8>,
+    bearer: Option<Vec<u8>>,
 }
 
 /// Safety valve: a reply that never sees a newline is scrubbed and forwarded
@@ -94,24 +108,56 @@ pub struct Stream {
 const MAX_LINE: usize = 512 * 1024;
 
 impl Stream {
+    /// Create a stream scrubber that also literally redacts `bearer` (when at
+    /// least four bytes long).
+    pub fn new(bearer: Option<&[u8]>) -> Self {
+        Self {
+            pending: Vec::new(),
+            bearer: bearer.filter(|t| t.len() >= 4).map(<[u8]>::to_vec),
+        }
+    }
+
     /// Scrub the complete lines within `chunk` plus whatever is still
     /// pending, and return them as one frame.
     pub fn push(&mut self, chunk: &[u8]) -> Bytes {
         self.pending.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(end) = memchr::memchr(b'\n', &self.pending) {
-            let line: Vec<u8> = self.pending.drain(..=end).collect();
-            out.extend_from_slice(&scrub_bytes(&line));
+        let mut start = 0;
+        while let Some(rel) = memchr::memchr(b'\n', &self.pending[start..]) {
+            let end = start + rel;
+            self.scrub_slice(&self.pending[start..=end], &mut out);
+            start = end + 1;
+        }
+        if start > 0 {
+            self.pending.drain(..start);
         }
         if self.pending.len() > MAX_LINE {
-            out.extend_from_slice(&scrub_bytes(&std::mem::take(&mut self.pending)));
+            let buf = std::mem::take(&mut self.pending);
+            self.scrub_slice(&buf, &mut out);
         }
         Bytes::from(out)
     }
 
     /// Scrub the unterminated tail when the stream ends.
     pub fn finish(&mut self) -> Bytes {
-        Bytes::from(scrub_bytes(&std::mem::take(&mut self.pending)))
+        if self.pending.is_empty() {
+            return Bytes::new();
+        }
+        let buf = std::mem::take(&mut self.pending);
+        let mut out = Vec::with_capacity(buf.len());
+        self.scrub_slice(&buf, &mut out);
+        Bytes::from(out)
+    }
+
+    fn scrub_slice(&self, slice: &[u8], out: &mut Vec<u8>) {
+        let scrubbed = scrub_bytes(slice);
+        if let Some(token) = self.bearer.as_deref()
+            && memmem::find(&scrubbed, token).is_some()
+        {
+            replace_literal(&scrubbed, token, out);
+        } else {
+            out.extend_from_slice(&scrubbed);
+        }
     }
 }
 
@@ -141,6 +187,8 @@ mod tests {
         assert!(!text.contains(ANT));
         assert!(!text.contains("hunter2secret"));
         assert!(text.contains("**redacted**"));
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["password"], "**redacted**");
     }
 
     #[test]
@@ -183,15 +231,18 @@ mod tests {
 
     #[test]
     fn a_secret_split_across_chunks_is_still_redacted() {
-        let mut stream = Stream::default();
+        let mut stream = Stream::new(Some(b"opaque-client-bearer-xyz"));
         let mut out = stream
             .push(b"data: {\"content\":\"key ghp_AAAAAAAAAAAAAAAAAAAAAAAA")
             .to_vec();
-        out.extend_from_slice(&stream.push(b"AAAAAAAAAAAA end\"}\n\n"));
+        out.extend_from_slice(
+            &stream.push(b"AAAAAAAAAAAA and opaque-client-bearer-xyz end\"}\n\n"),
+        );
         out.extend_from_slice(&stream.finish());
         let text = String::from_utf8(out).unwrap();
         assert!(!text.contains("ghp_AAAA"));
-        assert!(text.contains("**redacted**"));
+        assert!(!text.contains("opaque-client-bearer-xyz"));
+        assert_eq!(text.matches("**redacted**").count(), 2);
     }
 
     #[test]

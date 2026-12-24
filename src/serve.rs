@@ -503,43 +503,53 @@ impl<U: Upstream> Relay<U> {
     }
 
     async fn next(&mut self) -> Option<io::Result<Bytes>> {
-        if let Some(head) = self.head.take() {
-            return Some(Ok(scrub::bytes(head)));
-        }
-        let tail = self.exchange.tail()?;
-        if tail.terminated() {
-            if tail.failed() {
-                self.lease
-                    .hub
-                    .diagnostics
-                    .stream_failed(self.lease.id, telemetry::Direction::Upstream);
+        loop {
+            if let Some(head) = self.head.take() {
+                let out = self.scrub.push(&head);
+                if !out.is_empty() {
+                    return Some(Ok(out));
+                }
+                continue;
             }
-            return None;
-        }
-        let until = self.lease.deadline.min(Instant::now() + self.idle);
-        match tokio::time::timeout_at(until, self.rest.next()).await {
-            Ok(Some(Ok(chunk))) => {
-                self.exchange.feed(Event::Chunk(&chunk));
-                Some(Ok(self.scrub.push(&chunk)))
-            }
-            Ok(None) => {
-                let tail = self.exchange.tail()?;
+            let tail = self.exchange.tail()?;
+            if tail.terminated() {
                 if tail.failed() {
                     self.lease
                         .hub
                         .diagnostics
                         .stream_failed(self.lease.id, telemetry::Direction::Upstream);
-                    None
-                } else if tail.completed() {
-                    None
-                } else {
-                    Some(Err(io::Error::new(
+                }
+                return None;
+            }
+            let until = self.lease.deadline.min(Instant::now() + self.idle);
+            match tokio::time::timeout_at(until, self.rest.next()).await {
+                Ok(Some(Ok(chunk))) => {
+                    self.exchange.feed(Event::Chunk(&chunk));
+                    let out = self.scrub.push(&chunk);
+                    if !out.is_empty() {
+                        return Some(Ok(out));
+                    }
+                }
+                Ok(None) => {
+                    let tail = self.exchange.tail()?;
+                    if tail.failed() {
+                        self.lease
+                            .hub
+                            .diagnostics
+                            .stream_failed(self.lease.id, telemetry::Direction::Upstream);
+                        return None;
+                    } else if tail.completed() {
+                        return None;
+                    }
+                    return Some(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "missing stream terminator",
-                    )))
+                    )));
+                }
+                Ok(Some(Err(_))) | Err(_) => {
+                    return Some(Err(io::Error::other("upstream stream ended early")));
                 }
             }
-            Ok(Some(Err(_))) | Err(_) => Some(Err(io::Error::other("upstream stream ended early"))),
         }
     }
 
@@ -657,6 +667,10 @@ impl<U: Upstream> Relay<U> {
                     .diagnostics
                     .stream_failed(self.lease.id, telemetry::Direction::Upstream);
             }
+            let tail = self.scrub.finish();
+            if !tail.is_empty() {
+                frames.push_back(Ok(tail));
+            }
             self.finish();
             return Body::new(FusedRelay(frames));
         }
@@ -691,6 +705,7 @@ fn respond<U: Upstream>(
     dispatch: &Dispatch,
     mut up: Committed,
     tuning: &Tuning,
+    bearer: Option<&[u8]>,
 ) -> Response {
     let id = lease.id;
     let seller = attributed(&dispatch.attempt, up.seller);
@@ -710,14 +725,14 @@ fn respond<U: Upstream>(
             exchange: up.exchange,
             idle: tuning.idle,
             cloud,
-            scrub: scrub::Stream::default(),
+            scrub: scrub::Stream::new(bearer),
         }
         .body()
     } else {
         let usage = up.exchange.finish();
         unresolved(id, cloud, usage.as_ref());
         lease.hub.apply(Input::Finished { id, usage });
-        Body::from(scrub::bytes(up.head))
+        Body::from(scrub::body(up.head, bearer))
     };
     let mut response = (up.status, body).into_response();
     let headers = response.headers_mut();
@@ -830,11 +845,7 @@ async fn chat<U: Upstream>(
     // Scrub credentials before anything downstream sees them: the seller,
     // the persisted plan and the client's own error bodies alike. The client's
     // bearer is replaced literally too, in case the prompt pastes it back.
-    let raw = scrub::bytes(raw);
-    let raw = match plan::bearer(&headers) {
-        Some(token) => scrub::literal(raw, token.as_bytes()),
-        None => raw,
-    };
+    let raw = scrub::body(raw, plan::bearer(&headers).map(str::as_bytes));
     let body = match Request::parse_shared(&raw) {
         Ok(b) => b,
         Err(e) => {
@@ -901,7 +912,7 @@ async fn execute<U: Upstream>(
                         let mut response = (
                             detail.status,
                             [(header::CONTENT_TYPE, "application/json")],
-                            scrub::bytes(detail.body),
+                            scrub::body(detail.body, plan::bearer(headers).map(str::as_bytes)),
                         )
                             .into_response();
                         if detail.throttled {
@@ -925,7 +936,15 @@ async fn execute<U: Upstream>(
                 l.core.revoke_cloud(shell.hub.at(), id, &mut l.effects);
                 l.flush();
             }),
-            Outcome::Committed(up) => return respond(lease, &dispatch, up, &shell.tuning),
+            Outcome::Committed(up) => {
+                return respond(
+                    lease,
+                    &dispatch,
+                    up,
+                    &shell.tuning,
+                    plan::bearer(headers).map(str::as_bytes),
+                );
+            }
             Outcome::Uncertain(cause, bill) => {
                 shell.hub.failed_attempt(id, &dispatch.attempt, cause);
                 if let Some((seller, usage)) = bill {
@@ -1259,15 +1278,24 @@ mod tests {
                 .to_owned();
             let body = String::from_utf8_lossy(&body).into_owned();
             *sink.lock() = Some((body, auth));
-            let sse = format!(
-                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"leaked sk-ant-api03-{ANT} now\"}}}}]}}\n\n\
+            // Split both an Anthropic key and the opaque client bearer across
+            // two SSE chunks (head and rest) so chunk-boundary scrubbing is
+            // exercised end to end.
+            let chunk1 = Bytes::from(format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"leaked sk-ant-api03-{}",
+                &ANT[..10]
+            ));
+            let chunk2 = Bytes::from(format!(
+                "{} and {KEY} now\"}}}}]}}\n\n\
                  data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":9,\"completion_tokens\":3,\"buyer_cost_micro\":17}}}}\n\n\
-                 data: [DONE]\n\n"
-            );
+                 data: [DONE]\n\n",
+                &ANT[10..]
+            ));
             (
                 [(header::CONTENT_TYPE, "text/event-stream")],
                 axum::body::Body::from_stream(futures_util::stream::iter([
-                    Ok::<_, std::io::Error>(Bytes::from(sse)),
+                    Ok::<_, std::io::Error>(chunk1),
+                    Ok::<_, std::io::Error>(chunk2),
                 ])),
             )
         }
@@ -1365,6 +1393,8 @@ mod tests {
             outbound.contains("**redacted**"),
             "forwarded body was not redacted: {outbound}"
         );
+        let parsed: serde_json::Value = serde_json::from_str(&outbound)?;
+        assert_eq!(parsed["stream"], serde_json::json!(true));
         Ok(())
     }
 
