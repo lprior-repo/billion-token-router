@@ -1,0 +1,971 @@
+use super::{
+    Policy, Redactor,
+    json::{self, Edit},
+};
+use bytes::{Bytes, BytesMut};
+use serde::{
+    Deserialize,
+    de::{Deserializer, MapAccess, Visitor},
+};
+use serde_json::value::RawValue;
+use std::{borrow::Cow, collections::VecDeque, fmt, ops::Range};
+
+const MAX_LINE: usize = 512 * 1024;
+const MAX_QUEUED: usize = 4 * MAX_LINE;
+const MAX_HELD: usize = 8 * 1024;
+const OVERLAP: usize = 4 * 1024;
+const CONTEXT: usize = 256;
+const HOLD_FROM: usize = 8;
+const MAX_CHANNELS: usize = 128;
+const KEY_BEGIN: &str = "-----BEGIN ";
+const KEY_END: &str = "-----END ";
+const KEY_END_LINE: usize = 64;
+const WHOLE_FIELDS: [&str; 7] = ["role", "id", "type", "name", "format", "signature", "data"];
+const RAW: u64 = u64::MAX;
+
+type ChannelId = (u64, String);
+
+pub struct Stream {
+    redactor: Redactor,
+    partial: BytesMut,
+    overlong: bool,
+    queue: VecDeque<Line>,
+    queued: usize,
+    channels: Vec<Channel>,
+    clean_envelope: Vec<u8>,
+}
+
+struct Line {
+    raw: Bytes,
+    edits: Vec<Edit>,
+    fragments: Vec<Fragment>,
+    logprobs: Vec<Range<usize>>,
+}
+
+struct Fragment {
+    channel: usize,
+    span: Range<usize>,
+    json: bool,
+    undecided: usize,
+    text: String,
+    redacted: bool,
+}
+
+struct Channel {
+    id: ChannelId,
+    context: String,
+    held: String,
+    skip: Skip,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Skip {
+    Nothing,
+    Token,
+    PrivateKey,
+}
+
+struct Verdict {
+    text: String,
+    cut: Range<usize>,
+    replacement: String,
+}
+
+#[derive(Default)]
+struct Event<'a> {
+    texts: Vec<Text<'a>>,
+    logprobs: Vec<Range<usize>>,
+    finished: Vec<u64>,
+}
+
+struct Text<'a> {
+    channel: ChannelId,
+    span: Range<usize>,
+    value: Cow<'a, str>,
+}
+
+impl Stream {
+    pub fn new(redactor: Redactor) -> Self {
+        Self {
+            redactor,
+            partial: BytesMut::new(),
+            overlong: false,
+            queue: VecDeque::new(),
+            queued: 0,
+            channels: Vec::new(),
+            clean_envelope: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, chunk: &Bytes) -> Bytes {
+        let fresh = self.partial.is_empty() && self.queue.is_empty();
+        let mut start = 0;
+        for end in memchr::memchr_iter(b'\n', chunk) {
+            let mut line = chunk.slice(start..=end);
+            start = end + 1;
+            if !self.partial.is_empty() {
+                self.partial.extend_from_slice(&line);
+                line = self.partial.split().freeze();
+            }
+            if self.overlong {
+                self.overlong_part(line);
+                self.settle(|_| true);
+                self.overlong = false;
+            } else {
+                self.line(line);
+            }
+        }
+        self.partial.extend_from_slice(&chunk[start..]);
+        if self.overlong || self.partial.len() > MAX_LINE {
+            if !self.overlong {
+                self.settle(|_| true);
+                self.overlong = true;
+            }
+            let whole = whole_chars(&self.partial);
+            let part = self.partial.split_to(whole).freeze();
+            self.overlong_part(part);
+        }
+        if self.queued > MAX_QUEUED && !self.overlong {
+            self.settle(|_| true);
+        }
+        if fresh && self.partial.is_empty() && self.queue.iter().all(Line::is_clean) {
+            self.queue.clear();
+            self.queued = 0;
+            return chunk.clone();
+        }
+        self.release()
+    }
+
+    pub fn finish(&mut self) -> Bytes {
+        if !self.partial.is_empty() {
+            let rest = self.partial.split().freeze();
+            if self.overlong {
+                self.overlong_part(rest);
+            } else {
+                self.line(rest);
+            }
+        }
+        self.overlong = false;
+        self.settle(|_| true);
+        self.release()
+    }
+
+    fn enqueue(&mut self, line: Line) {
+        self.queued += line.raw.len();
+        self.queue.push_back(line);
+    }
+
+    fn release(&mut self) -> Bytes {
+        let mut out = Vec::new();
+        while self.queue.front().is_some_and(Line::is_decided) {
+            if let Some(line) = self.queue.pop_front() {
+                self.queued -= line.raw.len();
+                line.render(&mut out);
+            }
+        }
+        let queued = &mut self.queued;
+        self.queue.retain_mut(|line| {
+            let comment = line.fragments.is_empty() && line.raw.starts_with(b":");
+            if comment {
+                *queued -= line.raw.len();
+                json::splice(&line.raw, std::mem::take(&mut line.edits), &mut out);
+            }
+            !comment
+        });
+        out.into()
+    }
+
+    fn overlong_part(&mut self, raw: Bytes) {
+        if raw.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let channel = self.channel((RAW, String::new()));
+        self.enqueue(Line {
+            fragments: vec![Fragment::new(channel, 0..raw.len(), false, text.len())],
+            ..Line::plain(raw)
+        });
+        self.extend(channel, &text);
+    }
+
+    fn line(&mut self, raw: Bytes) {
+        let mut line = Line::plain(raw.clone());
+        let content = raw.trim_ascii();
+        if content.is_empty() {
+            return self.enqueue(line);
+        }
+        let payload = content
+            .strip_prefix(b"data:")
+            .map_or(content, <[u8]>::trim_ascii_start);
+        if payload == b"[DONE]" {
+            self.settle(|_| true);
+            return self.enqueue(line);
+        }
+        let Some(json) = std::str::from_utf8(payload).ok().and_then(json::valid) else {
+            if let Some(clean) = self.redactor.text(&String::from_utf8_lossy(content)) {
+                let start = raw.len() - raw.trim_ascii_start().len();
+                line.edits.push((start..start + content.len(), clean));
+            }
+            return self.enqueue(line);
+        };
+        let base = offset(&raw, json.as_bytes());
+        let event = Event::parse(json).unwrap_or_default();
+        line.edits = self.scrub_envelope(json, &event);
+        for (at, _) in &mut line.edits {
+            *at = shift(at, base);
+        }
+        self.follow(event, base, line);
+    }
+
+    fn scrub_envelope(&mut self, json: &str, event: &Event<'_>) -> Vec<Edit> {
+        let spans: Vec<_> = event.texts.iter().map(|t| t.span.clone()).collect();
+        let ends = spans.iter().map(|s| s.start).chain([json.len()]);
+        let starts = [0].into_iter().chain(spans.iter().map(|s| s.end));
+        let mut envelope = Vec::with_capacity(self.clean_envelope.len());
+        for (start, end) in starts.zip(ends) {
+            envelope.extend_from_slice(&json.as_bytes()[start..end]);
+        }
+        if envelope == self.clean_envelope {
+            return Vec::new();
+        }
+        let edits = json::scrub(&self.redactor, json, &spans);
+        if edits.is_empty() {
+            self.clean_envelope = envelope;
+        }
+        edits
+    }
+
+    fn follow(&mut self, event: Event<'_>, base: usize, mut line: Line) {
+        if self.channels.len() + event.texts.len() > MAX_CHANNELS {
+            self.settle(|_| true);
+            self.channels.clear();
+        }
+        let mut texts = Vec::with_capacity(event.texts.len());
+        for text in event.texts {
+            let channel = self.channel(text.channel);
+            line.fragments.push(Fragment::new(
+                channel,
+                shift(&text.span, base),
+                true,
+                text.value.len(),
+            ));
+            texts.push((channel, text.value));
+        }
+        line.logprobs = event.logprobs.iter().map(|at| shift(at, base)).collect();
+        for at in 0..self.channels.len() {
+            let same_choice = |c: usize| self.channels[c].id.0 == self.channels[at].id.0;
+            if texts.iter().any(|(c, _)| same_choice(*c)) && !texts.iter().any(|(c, _)| *c == at) {
+                self.decide_all(at);
+            }
+        }
+        self.enqueue(line);
+        for (channel, text) in texts {
+            self.extend(channel, &text);
+        }
+        self.settle(|choice| event.finished.contains(&choice));
+    }
+
+    fn channel(&mut self, id: ChannelId) -> usize {
+        if let Some(at) = self.channels.iter().position(|c| c.id == id) {
+            return at;
+        }
+        self.channels.push(Channel {
+            id,
+            context: String::new(),
+            held: String::new(),
+            skip: Skip::Nothing,
+        });
+        self.channels.len() - 1
+    }
+
+    fn extend(&mut self, at: usize, text: &str) {
+        self.channels[at].held.push_str(text);
+        loop {
+            self.drop_continuation(at, false);
+            let channel = &self.channels[at];
+            let len = match channel.releasable(&self.redactor) {
+                0 if channel.held.len() > MAX_HELD => channel.forced(&self.redactor),
+                len => len,
+            };
+            if len == 0 {
+                return;
+            }
+            self.decide(at, len);
+        }
+    }
+
+    fn settle(&mut self, choice: impl Fn(u64) -> bool) {
+        for at in 0..self.channels.len() {
+            if choice(self.channels[at].id.0) {
+                self.decide_all(at);
+            }
+        }
+    }
+
+    fn decide_all(&mut self, at: usize) {
+        self.drop_continuation(at, true);
+        self.decide(at, self.channels[at].held.len());
+    }
+
+    fn decide(&mut self, at: usize, len: usize) {
+        if len > 0 {
+            let verdict = self.channels[at].decide(&self.redactor, len);
+            self.apply(at, &verdict);
+        }
+    }
+
+    fn drop_continuation(&mut self, at: usize, last: bool) {
+        let len = self.channels[at].continuation(last);
+        if len > 0 {
+            let text: String = self.channels[at].held.drain(..len).collect();
+            let verdict = Verdict {
+                text,
+                cut: 0..len,
+                replacement: String::new(),
+            };
+            self.apply(at, &verdict);
+        }
+    }
+
+    fn apply(&mut self, channel: usize, verdict: &Verdict) {
+        let Verdict {
+            text,
+            cut,
+            replacement,
+        } = verdict;
+        let mut replacement = Some(replacement.as_str());
+        let mut start = 0;
+        for fragment in self
+            .queue
+            .iter_mut()
+            .flat_map(|line| &mut line.fragments)
+            .filter(|f| f.channel == channel && f.undecided > 0)
+        {
+            if start == text.len() {
+                break;
+            }
+            let end = text.len().min(start + fragment.undecided);
+            fragment.undecided -= end - start;
+            if start < cut.start {
+                fragment.text.push_str(&text[start..end.min(cut.start)]);
+            }
+            if cut.start < end && start < cut.end {
+                fragment.redacted = true;
+                fragment.text.push_str(replacement.take().unwrap_or(""));
+            }
+            if end > cut.end {
+                fragment.text.push_str(&text[start.max(cut.end)..end]);
+            }
+            start = end;
+        }
+    }
+}
+
+impl Line {
+    fn plain(raw: Bytes) -> Self {
+        Self {
+            raw,
+            edits: Vec::new(),
+            fragments: Vec::new(),
+            logprobs: Vec::new(),
+        }
+    }
+
+    fn is_decided(&self) -> bool {
+        self.fragments.iter().all(|f| f.undecided == 0)
+    }
+
+    fn is_clean(&self) -> bool {
+        self.edits.is_empty()
+            && self
+                .fragments
+                .iter()
+                .all(|f| f.undecided == 0 && !f.redacted)
+    }
+
+    fn render(self, out: &mut Vec<u8>) {
+        let mut edits = self.edits;
+        if self.fragments.iter().any(|f| f.redacted) {
+            edits.retain(|(at, _)| !self.logprobs.iter().any(|l| l.contains(&at.start)));
+            edits.extend(self.logprobs.into_iter().map(|at| (at, "null".to_owned())));
+        }
+        for fragment in self.fragments.into_iter().filter(|f| f.redacted) {
+            let text = if fragment.json {
+                json::encode(&fragment.text)
+            } else {
+                fragment.text
+            };
+            edits.push((fragment.span, text));
+        }
+        json::splice(&self.raw, edits, out);
+    }
+}
+
+impl Fragment {
+    fn new(channel: usize, span: Range<usize>, json: bool, undecided: usize) -> Self {
+        Self {
+            channel,
+            span,
+            json,
+            undecided,
+            text: String::new(),
+            redacted: false,
+        }
+    }
+}
+
+impl Channel {
+    fn releasable(&self, redactor: &Redactor) -> usize {
+        if self.skip == Skip::PrivateKey {
+            return 0;
+        }
+        let held = self.held.as_str();
+        let everything = redactor.policy == Policy::SecretsAndPii;
+        let word = word_start(held);
+        let context = if word == 0 {
+            &self.context[..word_start(&self.context)]
+        } else {
+            &self.context
+        };
+        let sent = if word == 0 {
+            self.context.len() - context.len()
+        } else {
+            0
+        };
+        let length = held.len() - word + sent;
+        let assigned = || {
+            held[..word]
+                .chars()
+                .rev()
+                .chain(context.chars().rev())
+                .find(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '`'))
+                .is_some_and(|c| matches!(c, ':' | '='))
+        };
+        let mut end = held.len();
+        if length > 0 && (everything || length >= HOLD_FROM || assigned()) {
+            end = word;
+        }
+        if everything {
+            end = number_groups_start(held, end);
+        }
+        while let Some(start) = redactor
+            .literals()
+            .filter_map(|literal| literal_across(held, literal, end))
+            .min()
+        {
+            end = start;
+        }
+        end
+    }
+
+    fn forced(&self, redactor: &Redactor) -> usize {
+        let joined = format!("{}{}", self.context, self.held);
+        let clean_end = redactor
+            .text(&joined)
+            .map_or(usize::MAX, |clean| changed(&joined, &clean).1);
+        let kept = if clean_end >= OVERLAP {
+            OVERLAP
+        } else {
+            clean_end
+        };
+        floor(&self.held, self.held.len() - kept)
+    }
+
+    fn decide(&mut self, redactor: &Redactor, len: usize) -> Verdict {
+        let text: String = self.held.drain(..len).collect();
+        let sent = self.context.len();
+        let mut joined = std::mem::take(&mut self.context);
+        joined.push_str(&text);
+        let mut cut = 0..0;
+        let mut replacement = String::new();
+        if let Some(clean) = redactor.text(&joined) {
+            let (prefix, suffix) = changed(&joined, &clean);
+            if suffix < text.len() {
+                cut = prefix.saturating_sub(sent)..text.len() - suffix;
+                replacement = clean[prefix..clean.len() - suffix].to_owned();
+                if suffix == 0 {
+                    self.skip = if ends_inside_key(&joined) {
+                        Skip::PrivateKey
+                    } else {
+                        Skip::Token
+                    };
+                }
+                joined = clean;
+            }
+        }
+        if joined.len() > CONTEXT {
+            let start = floor(&joined, joined.len() - CONTEXT);
+            joined.drain(..start);
+        }
+        self.context = joined;
+        Verdict {
+            text,
+            cut,
+            replacement,
+        }
+    }
+
+    fn continuation(&mut self, last: bool) -> usize {
+        let held = self.held.as_str();
+        match self.skip {
+            Skip::Nothing => 0,
+            Skip::Token => {
+                let len = held.bytes().take_while(|b| is_token_byte(*b)).count();
+                if len < held.len() {
+                    self.skip = Skip::Nothing;
+                }
+                len
+            }
+            Skip::PrivateKey => {
+                if let Some(end) = held.find(KEY_END) {
+                    let label = end + KEY_END.len();
+                    if let Some(close) = held[label..].find("-----") {
+                        self.skip = Skip::Nothing;
+                        return label + close + "-----".len();
+                    }
+                }
+                if last {
+                    held.len()
+                } else {
+                    floor(held, held.len().saturating_sub(KEY_END_LINE))
+                }
+            }
+        }
+    }
+}
+
+impl<'a> Event<'a> {
+    fn parse(json: &'a str) -> Option<Self> {
+        let mut event = Self::default();
+        for (_, choices) in fields(json)?.into_iter().filter(|(k, _)| k == "choices") {
+            let choices: Vec<&'a RawValue> = serde_json::from_str(choices).ok()?;
+            for (position, choice) in choices.into_iter().enumerate() {
+                let choice = fields(choice.get())?;
+                let index = index(&choice).unwrap_or(position as u64);
+                for (key, value) in choice {
+                    match &*key {
+                        "finish_reason" if value != "null" => event.finished.push(index),
+                        "logprobs" if value != "null" => {
+                            let start = offset(json.as_bytes(), value.as_bytes());
+                            event.logprobs.push(start..start + value.len());
+                        }
+                        "delta" | "message" | "text" => {
+                            event.collect(json, value, index, key.into_owned());
+                        }
+                        _ => (),
+                    }
+                }
+            }
+        }
+        event.texts.sort_unstable_by_key(|t| t.span.start);
+        Some(event)
+    }
+
+    fn collect(&mut self, json: &str, value: &'a str, choice: u64, path: String) {
+        match value.as_bytes().first() {
+            Some(b'"') => {
+                let text = json::decode(value);
+                if !text.is_empty() {
+                    let start = offset(json.as_bytes(), value.as_bytes());
+                    self.texts.push(Text {
+                        channel: (choice, path),
+                        span: start..start + value.len(),
+                        value: text,
+                    });
+                }
+            }
+            Some(b'{') => {
+                for (key, value) in fields(value).unwrap_or_default() {
+                    if !(value.starts_with('"') && WHOLE_FIELDS.contains(&&*key)) {
+                        self.collect(json, value, choice, format!("{path}.{key}"));
+                    }
+                }
+            }
+            Some(b'[') => {
+                let items: Vec<&'a RawValue> = serde_json::from_str(value).unwrap_or_default();
+                for (position, item) in items.into_iter().enumerate() {
+                    let index = fields(item.get())
+                        .and_then(|f| index(&f))
+                        .unwrap_or(position as u64);
+                    self.collect(json, item.get(), choice, format!("{path}[{index}]"));
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+type Fields<'a> = Vec<(Cow<'a, str>, &'a str)>;
+
+fn fields(json: &str) -> Option<Fields<'_>> {
+    #[derive(Deserialize)]
+    struct Key<'a>(#[serde(borrow)] Cow<'a, str>);
+
+    struct Members;
+    impl<'de> Visitor<'de> for Members {
+        type Value = Fields<'de>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut members = Vec::new();
+            while let Some((Key(key), value)) = map.next_entry::<Key<'de>, &'de RawValue>()? {
+                members.push((key, value.get()));
+            }
+            Ok(members)
+        }
+    }
+    serde_json::Deserializer::from_str(json)
+        .deserialize_map(Members)
+        .ok()
+}
+
+fn index(fields: &Fields<'_>) -> Option<u64> {
+    let (_, value) = fields.iter().find(|(key, _)| key == "index")?;
+    value.parse().ok()
+}
+
+fn offset(outer: &[u8], inner: &[u8]) -> usize {
+    inner.as_ptr() as usize - outer.as_ptr() as usize
+}
+
+fn shift(at: &Range<usize>, by: usize) -> Range<usize> {
+    at.start + by..at.end + by
+}
+
+fn floor(text: &str, at: usize) -> usize {
+    (0..=at)
+        .rev()
+        .find(|at| text.is_char_boundary(*at))
+        .unwrap_or(0)
+}
+
+fn whole_chars(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        _ => bytes.len(),
+    }
+}
+
+fn word_start(text: &str) -> usize {
+    text.char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace() || !c.is_ascii())
+        .map_or(0, |(at, c)| at + c.len_utf8())
+}
+
+fn literal_across(held: &str, literal: &str, end: usize) -> Option<usize> {
+    (end.saturating_sub(literal.len() - 1)..end).find(|at| {
+        let rest = &held.as_bytes()[*at..];
+        let len = rest.len().min(literal.len());
+        held.is_char_boundary(*at) && rest[..len].eq_ignore_ascii_case(&literal.as_bytes()[..len])
+    })
+}
+
+fn number_groups_start(text: &str, mut end: usize) -> usize {
+    loop {
+        let before = text[..end].trim_end_matches(' ');
+        let start = word_start(before);
+        let group = &before[start..];
+        if group.is_empty()
+            || !group
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase() || b"+-().".contains(&b))
+        {
+            return end;
+        }
+        end = start;
+    }
+}
+
+fn changed(before: &str, after: &str) -> (usize, usize) {
+    let common = |a: &mut dyn Iterator<Item = char>, b: &mut dyn Iterator<Item = char>| {
+        a.zip(b)
+            .take_while(|(a, b)| a == b)
+            .map(|(c, _)| c.len_utf8())
+            .sum::<usize>()
+    };
+    let prefix = common(&mut before.chars(), &mut after.chars());
+    let suffix = common(
+        &mut before[prefix..].chars().rev(),
+        &mut after[prefix..].chars().rev(),
+    );
+    (prefix, suffix)
+}
+
+fn ends_inside_key(text: &str) -> bool {
+    text.rfind(KEY_BEGIN).is_some_and(|begin| {
+        let block = &text[begin..];
+        block.contains("PRIVATE KEY") && !block.contains(KEY_END)
+    })
+}
+
+fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"_-+/=.~%".contains(&byte)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scrub::MARKER;
+    use axum::http::{HeaderMap, HeaderValue};
+    use serde_json::{Value, json};
+
+    const GHP: &str = "ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    fn redactor() -> Redactor {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-api-key",
+            HeaderValue::from_static("opaque-client-credential"),
+        );
+        Redactor::new(
+            Policy::Secrets,
+            [(
+                "APP_PASSWORD".to_owned(),
+                "correct horse battery".to_owned(),
+            )],
+        )
+        .unwrap()
+        .for_client(&headers)
+    }
+
+    fn event(delta: Value) -> Bytes {
+        let choice = json!({"index": 0, "delta": delta, "finish_reason": null});
+        format!("data: {}\n\n", json!({"id": "c1", "choices": [choice]})).into()
+    }
+
+    fn relay(redactor: Redactor, events: impl IntoIterator<Item = Bytes>) -> String {
+        let mut stream = Stream::new(redactor);
+        let mut out = Vec::new();
+        for event in events {
+            out.extend_from_slice(&stream.push(&event));
+        }
+        out.extend_from_slice(&stream.finish());
+        String::from_utf8(out).unwrap()
+    }
+
+    fn payloads(text: &str) -> Vec<Value> {
+        text.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|line| *line != "[DONE]")
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn joined(text: &str, pointer: &str) -> String {
+        payloads(text)
+            .iter()
+            .filter_map(|v| v.pointer(pointer)?.as_str())
+            .collect()
+    }
+
+    fn pieces(text: &str, size: usize) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        chars.chunks(size).map(|c| c.iter().collect()).collect()
+    }
+
+    fn say(redactor: Redactor, text: &str, size: usize) -> String {
+        let events = pieces(text, size)
+            .into_iter()
+            .map(|p| event(json!({"content": p})));
+        joined(&relay(redactor, events), "/choices/0/delta/content")
+    }
+
+    #[test]
+    fn a_secret_split_across_events_is_redacted_at_every_piece_size() {
+        let text = format!(
+            "use {GHP} or opaque-client-credential, or correct horse battery; password = hunter2secret ok"
+        );
+        for size in 1..60 {
+            let out = say(redactor(), &text, size);
+            for secret in ["AAAAAAAA", "opaque", "correct", "horse", "hunter2"] {
+                assert!(!out.contains(secret), "size {size}: {secret} in {out}");
+            }
+            assert_eq!(out.matches(MARKER).count(), 4, "size {size}: {out}");
+            assert!(out.starts_with("use ") && out.ends_with(" ok"), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_private_key_split_across_events_is_dropped_and_the_answer_goes_on() {
+        let line = "MIICWgIBAAKBgHvacpChvJ0Z/3rmMvH8+qxXOsPGXfi7WEz3LyhJq7G50fMyEi58\n";
+        let text = format!(
+            "Key:\n-----BEGIN RSA PRIVATE KEY-----\n{}-----END RSA PRIVATE KEY-----\nThat was the key.",
+            line.repeat(200)
+        );
+        for size in [1, 3, 7, 40, 65, 1000, 20_000] {
+            let out = say(redactor(), &text, size);
+            assert!(!out.contains("fi7WEz3"), "size {size}: {out}");
+            assert_eq!(out.matches(MARKER).count(), 1, "size {size}: {out}");
+            assert!(out.ends_with("\nThat was the key."), "size {size}: {out}");
+        }
+    }
+
+    #[test]
+    fn every_text_field_and_choice_is_followed_on_its_own() {
+        let halves = GHP.split_at(20);
+        let cases = [
+            (
+                "/choices/0/delta/reasoning_content",
+                json!({"reasoning_content": halves.0}),
+                json!({"reasoning_content": halves.1}),
+            ),
+            (
+                "/choices/0/delta/tool_calls/0/function/arguments",
+                json!({"tool_calls": [{"index": 3, "id": "call_1", "function": {"name": "run", "arguments": halves.0}}]}),
+                json!({"tool_calls": [{"index": 3, "function": {"arguments": halves.1}}]}),
+            ),
+            (
+                "/choices/0/delta/reasoning_details/0/text",
+                json!({"reasoning_details": [{"type": "reasoning.text", "text": halves.0}]}),
+                json!({"reasoning_details": [{"type": "reasoning.text", "text": halves.1}]}),
+            ),
+        ];
+        for (pointer, first, second) in cases {
+            let text = relay(redactor(), [event(first), event(second)]);
+            assert_eq!(joined(&text, pointer), MARKER, "{text}");
+        }
+        let choice = |index: u64, text: &str| {
+            let body = json!({"choices": [{"index": index, "delta": {"content": text}}]});
+            Bytes::from(format!("data: {body}\n\n"))
+        };
+        let text = relay(
+            redactor(),
+            [
+                choice(0, halves.0),
+                choice(1, "unrelated words "),
+                choice(0, halves.1),
+            ],
+        );
+        assert_eq!(
+            joined(&text, "/choices/0/delta/content"),
+            format!("{MARKER}unrelated words ")
+        );
+    }
+
+    #[test]
+    fn clean_events_keep_their_bytes_and_short_words_are_not_delayed() {
+        let first = Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"x\":1.50}\r\n\r\n",
+        );
+        let long = event(json!({"content": " extraordinarily"}));
+        let after = event(json!({"content": " long"}));
+        let mut stream = Stream::new(redactor());
+        assert_eq!(stream.push(&first), first);
+        assert_eq!(stream.push(&long), Bytes::new());
+        assert_eq!(stream.push(&after), [long, after.clone()].concat());
+        assert_eq!(stream.push(&after.slice(..30)), Bytes::new());
+        assert_eq!(stream.push(&after.slice(30..)), after);
+    }
+
+    #[test]
+    fn held_text_is_sent_when_its_field_the_choice_or_the_stream_ends() {
+        let held = event(json!({"content": "extraordinarily"}));
+        let choice = json!({"index": 0, "delta": {}, "finish_reason": "stop"});
+        let ends = [
+            event(json!({"tool_calls": [{"index": 0, "function": {"arguments": "{ "}}]})),
+            Bytes::from(format!("data: {}\n\n", json!({"choices": [choice]}))),
+            Bytes::from_static(b"data: [DONE]\n\n"),
+        ];
+        for end in ends {
+            let mut stream = Stream::new(redactor());
+            assert_eq!(stream.push(&held), Bytes::new());
+            assert_eq!(stream.push(&end), [held.clone(), end].concat());
+        }
+        let mut stream = Stream::new(redactor());
+        stream.push(&held);
+        assert_eq!(stream.finish(), held);
+    }
+
+    #[test]
+    fn keepalives_overtake_held_text() {
+        let mut stream = Stream::new(redactor());
+        let held = event(json!({"content": "extraordinarily"}));
+        assert_eq!(stream.push(&held), Bytes::new());
+        assert_eq!(stream.push(&Bytes::from_static(b": ping\n\n")), ": ping\n");
+        assert!(stream.finish().starts_with(&held));
+    }
+
+    #[test]
+    fn text_without_spaces_is_released_in_parts_without_exposing_a_secret() {
+        for before in (MAX_HELD - 60..MAX_HELD + 10).chain(OVERLAP - 45..OVERLAP + 5) {
+            let text = format!(
+                "{}\"{GHP}\"{}",
+                "ab,".repeat(before / 3),
+                "cd,".repeat(5000)
+            );
+            for size in [100, 5000] {
+                let out = say(redactor(), &text, size);
+                assert_eq!(out, text.replace(GHP, MARKER), "{before} {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_token_longer_than_the_hold_is_dropped_whole() {
+        let token = format!("sk-ant-api03-{}", "Q".repeat(3 * MAX_HELD));
+        let out = say(redactor(), &format!("a {token} b"), 1000);
+        assert_eq!(out, format!("a {MARKER} b"));
+    }
+
+    #[test]
+    fn a_secret_on_the_edge_of_an_overlong_line_is_redacted() {
+        for before in [MAX_LINE - 30, MAX_LINE - 10, MAX_LINE + 100] {
+            let text = format!("{}{GHP} é end\nnext\n", "word ".repeat(before / 5));
+            for size in [1000, MAX_LINE / 2 + 7] {
+                let bytes = Bytes::from(text.clone());
+                let chunks = (0..bytes.len())
+                    .step_by(size)
+                    .map(|at| bytes.slice(at..bytes.len().min(at + size)));
+                let out = relay(redactor(), chunks);
+                assert!(out == text.replace(GHP, MARKER), "{before} {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn token_probabilities_do_not_repeat_a_redacted_secret() {
+        let with = |text: &str| {
+            let logprobs = json!({"content": [{"token": text, "logprob": -0.5}]});
+            let choice = json!({"index": 0, "delta": {"content": text}, "logprobs": logprobs});
+            Bytes::from(format!("data: {}\n\n", json!({"choices": [choice]})))
+        };
+        let (head, tail) = GHP.split_at(20);
+        let text = relay(redactor(), [with("Hello "), with(head), with(tail)]);
+        let events = payloads(&text);
+        assert_eq!(
+            events[0]["choices"][0]["logprobs"]["content"][0]["token"],
+            "Hello "
+        );
+        assert!(events[1]["choices"][0]["logprobs"].is_null(), "{text}");
+        assert!(events[2]["choices"][0]["logprobs"].is_null(), "{text}");
+    }
+
+    #[test]
+    fn personal_data_split_across_events_is_redacted_on_request() {
+        let text = "mail bob@example.com or pay 4111 1111 1111 1111 today";
+        for size in 1..20 {
+            assert_eq!(say(redactor(), text, size), text);
+            let pii = Redactor::new(Policy::SecretsAndPii, []).unwrap();
+            let out = say(pii, text, size);
+            assert!(!out.contains("bob") && !out.contains("1111"), "{out}");
+            assert!(out.ends_with(" today"), "{out}");
+        }
+    }
+
+    #[test]
+    fn errors_and_unparsable_lines_are_scrubbed() {
+        let error = format!(
+            "data: {}\n\n",
+            json!({"error": {"message": format!("bad {GHP}")}})
+        );
+        let broken = format!("data: {{\"content\":\"{GHP}\n\nevent: {GHP}\n\n");
+        for text in [error, broken] {
+            let out = relay(redactor(), [Bytes::from(text)]);
+            assert!(!out.contains("ghp_") && out.contains(MARKER), "{out}");
+        }
+    }
+}

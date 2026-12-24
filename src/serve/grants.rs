@@ -59,6 +59,7 @@ fn fixture() -> anyhow::Result<Shell<Counted>> {
     hub.with(|l| l.feedback.limited(Some(Duration::from_secs(5)), 429));
     Ok(Shell {
         uploads: ingress::uploads_with(&hub.limits),
+        redactor: Redactor::from_env(crate::scrub::Policy::Secrets)?,
         hub,
         tuning: Arc::new(Tuning {
             no_local: true,
@@ -95,6 +96,7 @@ async fn request(shell: &Shell<Counted>) -> anyhow::Result<Response> {
         &headers,
         &body,
         raw.len(),
+        &shell.redactor,
     )
     .await)
 }

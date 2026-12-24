@@ -101,6 +101,14 @@ To use one model and nothing else, prefix it with `only/`, for example `only/gpt
 
 The router keeps each conversation on the seller that already holds its cache. A client that sends no `x-ai-deals-session` header is recognized by the messages before the first reply. Clients that send no `x-ai-deals-root` header share one place in the queue.
 
+### Secrets in prompts and replies
+
+The router replaces credentials it recognizes with `**redacted**` in prompts, replies and its own logs: common API key formats, private keys, `password=` style fields, the values of environment variables named `*KEY`, `*TOKEN`, `*SECRET` or `*PASSWORD`, and the key your client sends. Values shorter than eight characters are left alone. A response carries `x-ai-deals-redacted: request` when your prompt was changed. This catches accidents. It is not a reason to send secrets.
+
+Emails, phone numbers, IP addresses and card numbers are left as they are. Start the router with `--serve --redact-pii` to redact them too.
+
+Request bodies with a `Content-Encoding` such as gzip are refused with status 415, because they can't be checked.
+
 ### jcode
 
 Add a profile. The command reads your Surplus key from stdin:

@@ -17,6 +17,7 @@ pub struct Tuning {
     /// Longest sleep between ticks. The core's own deadlines set the rest.
     pub tick: Duration,
     pub poll: Duration,
+    pub redaction: crate::scrub::Policy,
 }
 
 impl Default for Tuning {
@@ -29,6 +30,7 @@ impl Default for Tuning {
             idle: Duration::from_secs(300),
             tick: Duration::from_secs(30),
             poll: Duration::from_secs(30),
+            redaction: crate::scrub::Policy::default(),
         }
     }
 }

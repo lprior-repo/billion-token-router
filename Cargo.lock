@@ -2141,6 +2141,7 @@ dependencies = [
  "aho-corasick",
  "memchr",
  "regex",
+ "serde_json",
  "unicode-normalization",
  "zeroize",
 ]
