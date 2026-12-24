@@ -1295,6 +1295,56 @@ mod tests {
         }
     }
 
+    async fn serve_mock(seller: Router) -> anyhow::Result<std::net::SocketAddr> {
+        let seller_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let seller_addr = seller_listener.local_addr()?;
+        tokio::spawn(async move {
+            let _ = axum::serve(seller_listener, seller).await;
+        });
+        let at = now();
+        let offer = serde_json::from_value(serde_json::json!({
+            "provider_id": "mockseller",
+            "healthy": true,
+            "available": true,
+            "pricing_mode": "per_token",
+            "direct_input_per_1m": 100_000,
+            "direct_output_per_1m": 500_000,
+            "effective_input_per_1m": 20_000,
+            "effective_output_per_1m": 10_000
+        }))?;
+        let market = Market::new(
+            ModelId::try_from("glm-5.4")?,
+            Score::try_from(50.0)?,
+            at,
+            &[offer],
+            &Speeds::new(),
+            at,
+        )?;
+        let beat = Heartbeat::new(at, Score::try_from(24.0)?, vec![market]);
+        let http = crate::net::client().no_proxy().build()?;
+        let (scores_tx, scores_rx) = watch::channel(Arc::new(Benchmarks::default()));
+        drop(scores_tx);
+        let (router, background, _drain) = build_app(
+            Scores::Live(scores_rx),
+            http.clone(),
+            ReqwestUpstream(http),
+            Tuning {
+                surplus: format!("http://{seller_addr}"),
+                no_local: true,
+                ..Tuning::default()
+            },
+            Some(beat),
+            Limits::default(),
+        )?;
+        tokio::spawn(background);
+        let router_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let router_addr = router_listener.local_addr()?;
+        tokio::spawn(async move {
+            let _ = axum::serve(router_listener, router).await;
+        });
+        Ok(router_addr)
+    }
+
     #[tokio::test]
     async fn secrets_are_scrubbed_in_both_directions_of_a_live_chat() -> anyhow::Result<()> {
         // `ghp_` plus 36 alphanumerics and `sk-ant-api03-` plus 20 characters,
@@ -1345,51 +1395,7 @@ mod tests {
         let surplus = Router::new()
             .route("/{*path}", post(capture))
             .layer(Extension(Arc::clone(&captured)));
-        let surplus_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let surplus_addr = surplus_listener.local_addr()?;
-        tokio::spawn(async move {
-            let _ = axum::serve(surplus_listener, surplus).await;
-        });
-
-        let at = now();
-        let offer = serde_json::from_value(serde_json::json!({
-            "provider_id": "mockseller",
-            "healthy": true,
-            "available": true,
-            "pricing_mode": "per_token",
-            "direct_input_per_1m": 100_000,
-            "direct_output_per_1m": 500_000,
-            "effective_input_per_1m": 20_000,
-            "effective_output_per_1m": 10_000
-        }))?;
-        let market = Market::new(
-            ModelId::try_from("glm-5.4")?,
-            Score::try_from(50.0)?,
-            at,
-            &[offer],
-            &Speeds::new(),
-            at,
-        )?;
-        let beat = Heartbeat::new(at, Score::try_from(24.0)?, vec![market]);
-        let http = crate::net::client().no_proxy().build()?;
-        let (router, background, _drain) = build_app(
-            Scores::Disk(std::env::temp_dir()),
-            http.clone(),
-            ReqwestUpstream(http),
-            Tuning {
-                surplus: format!("http://{surplus_addr}"),
-                no_local: true,
-                ..Tuning::default()
-            },
-            Some(beat),
-            Limits::default(),
-        )?;
-        tokio::spawn(background);
-        let router_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let router_addr = router_listener.local_addr()?;
-        tokio::spawn(async move {
-            let _ = axum::serve(router_listener, router).await;
-        });
+        let router_addr = serve_mock(surplus).await?;
 
         let reply = reqwest::Client::new()
             .post(format!("http://{router_addr}/v1/chat/completions"))
@@ -1453,6 +1459,218 @@ mod tests {
             .await?;
         assert_eq!(encoded.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
         assert!(captured.lock().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn buffered_replies_are_scrubbed_and_stay_valid_json() -> anyhow::Result<()> {
+        const GHP: &str = "ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        const BEARER: &str = "e2e-buffered-8f2c6d41a9";
+        async fn completion() -> axum::response::Response {
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                axum::Json(serde_json::json!({
+                    "id": "chatcmpl-e2e-buffered",
+                    "object": "chat.completion",
+                    "model": "glm-5.4",
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": format!("leaked {GHP} plus {BEARER} and keep")
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 7, "completion_tokens": 11, "buyer_cost_micro": 2}
+                })),
+            )
+                .into_response()
+        }
+        let seller = Router::new().route("/{*path}", post(completion));
+        let router_addr = serve_mock(seller).await?;
+        let reply = reqwest::Client::new()
+            .post(format!("http://{router_addr}/v1/chat/completions"))
+            .header("Authorization", format!("Bearer {BEARER}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::json!({
+                    "model": "auto",
+                    "stream": false,
+                    "messages": [{"role": "user", "content": "hello keep"}]
+                })
+                .to_string(),
+            )
+            .send()
+            .await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let text = reply.text().await?;
+        let parsed: serde_json::Value = serde_json::from_str(&text)?;
+        let content = parsed["choices"][0]["message"]["content"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("reply lost its content: {text}"))?;
+        assert!(content.contains("**redacted**"), "{content}");
+        assert!(content.contains("keep"), "{content}");
+        assert!(!content.contains("ghp_"), "{content}");
+        assert!(!content.contains(BEARER), "{content}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upstream_error_bodies_are_scrubbed_when_the_router_gives_up() -> anyhow::Result<()> {
+        const GHP: &str = "ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        const BEARER: &str = "e2e-errorbody-5b7e21c4";
+        async fn failing() -> axum::response::Response {
+            (
+                StatusCode::BAD_GATEWAY,
+                [(header::CONTENT_TYPE, "application/json")],
+                axum::Json(serde_json::json!({
+                    "error": {
+                        "message": format!("upstream exploded carrying {GHP} and bearer {BEARER}"),
+                        "type": "server_error",
+                        "code": "upstream_exploded"
+                    }
+                })),
+            )
+                .into_response()
+        }
+        let seller = Router::new().route("/{*path}", post(failing));
+        let router_addr = serve_mock(seller).await?;
+        let reply = reqwest::Client::new()
+            .post(format!("http://{router_addr}/v1/chat/completions"))
+            .header("Authorization", format!("Bearer {BEARER}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::json!({
+                    "model": "auto",
+                    "stream": false,
+                    "messages": [{"role": "user", "content": "hello"}]
+                })
+                .to_string(),
+            )
+            .send()
+            .await?;
+        assert_eq!(reply.status(), StatusCode::BAD_GATEWAY);
+        let text = reply.text().await?;
+        assert!(text.contains("upstream exploded"), "{text}");
+        assert!(text.contains("**redacted**"), "{text}");
+        assert!(!text.contains("ghp_"), "{text}");
+        assert!(!text.contains(BEARER), "{text}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn response_headers_carry_no_client_secrets() -> anyhow::Result<()> {
+        const BEARER: &str = "e2e-header-7d41c9b2";
+        const PLAIN: &str = "req-plain-0003";
+        async fn reply(body: Bytes) -> axum::response::Response {
+            let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let prompt = parsed["messages"][0]["content"]
+                .as_str()
+                .unwrap_or_default();
+            let request_id = if prompt.contains("secret") {
+                BEARER
+            } else {
+                PLAIN
+            };
+            let mut response = (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                axum::Json(serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": "keep"}}],
+                    "finish_reason": "stop",
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 5, "buyer_cost_micro": 2}
+                })),
+            )
+                .into_response();
+            response
+                .headers_mut()
+                .insert("x-request-id", HeaderValue::from_static(request_id));
+            response
+        }
+        let seller = Router::new().route("/{*path}", post(reply));
+        let router_addr = serve_mock(seller).await?;
+        let client = reqwest::Client::new();
+        let ask = |prompt: &str| {
+            client
+                .post(format!("http://{router_addr}/v1/chat/completions"))
+                .header("Authorization", format!("Bearer {BEARER}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(
+                    serde_json::json!({
+                        "model": "auto",
+                        "stream": false,
+                        "messages": [{"role": "user", "content": prompt}]
+                    })
+                    .to_string(),
+                )
+                .send()
+        };
+        let leaked = ask("secret header case").await?;
+        assert_eq!(leaked.status(), StatusCode::OK);
+        assert!(
+            leaked.headers().get("x-request-id").is_none(),
+            "client secret echoed in response header"
+        );
+        let plain = ask("plain header case").await?;
+        assert_eq!(plain.status(), StatusCode::OK);
+        assert_eq!(
+            plain.headers().get("x-request-id"),
+            Some(&HeaderValue::from_static(PLAIN))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clean_requests_reach_the_seller_unchanged() -> anyhow::Result<()> {
+        const PROMPT: &str = "plain prompt with nothing hidden at all";
+        const BEARER: &str = "e2e-clean-9c4a72f1";
+        type Captured = Arc<Mutex<Option<String>>>;
+        let captured: Captured = Arc::new(Mutex::new(None));
+        async fn capture(
+            Extension(sink): Extension<Captured>,
+            body: Bytes,
+        ) -> axum::response::Response {
+            *sink.lock() = Some(String::from_utf8_lossy(&body).into_owned());
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                axum::Json(serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": "keep"}}],
+                    "finish_reason": "stop",
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 5, "buyer_cost_micro": 2}
+                })),
+            )
+                .into_response()
+        }
+        let seller = Router::new()
+            .route("/{*path}", post(capture))
+            .layer(Extension(Arc::clone(&captured)));
+        let router_addr = serve_mock(seller).await?;
+        let reply = reqwest::Client::new()
+            .post(format!("http://{router_addr}/v1/chat/completions"))
+            .header("Authorization", format!("Bearer {BEARER}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(
+                serde_json::json!({
+                    "model": "auto",
+                    "stream": false,
+                    "messages": [{"role": "user", "content": PROMPT}]
+                })
+                .to_string(),
+            )
+            .send()
+            .await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert!(reply.headers().get("x-ai-deals-redacted").is_none());
+        let forwarded = captured
+            .lock()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("seller saw no request"))?;
+        let parsed: serde_json::Value = serde_json::from_str(&forwarded)?;
+        assert_eq!(parsed["messages"][0]["content"], serde_json::json!(PROMPT));
+        assert_eq!(parsed["stream"], serde_json::json!(false));
+        assert!(!forwarded.contains("**redacted**"), "{forwarded}");
+        assert!(!forwarded.contains(BEARER), "{forwarded}");
         Ok(())
     }
 
