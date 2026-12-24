@@ -288,14 +288,21 @@ impl Stream {
         loop {
             self.drop_continuation(at, false);
             let channel = &self.channels[at];
-            let len = match channel.releasable(&self.redactor) {
-                0 if channel.held.len() > MAX_HELD => channel.forced(&self.redactor),
-                len => len,
+            let releasable = channel.releasable(&self.redactor);
+            let forced = releasable == 0 && channel.held.len() > MAX_HELD;
+            let len = if forced {
+                channel.forced(&self.redactor)
+            } else {
+                releasable
             };
             if len == 0 {
                 return;
             }
             self.decide(at, len);
+            if forced && self.channels[at].skip == Skip::Token && !self.channels[at].held.is_empty()
+            {
+                self.channels[at].skip = Skip::Nothing;
+            }
         }
     }
 
@@ -1001,6 +1008,30 @@ mod tests {
                 let out = say(redactor(), &text, size);
                 assert_eq!(out, text.replace(GHP, MARKER), "{before} {size}");
             }
+        }
+    }
+
+    #[test]
+    fn text_joined_to_a_redacted_secret_is_kept() {
+        for before in (MAX_HELD - 60..MAX_HELD - 32).chain(OVERLAP - 45..OVERLAP + 5) {
+            let text = format!(
+                "{}{GHP}/docs/index.html,{}",
+                "ab,".repeat(before / 3),
+                "cd,".repeat(5000)
+            );
+            for size in [100, 5000] {
+                let out = say(redactor(), &text, size);
+                assert_eq!(out, text.replace(GHP, MARKER), "{before} {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_text_without_a_secret_is_untouched() {
+        let text = "QUJD".repeat(6000);
+        for size in [100, 5000] {
+            let out = say(redactor(), &text, size);
+            assert_eq!(out, text, "{size}");
         }
     }
 
