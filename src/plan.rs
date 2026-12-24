@@ -17,6 +17,7 @@ pub struct Tuning {
     /// Longest sleep between ticks. The core's own deadlines set the rest.
     pub tick: Duration,
     pub poll: Duration,
+    pub redaction: crate::scrub::Policy,
 }
 
 impl Default for Tuning {
@@ -29,6 +30,7 @@ impl Default for Tuning {
             idle: Duration::from_secs(300),
             tick: Duration::from_secs(30),
             poll: Duration::from_secs(30),
+            redaction: crate::scrub::Policy::default(),
         }
     }
 }
@@ -37,7 +39,7 @@ pub fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name)?.to_str().ok()
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     let (scheme, token) = header_str(headers, header::AUTHORIZATION.as_str())?.split_once(' ')?;
     let token = token.trim();
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() && token != "local")

@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![deny(clippy::print_stderr)]
 mod markets;
 
 #[global_allocator]
@@ -8,7 +9,9 @@ use ai_deals_core::domain::LOCAL_MODEL;
 use anyhow::{Context, Result, bail, ensure};
 use benchmark::slug;
 use billion_token_router::benchmark;
+use billion_token_router::elog;
 use billion_token_router::net::{PAGE_TIMEOUT, SCAN_CONCURRENCY, client, get, load, save};
+use billion_token_router::scrub;
 use billion_token_router::serve;
 use billion_token_router::{FLOOR, LUNA, SOURCES, TARGETS, beats_local};
 use chrono::{Local, Utc};
@@ -23,7 +26,7 @@ use std::{
     env, fs,
     io::{self, IsTerminal},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, ExitCode},
     sync::Arc,
     time::Duration,
 };
@@ -91,7 +94,9 @@ impl Scan {
                     );
                 }
                 Err(e) => {
-                    self.snapshot.errors.push(format!("{source}: {e:#}"));
+                    self.snapshot
+                        .errors
+                        .push(scrub::line(&format!("{source}: {e:#}")));
                     let prefix = format!("{source}/");
                     self.failed
                         .extend(previous.keys().filter(|s| s.starts_with(&prefix)).cloned());
@@ -119,7 +124,9 @@ impl Scan {
                     }
                 }
                 Err(e) => {
-                    self.snapshot.errors.push(format!("{id}: {e:#}"));
+                    self.snapshot
+                        .errors
+                        .push(scrub::line(&format!("{id}: {e:#}")));
                     self.failed.insert(key);
                 }
             }
@@ -315,7 +322,7 @@ impl Snapshot {
             println!("Over budget: surplus/{id} {price}");
         }
         for error in &self.errors {
-            eprintln!("Warning: {error}");
+            elog!("Warning: {error}");
         }
     }
     fn launch(&self, id: &str, start: bool) -> Result<()> {
@@ -416,10 +423,10 @@ async fn scan_loop(http: Client, dir: PathBuf, updates: Updates) {
         match scan_once(&http, &dir, true, Some(&updates)).await {
             Ok(snapshot) => {
                 for warning in snapshot.errors {
-                    eprintln!("billion-token-router: scan: {warning}");
+                    elog!("billion-token-router: scan: {warning}");
                 }
             }
-            Err(e) => eprintln!("billion-token-router: scan failed: {e:#}"),
+            Err(e) => elog!("billion-token-router: scan failed: {e:#}"),
         }
     }
 }
@@ -456,6 +463,8 @@ fn cli() -> clap::Command {
         .arg(arg!(--serve "Serve the router on 127.0.0.1:11400"))
         .arg(arg!(--"no-local" "Disable GPU fallback and explicit local requests")
             .requires("serve").conflicts_with_all(client_actions))
+        .arg(arg!(--"redact-pii" "Also redact emails, phone numbers, IP addresses and card numbers")
+            .requires("serve").conflicts_with_all(client_actions))
         .arg(arg!(--route "Show the live routing plan, capacity and spend"))
         .arg(arg!(--metrics "Print live router metrics as JSON (spend in microdollars)"))
         .arg(arg!(--status "Show the last scheduled scan"))
@@ -465,7 +474,17 @@ fn cli() -> clap::Command {
         .group(ArgGroup::new("action").arg("serve").args(client_actions))
 }
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            elog!("Error: {e:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<()> {
     let args = cli().get_matches();
     let dir = state_dir()?;
     let runtime = || {
@@ -483,6 +502,11 @@ fn main() -> Result<()> {
             .block_on(serve::run(
                 serve::ADDR,
                 args.get_flag("no-local"),
+                if args.get_flag("redact-pii") {
+                    scrub::Policy::SecretsAndPii
+                } else {
+                    scrub::Policy::Secrets
+                },
                 http.clone(),
                 live,
                 scan_loop(http, dir, updates),
@@ -529,6 +553,8 @@ mod tests {
     fn service_policy_cannot_be_mistaken_for_a_scan_or_status_request() {
         for flags in [
             vec!["--no-local"],
+            vec!["--redact-pii"],
+            vec!["--status", "--redact-pii"],
             vec!["--serve", "--metrics"],
             vec!["--route", "--no-local"],
             vec!["--use", "provider/model", "--notify"],
