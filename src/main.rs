@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use benchmark::slug;
 use billion_token_router::benchmark;
 use billion_token_router::net::{PAGE_TIMEOUT, SCAN_CONCURRENCY, client, get, load, save};
+use billion_token_router::scrub;
 use billion_token_router::serve;
 use billion_token_router::{FLOOR, LUNA, SOURCES, TARGETS, beats_local};
 use chrono::{Local, Utc};
@@ -91,7 +92,9 @@ impl Scan {
                     );
                 }
                 Err(e) => {
-                    self.snapshot.errors.push(format!("{source}: {e:#}"));
+                    self.snapshot
+                        .errors
+                        .push(scrub::line(&format!("{source}: {e:#}")));
                     let prefix = format!("{source}/");
                     self.failed
                         .extend(previous.keys().filter(|s| s.starts_with(&prefix)).cloned());
@@ -119,7 +122,9 @@ impl Scan {
                     }
                 }
                 Err(e) => {
-                    self.snapshot.errors.push(format!("{id}: {e:#}"));
+                    self.snapshot
+                        .errors
+                        .push(scrub::line(&format!("{id}: {e:#}")));
                     self.failed.insert(key);
                 }
             }
@@ -419,7 +424,10 @@ async fn scan_loop(http: Client, dir: PathBuf, updates: Updates) {
                     eprintln!("billion-token-router: scan: {warning}");
                 }
             }
-            Err(e) => eprintln!("billion-token-router: scan failed: {e:#}"),
+            Err(e) => eprintln!(
+                "{}",
+                scrub::line(&format!("billion-token-router: scan failed: {e:#}"))
+            ),
         }
     }
 }

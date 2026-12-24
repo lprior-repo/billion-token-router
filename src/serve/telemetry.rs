@@ -2,6 +2,7 @@ use super::{
     Attempt, Body, Cause, Extension, Gpu, HeaderMap, Hub, RequestId, Response, Shell, State,
     Upstream, now,
 };
+use crate::scrub;
 use ai_deals_core::domain::{Millis, ModelId};
 use axum::{
     Json,
@@ -119,7 +120,7 @@ impl Diagnostics {
         history.events.push_back(entry);
         drop(history);
         if let Some(line) = line {
-            eprintln!("{line}");
+            eprintln!("{}", scrub::line(&line));
         }
     }
 

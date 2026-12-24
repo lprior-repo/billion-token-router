@@ -8,6 +8,7 @@ pub mod benchmark;
 #[path = "markets/heartbeat.rs"]
 pub mod heartbeat;
 pub mod plan;
+pub mod scrub;
 pub mod serve;
 
 use serde::Serialize;
