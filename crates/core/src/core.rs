@@ -866,24 +866,6 @@ impl Core {
             .fold(cloud, |c, g| c | g.bit() << 1)
     }
 
-    // What could start now. A waiter outside these lanes has no attempt.
-    fn free(&self, now: Millis, cloud: bool) -> Class {
-        Gpu::ALL
-            .into_iter()
-            .filter(|g| {
-                let c = &self.cards[g.index()];
-                !self.no_local && c.busy < Gpu::SLOTS && c.down_until <= now
-            })
-            .fold(
-                if cloud && self.cloud_busy < self.cloud_cap() {
-                    CLOUD
-                } else {
-                    0
-                },
-                |c, g| c | g.bit() << 1,
-            )
-    }
-
     fn wake(&mut self, now: Millis, out: &mut Vec<Effect>) {
         if self.waiting.len() == 0 {
             return;
@@ -894,19 +876,84 @@ impl Core {
             && self
                 .routes(now)
                 .any(|(m, _)| !self.is_ejected(&m.model, now));
-        loop {
-            let free = self.free(now, cloud);
-            if free == 0 {
-                break;
+        self.waiting.begin_sweep();
+        // Capacity snapshot: card busy counts and cloud permits only change
+        // through `launch`/`release` during this loop, so derive per-GPU and
+        // cloud availability once and decrement locally instead of re-scanning
+        // every card inside the per-request closure.
+        // Free permits and free slots as counters, not booleans: a card stays
+        // open until its slots fill and cloud stays open until its cap fills,
+        // matching the `busy < limit` wake conditions.
+        let mut cloud_open = if cloud {
+            self.cloud_cap() - self.cloud_busy
+        } else {
+            0
+        };
+        let mut card_open = [0u8; Gpu::ALL.len()];
+        if !self.no_local {
+            for (g, open) in Gpu::ALL.into_iter().zip(card_open.iter_mut()) {
+                let c = &self.cards[g.index()];
+                *open = if c.busy < Gpu::SLOTS && c.down_until <= now {
+                    Gpu::SLOTS - c.busy
+                } else {
+                    0
+                };
             }
-            let Some((id, slot, attempt)) = self.waiting.select(free, |id| {
+        }
+        let mut dead_roots = 0usize;
+        while cloud_open > 0 || card_open.iter().any(|&o| o > 0) {
+            let mut free = if cloud_open > 0 { CLOUD } else { 0 };
+            for (i, &open) in card_open.iter().enumerate() {
+                if open > 0 {
+                    free |= Gpu::ALL[i].bit() << 1;
+                }
+            }
+            let (found, dead) = self.waiting.sweep_select(dead_roots, free, |id| {
                 let req = self.requests.get(&id)?;
                 req.phase.eligible(now)?;
-                self.next_attempt(now, req).map(Choice::dispatch)
-            }) else {
+                match &req.lane {
+                    Lane::Pinned(g) => (card_open[g.index()] > 0 && self.available(now, req, *g))
+                        .then_some(Attempt::Local(*g)),
+                    _ => {
+                        // Mirrors `next_attempt`'s cloud branch exactly: if a
+                        // cloud route exists under the capacity conditions,
+                        // gated mode waits for a permit (None) and open mode
+                        // dispatches it; with no route, both fall through to
+                        // the local scan.
+                        if now >= self.paused_until
+                            && self.cloud_busy < self.cloud_cap()
+                            && let Some(choice) = self.cloud_choice(now, req)
+                        {
+                            return if self.gated {
+                                None
+                            } else {
+                                Some(choice.dispatch())
+                            };
+                        }
+                        let cached = req.session.as_ref().and_then(|id| self.sessions.0.peek(id));
+                        if let Some(g) = cached.and_then(|a| a.fallback_gpu)
+                            && card_open[g.index()] > 0
+                            && self.usable(now, req, g)
+                        {
+                            return Some(Attempt::Local(g));
+                        }
+                        Gpu::ALL
+                            .into_iter()
+                            .find(|&g| card_open[g.index()] > 0 && self.usable(now, req, g))
+                            .map(Attempt::Local)
+                    }
+                }
+            });
+            dead_roots = dead;
+            let Some((root, id, index, attempt, cursor, scanned)) = found else {
                 break;
             };
-            self.waiting.grant(&self.requests[&id].root, slot);
+            match attempt {
+                Attempt::Local(g) => card_open[g.index()] -= 1,
+                Attempt::Cloud(_) => cloud_open -= 1,
+            }
+            self.waiting.sweep_resume(&root, cursor, scanned);
+            self.waiting.sweep_grant(&root, index);
             self.launch(id, attempt, out);
         }
     }
@@ -2976,5 +3023,225 @@ mod tests {
         s.touch(id(MAX_SESSIONS), |_| ());
         assert_eq!(s.0.len(), MAX_SESSIONS);
         assert!(s.0.peek(&id(0)).is_some() && s.0.peek(&id(1)).is_none());
+    }
+
+    // --- sweep-cursor differential tests -------------------------------------
+
+    /// Builds a queue with one bucket per root, in the given membership order.
+    fn make_queue(roots: &[(&str, &[u64])]) -> Queue {
+        let mut q = Queue::default();
+        for (root, ids) in roots {
+            let root = SessionId::try_from(*root).ok();
+            for id in *ids {
+                q.push(&root, 0xff, RequestId::new(*id));
+            }
+        }
+        q
+    }
+
+    /// Runs one wake against the queue with `sweep_select`/`sweep_grant` and
+    /// against a reference plain `select`/`grant` loop over a same-shaped
+    /// shadow queue. Eligibility is monotone non-increasing within the wake (as in
+    /// `Phase::eligible`); `class(id)` returns an eligibility class: a job is
+    /// grantable iff `class <= budget`, and the budget never increases.
+    /// Returns the grant sequence
+    /// and asserts the sweep order matches the reference and the surviving
+    /// `iter()` order is identical.
+    fn differential_wake(
+        roots: &[(&str, &[u64])],
+        class: impl Fn(RequestId) -> u8 + Copy,
+        initial_budget: u8,
+        budget_growth: impl Fn(u8) -> u8,
+    ) -> Vec<RequestId> {
+        let eligible = move |budget: u8, id: RequestId| class(id) <= budget;
+        let build = || make_queue(roots);
+        let mut sweep_q = build();
+        let mut reference_q = build();
+        let mut grants = Vec::new();
+        let mut budget = initial_budget;
+        sweep_q.begin_sweep();
+        let mut dead_roots = 0;
+        loop {
+            let (found, dead) =
+                sweep_q.sweep_select(dead_roots, 0xff, |id| eligible(budget, id).then_some(()));
+            dead_roots = dead;
+            let Some((root, sid, si, (), cursor, scanned)) = found else {
+                break;
+            };
+            grants.push(sid);
+            sweep_q.sweep_resume(&root, cursor, scanned);
+            sweep_q.sweep_grant(&root, si);
+            budget = budget_growth(budget);
+        }
+        let mut reference = Vec::new();
+        let mut budget = initial_budget;
+        while let Some((id, i, ())) =
+            reference_q.select(0xff, |id| eligible(budget, id).then_some(()))
+        {
+            reference.push(id);
+            reference_q.grant(&root_of(&id), i);
+            budget = budget_growth(budget);
+        }
+        assert_eq!(reference, grants, "sweep must match select+grant");
+        assert_eq!(
+            sweep_q.iter().collect::<Vec<_>>(),
+            reference_q.iter().collect::<Vec<_>>(),
+            "surviving queue order must match"
+        );
+        grants
+    }
+
+    fn root_of(id: &RequestId) -> Option<SessionId> {
+        // Test ids encode their root: root index = id / 100, offset = id % 100.
+        let n = id.get();
+        if n >= 100 {
+            Some(SessionId::try_from(format!("r{}", n / 100)).unwrap())
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn sweep_matches_select_grant_across_small_monotone_queues() {
+        // Exhaustive over up to 3 roots of up to 3 jobs each, with three
+        // monotone capacity classes and a budget that decreases as grants
+        // consume capacity.
+        // Expand id lists into (root, ids) shapes: 1..3 roots, 1..3 jobs each.
+        let shapes: Vec<Vec<(String, Vec<u64>)>> = (1..=3)
+            .flat_map(|roots| {
+                (1..=3).map(move |jobs| {
+                    (0..roots)
+                        .map(|r| {
+                            (
+                                format!("r{}", r + 1),
+                                (0..jobs).map(|j| 100 + r * 100 + j).collect::<Vec<_>>(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for shape in &shapes {
+            for start in 0..=2u8 {
+                for growth in [|_b: u8| _b, |b: u8| b.saturating_sub(1), |_b: u8| 0] {
+                    let owned: Vec<(&str, &[u64])> = shape
+                        .iter()
+                        .map(|(r, ids)| (r.as_str(), &ids[..]))
+                        .collect();
+                    let grants =
+                        differential_wake(&owned, |id| ((id.get() % 10) % 3) as u8, start, growth);
+                    // Grant sequence must be a subsequence of queue order.
+                    let mut queue_order: Vec<u64> = Vec::new();
+                    for (_, ids) in shape {
+                        queue_order.extend(ids.iter().copied());
+                    }
+                    let mut remaining = queue_order.clone();
+                    for g in &grants {
+                        let Some(pos) = remaining.iter().position(|id| *id == g.get()) else {
+                            panic!("grant must be drawn from the queue");
+                        };
+                        remaining.remove(pos);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sweep_skips_blocked_prefix_and_grants_later_eligible_jobs() {
+        // Root "r1" has a blocked head; "r2"'s jobs are all eligible. The
+        // blocked root must be dead-counted without rotating or disturbing it.
+        let grants = differential_wake(
+            &[("r1", &[101, 102]), ("r2", &[201, 202])],
+            |id| if id.get() < 200 { 9 } else { 0 },
+            0,
+            |b| b,
+        );
+        assert_eq!(
+            { grants.iter().map(|g| g.get()) }.collect::<Vec<_>>(),
+            [201, 202]
+        );
+    }
+
+    #[test]
+    fn ineligible_phases_are_skipped_in_place_across_resumes() {
+        // Blocked entries precede eligible entries in both roots; granting a
+        // middle entry must resume without losing skipped work.
+        let grants = differential_wake(
+            &[("r1", &[102, 101, 104, 103]), ("r2", &[202, 201])],
+            |id| u8::from(id.get() % 2 == 0), // odd IDs are eligible at budget 0
+            0,
+            |budget| budget,
+        );
+        assert_eq!(
+            grants.iter().map(|id| id.get()).collect::<Vec<_>>(),
+            [101, 201, 103]
+        );
+    }
+
+    #[test]
+    fn sweep_grants_empty_after_grant_buckets_and_last_root() {
+        // One job per root: every grant empties its bucket, including the
+        // already-last root. Order must still match the reference loop.
+        let grants = differential_wake(
+            &[("r1", &[101]), ("r2", &[201]), ("r3", &[301])],
+            |_| 0,
+            0,
+            |b| b,
+        );
+        assert_eq!(
+            { grants.iter().map(|g| g.get()) }.collect::<Vec<_>>(),
+            [101, 201, 301]
+        );
+    }
+
+    #[test]
+    fn sweep_retains_no_memory_across_consecutive_wakes() {
+        let mut q = make_queue(&[("r1", &[101, 102]), ("r2", &[201, 202])]);
+        // Wake 1 skips r2's head and grants its second job. The cursor must not
+        // leak into wake 2 and hide the still-waiting head.
+        q.begin_sweep();
+        let (found, _) = q.sweep_select(0, 0xff, |id| (id.get() == 202).then_some(()));
+        let Some((root, sid, si, (), cursor, scanned)) = found else {
+            panic!("202 should be selectable");
+        };
+        assert_eq!(sid.get(), 202);
+        q.sweep_resume(&root, cursor, scanned);
+        q.sweep_grant(&root, si);
+        assert_eq!(
+            { q.iter().map(|id| id.get()).collect::<Vec<_>>() },
+            [101, 102, 201]
+        );
+        // Wake 2 with everything eligible: full queue order from the head.
+        let mut next = Vec::new();
+        q.begin_sweep();
+        let mut dead = 0;
+        loop {
+            let (found, updated_dead) = q.sweep_select(dead, 0xff, |_| Some(()));
+            dead = updated_dead;
+            let Some((root, sid, si, (), cursor, scanned)) = found else {
+                break;
+            };
+            next.push(sid.get());
+            q.sweep_resume(&root, cursor, scanned);
+            q.sweep_grant(&root, si);
+        }
+        assert_eq!(next, [101, 201, 102]);
+        assert!(q.iter().next().is_none());
+    }
+
+    #[test]
+    fn gated_wake_never_spills_auto_to_local() {
+        let mut c = Core::paced(false);
+        run(&mut c, T0, Input::Books(beat(&[("best", 55.0)])));
+        for id in 1..=9 {
+            run(&mut c, T0, arrive(id, &format!("r{id}"), Lane::Auto));
+        }
+        run(&mut c, T0, Input::Tick);
+        // Gated mode: nothing dispatches until a cloud permit arrives; the
+        // local cards must stay untouched.
+        assert_eq!(c.cards().map(|card| card.busy), [0, 0]);
+        assert_eq!(c.status(T0).waiting, 9);
+        assert_eq!(c.check(), Ok(()));
     }
 }

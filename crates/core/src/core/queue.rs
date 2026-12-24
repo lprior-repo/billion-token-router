@@ -23,12 +23,16 @@ pub(super) enum Age {
 struct List {
     first: usize,
     last: usize,
+    swept: u64,
+    resume: usize,
 }
 
 impl List {
     const EMPTY: Self = Self {
         first: END,
         last: END,
+        swept: 0,
+        resume: END,
     };
 }
 
@@ -37,6 +41,15 @@ impl List {
 // Inside a root, `seq` restores arrival order across the lanes.
 #[derive(Debug)]
 struct Bucket([List; LANES]);
+
+type SweepResult<T> = Option<(
+    Option<SessionId>,
+    RequestId,
+    usize,
+    T,
+    [usize; LANES],
+    Class,
+)>;
 
 impl Bucket {
     fn is_empty(&self) -> bool {
@@ -60,6 +73,7 @@ pub(super) struct Queue {
     index: IndexMap<RequestId, usize, Hasher>,
     free: Option<usize>,
     seq: u64,
+    epoch: u64,
 }
 
 // The lane whose cursor has waited longest.
@@ -152,7 +166,12 @@ impl Queue {
             list.last = i;
         } else {
             let mut bucket = Bucket([List::EMPTY; LANES]);
-            bucket.0[lane] = List { first: i, last: i };
+            bucket.0[lane] = List {
+                first: i,
+                last: i,
+                swept: self.epoch.wrapping_sub(1),
+                resume: END,
+            };
             self.roots.insert(root.clone(), bucket);
         }
         if i == self.slots.len() {
@@ -239,5 +258,62 @@ impl Queue {
                 self.roots.remove(root);
             }
         }
+    }
+
+    pub(super) fn begin_sweep(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    pub(super) fn sweep_select<T>(
+        &self,
+        dead_roots: usize,
+        free: Class,
+        choose: impl Fn(RequestId) -> Option<T>,
+    ) -> (SweepResult<T>, usize) {
+        let mut dead = dead_roots;
+        for (root, bucket) in self.roots.iter().skip(dead_roots) {
+            let mut at = std::array::from_fn(|lane| {
+                let cursor = &bucket.0[lane];
+                if lane as Class & free == 0 {
+                    END
+                } else if cursor.swept == self.epoch {
+                    cursor.resume
+                } else {
+                    cursor.first
+                }
+            });
+            let mut scanned = 0;
+            while let Some(lane) = oldest(&self.slots, &at) {
+                let i = at[lane];
+                let id = self.slots[i].id;
+                scanned |= (1 << lane) as Class;
+                at[lane] = self.slots[i].next;
+                if let Some(value) = choose(id) {
+                    return (Some((root.clone(), id, i, value, at, scanned)), dead);
+                }
+            }
+            dead += 1;
+        }
+        (None, dead)
+    }
+
+    pub(super) fn sweep_resume(
+        &mut self,
+        root: &Option<SessionId>,
+        at: [usize; LANES],
+        scanned: Class,
+    ) {
+        if let Some(bucket) = self.roots.get_mut(root) {
+            for (lane, resume) in at.into_iter().enumerate() {
+                if lane as Class & scanned != 0 {
+                    bucket.0[lane].swept = self.epoch;
+                    bucket.0[lane].resume = resume;
+                }
+            }
+        }
+    }
+
+    pub(super) fn sweep_grant(&mut self, root: &Option<SessionId>, i: usize) {
+        self.grant(root, i);
     }
 }

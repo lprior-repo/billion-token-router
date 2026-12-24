@@ -306,6 +306,103 @@ fn core_benches(c: &mut Criterion) {
             BatchSize::SmallInput,
         );
     });
+    for n in [16u64, 256, 4096] {
+        g.bench_function(format!("wake_blocked/{n}"), |b| {
+            b.iter_batched(
+                || {
+                    let mut core = Core::default();
+                    let mut out = Vec::with_capacity(n as usize + 4);
+                    for i in 0..ai_deals_core::domain::Gpu::SLOTS {
+                        core.step(
+                            NOW,
+                            arrival(
+                                10_000 + u64::from(i),
+                                Lane::Pinned(ai_deals_core::domain::Gpu::Rtx5090),
+                            ),
+                            &mut out,
+                        );
+                    }
+                    for i in 0..n {
+                        out.clear();
+                        let mut input = arrival(
+                            100_000 + i,
+                            Lane::Pinned(ai_deals_core::domain::Gpu::Rtx5090),
+                        );
+                        if let Input::Arrive(a) = &mut input {
+                            a.root = SessionId::try_from("blocked").ok();
+                        }
+                        core.step(NOW, input, &mut out);
+                    }
+                    assert_eq!(core.status(NOW).waiting, n as usize);
+                    (core, out)
+                },
+                |(mut core, mut out)| {
+                    out.clear();
+                    core.step(NOW, Input::Tick, &mut out);
+                    assert!(out.is_empty());
+                    black_box(out.len())
+                },
+                BatchSize::SmallInput,
+            )
+        });
+        g.bench_function(format!("wake_multigrant/{n}"), |b| {
+            b.iter_batched(
+                || {
+                    let mut core = Core::default().with_cloud_cap(10_000);
+                    let mut out = Vec::with_capacity(n as usize + 64);
+                    core.step(NOW, Input::Books(beat.clone()), &mut out);
+                    for i in 0..ai_deals_core::domain::Gpu::SLOTS {
+                        core.step(
+                            NOW,
+                            arrival(
+                                20_000 + u64::from(i),
+                                Lane::Pinned(ai_deals_core::domain::Gpu::Rtx3090),
+                            ),
+                            &mut out,
+                        );
+                        core.step(
+                            NOW,
+                            arrival(
+                                30_000 + u64::from(i),
+                                Lane::Pinned(ai_deals_core::domain::Gpu::Rtx5090),
+                            ),
+                            &mut out,
+                        );
+                    }
+                    core.pause_cloud(NOW, 1_000, &mut out);
+                    for i in 0..n {
+                        out.clear();
+                        let mut input = arrival(
+                            100_000 + i,
+                            Lane::Pinned(ai_deals_core::domain::Gpu::Rtx5090),
+                        );
+                        if let Input::Arrive(a) = &mut input {
+                            a.root = SessionId::try_from("blocked").ok();
+                        }
+                        core.step(NOW, input, &mut out);
+                    }
+                    for i in 0..64 {
+                        out.clear();
+                        let mut input = arrival(200_000 + i, Lane::Auto);
+                        if let Input::Arrive(a) = &mut input {
+                            a.root = SessionId::try_from("eligible").ok();
+                        }
+                        core.step(NOW, input, &mut out);
+                    }
+                    assert_eq!(core.status(NOW).waiting, n as usize + 64);
+                    (core, out)
+                },
+                |(mut core, mut out)| {
+                    out.clear();
+                    core.step(NOW.after(1_001), Input::Tick, &mut out);
+                    assert_eq!(out.len(), 64);
+                    black_box(out.len())
+                },
+                BatchSize::SmallInput,
+            )
+        });
+    }
+
     g.bench_function("failover_walk", |b| {
         let mut core = Core::default();
         let mut out = Vec::with_capacity(16);
