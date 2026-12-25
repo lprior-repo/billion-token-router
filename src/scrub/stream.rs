@@ -25,15 +25,22 @@ const MAX_CHANNELS: usize = 128;
 const KEY_END_LINE: usize = 128;
 const SCHEMES: [&str; 2] = ["bearer", "basic"];
 const WHOLE_FIELDS: [&str; 7] = ["role", "id", "type", "name", "format", "signature", "data"];
+const LINE_COST: usize = 256;
 const RAW: u64 = u64::MAX;
 
 type ChannelId = (u64, String);
+
+/// The number of a line, counted from the first of the stream, and of a
+/// fragment in it.
+type Place = (usize, usize);
 
 pub struct Stream {
     redactor: Redactor,
     partial: BytesMut,
     overlong: bool,
     queue: VecDeque<Line>,
+    first: usize,
+    comments: Vec<usize>,
     queued: usize,
     channels: Vec<Channel>,
     clean_envelope: Vec<u8>,
@@ -47,7 +54,6 @@ struct Line {
 }
 
 struct Fragment {
-    channel: usize,
     span: Range<usize>,
     json: bool,
     undecided: usize,
@@ -59,6 +65,7 @@ struct Channel {
     id: ChannelId,
     context: String,
     held: String,
+    undecided: VecDeque<Place>,
     skip: Skip,
 }
 
@@ -95,6 +102,8 @@ impl Stream {
             partial: BytesMut::new(),
             overlong: false,
             queue: VecDeque::new(),
+            first: 0,
+            comments: Vec::new(),
             queued: 0,
             channels: Vec::new(),
             clean_envelope: Vec::new(),
@@ -102,7 +111,8 @@ impl Stream {
     }
 
     pub fn push(&mut self, chunk: &Bytes) -> Bytes {
-        let fresh = self.partial.is_empty() && self.queue.is_empty();
+        let mut fresh = self.partial.is_empty() && self.queue.is_empty();
+        let mut out = Vec::new();
         let mut start = 0;
         for end in memchr::memchr_iter(b'\n', chunk) {
             let mut line = chunk.slice(start..=end);
@@ -118,6 +128,11 @@ impl Stream {
             } else {
                 self.line(line);
             }
+            if self.is_full() {
+                self.flush();
+                self.release(&mut out);
+                fresh = false;
+            }
         }
         self.partial.extend_from_slice(&chunk[start..]);
         if self.overlong || self.partial.len() > MAX_LINE {
@@ -129,15 +144,15 @@ impl Stream {
             let part = self.partial.split_to(whole).freeze();
             self.overlong_part(part);
         }
-        if self.queued > MAX_QUEUED && !self.overlong {
-            self.flush();
-        }
         if fresh && self.partial.is_empty() && self.queue.iter().all(Line::is_clean) {
+            self.first += self.queue.len();
             self.queue.clear();
+            self.comments.clear();
             self.queued = 0;
             return chunk.clone();
         }
-        self.release()
+        self.release(&mut out);
+        out.into()
     }
 
     pub fn finish(&mut self) -> Bytes {
@@ -151,7 +166,19 @@ impl Stream {
         }
         self.overlong = false;
         self.settle(|_| true);
-        self.release()
+        let mut out = Vec::new();
+        self.release(&mut out);
+        out.into()
+    }
+
+    fn is_full(&self) -> bool {
+        self.queued + self.queue.len() * LINE_COST > MAX_QUEUED
+    }
+
+    fn follow_fragment(&mut self, channel: usize, line: &mut Line, fragment: Fragment) {
+        let place = (self.first + self.queue.len(), line.fragments.len());
+        self.channels[channel].undecided.push_back(place);
+        line.fragments.push(fragment);
     }
 
     fn enqueue(&mut self, line: Line) {
@@ -159,24 +186,22 @@ impl Stream {
         self.queue.push_back(line);
     }
 
-    fn release(&mut self) -> Bytes {
-        let mut out = Vec::new();
+    fn release(&mut self, out: &mut Vec<u8>) {
         while self.queue.front().is_some_and(Line::is_decided) {
             if let Some(line) = self.queue.pop_front() {
+                self.first += 1;
                 self.queued -= line.raw.len();
-                line.render(&mut out);
+                line.render(out);
             }
         }
-        let queued = &mut self.queued;
-        self.queue.retain_mut(|line| {
-            let comment = line.fragments.is_empty() && line.raw.starts_with(b":");
-            if comment {
-                *queued -= line.raw.len();
-                splice(&line.raw, std::mem::take(&mut line.edits), &mut out);
+        for number in std::mem::take(&mut self.comments) {
+            if let Some(at) = number.checked_sub(self.first) {
+                let empty = Line::plain(Bytes::new());
+                let comment = std::mem::replace(&mut self.queue[at], empty);
+                self.queued -= comment.raw.len();
+                comment.render(out);
             }
-            !comment
-        });
-        out.into()
+        }
     }
 
     fn overlong_part(&mut self, raw: Bytes) {
@@ -185,10 +210,10 @@ impl Stream {
         }
         let text = String::from_utf8_lossy(&raw).into_owned();
         let channel = self.channel((RAW, String::new()));
-        self.enqueue(Line {
-            fragments: vec![Fragment::new(channel, 0..raw.len(), false, text.len())],
-            ..Line::plain(raw)
-        });
+        let fragment = Fragment::new(0..raw.len(), false, text.len());
+        let mut line = Line::plain(raw);
+        self.follow_fragment(channel, &mut line, fragment);
+        self.enqueue(line);
         self.extend(channel, &text);
     }
 
@@ -209,6 +234,9 @@ impl Stream {
             if let Some(clean) = self.redactor.text(&String::from_utf8_lossy(content)) {
                 let start = raw.len() - raw.trim_ascii_start().len();
                 line.edits.push((start..start + content.len(), clean));
+            }
+            if raw.starts_with(b":") {
+                self.comments.push(self.first + self.queue.len());
             }
             return self.enqueue(line);
         };
@@ -247,12 +275,8 @@ impl Stream {
         let mut texts = Vec::with_capacity(event.texts.len());
         for text in event.texts {
             let channel = self.channel(text.channel);
-            line.fragments.push(Fragment::new(
-                channel,
-                shift(&text.span, base),
-                true,
-                text.value.len(),
-            ));
+            let fragment = Fragment::new(shift(&text.span, base), true, text.value.len());
+            self.follow_fragment(channel, &mut line, fragment);
             texts.push((channel, text.value));
         }
         line.logprobs = event.logprobs.iter().map(|at| shift(at, base)).collect();
@@ -281,6 +305,7 @@ impl Stream {
             id,
             context: String::new(),
             held: String::new(),
+            undecided: VecDeque::new(),
             skip: Skip::Nothing,
         });
         self.channels.len() - 1
@@ -382,17 +407,16 @@ impl Stream {
         } = verdict;
         let mut replacement = Some(replacement.as_str());
         let mut start = 0;
-        for fragment in self
-            .queue
-            .iter_mut()
-            .flat_map(|line| &mut line.fragments)
-            .filter(|f| f.channel == channel && f.undecided > 0)
-        {
-            if start == text.len() {
+        while start < text.len() {
+            let Some(&(line, at)) = self.channels[channel].undecided.front() else {
                 break;
-            }
+            };
+            let fragment = &mut self.queue[line - self.first].fragments[at];
             let end = text.len().min(start + fragment.undecided);
             fragment.undecided -= end - start;
+            if fragment.undecided == 0 {
+                self.channels[channel].undecided.pop_front();
+            }
             if start < cut.start {
                 fragment.text.push_str(&text[start..end.min(cut.start)]);
             }
@@ -449,9 +473,8 @@ impl Line {
 }
 
 impl Fragment {
-    fn new(channel: usize, span: Range<usize>, json: bool, undecided: usize) -> Self {
+    fn new(span: Range<usize>, json: bool, undecided: usize) -> Self {
         Self {
-            channel,
             span,
             json,
             undecided,
@@ -1098,6 +1121,36 @@ mod tests {
             say(redactor(), "it starts with ghp_AAAAAAAA", 5),
             "it starts with ghp_AAAAAAAA"
         );
+    }
+
+    #[test]
+    fn tiny_lines_do_not_pile_up_behind_held_text() {
+        let held = event(json!({"content": "extraordinarily"}));
+        for chunk in [1, 50_000] {
+            let mut stream = Stream::new(redactor());
+            let mut out = stream.push(&held).to_vec();
+            for _ in 0..50_000 / chunk {
+                out.extend_from_slice(&stream.push(&"\n".repeat(chunk).into()));
+                assert!(stream.queue.len() <= MAX_QUEUED / LINE_COST + 1);
+            }
+            out.extend_from_slice(&stream.finish());
+            assert!(out == [&held[..], &[b'\n'; 50_000]].concat(), "{chunk}");
+        }
+    }
+
+    #[test]
+    fn comments_overtake_many_held_lines_in_order_and_once() {
+        let mut stream = Stream::new(redactor());
+        let held = event(json!({"content": "extraordinarily"}));
+        let other = at(1, &json!({"content": "ab "}));
+        assert_eq!(stream.push(&held), Bytes::new());
+        for at in 0..100 {
+            assert_eq!(stream.push(&other), Bytes::new());
+            let ping = Bytes::from(format!(": ping {at}\n: {GHP}\n"));
+            let out = stream.push(&ping);
+            assert_eq!(out, format!(": ping {at}\n: {MARKER}\n"));
+        }
+        assert_eq!(stream.finish(), [held, other.repeat(100).into()].concat());
     }
 
     #[test]
