@@ -1197,10 +1197,13 @@ mod tests {
             "call 555-123-4567 now",
             "call 555 123 4567 now",
             "ring +44 20 7946 0958 today",
+            "4111111111111111",
+            "378282246310005",
+            "4111-1111-1111-1111",
         ] {
             for size in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 100] {
                 let out = say(r.clone(), text, size);
-                for leak in ["4111", "555", "7946", "0958", "123-4567"] {
+                for leak in ["4111", "555", "7946", "0958", "123-4567", "378282"] {
                     assert!(!out.contains(leak), "size {size} {text}: {leak} in {out}");
                 }
             }
