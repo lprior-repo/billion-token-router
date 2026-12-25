@@ -27,6 +27,22 @@ const SCHEMES: [&str; 2] = ["bearer", "basic"];
 const WHOLE_FIELDS: [&str; 7] = ["role", "id", "type", "name", "format", "signature", "data"];
 const LINE_COST: usize = 256;
 const RAW: u64 = u64::MAX;
+/// The least of an unfinished secret that is not taken for a coincidence.
+const HALF_FROM: usize = 5;
+const DIGITS_FROM: usize = 4;
+/// How a secret may go on, and what is left of it after a redaction.
+const ENDINGS: [(&str, &str); 4] = [
+    (
+        "7qXm2B9vT4kR8wN3pL6sD5hFj1Zc7Yg2Qe9Ua4Wo8Ti3Mx6Kb5Vn1Rd7Hs2Jf9Pl4Cy8Gu3Ez6At5Bw1Sq7Lk2Nv9X",
+        "",
+    ),
+    (
+        "7f2c9a4e8b3d6015c7e2f9a48b3d60157f2c9a4e8b3d6015c7e2f9a48b3d6015",
+        "",
+    ),
+    ("7qXm2B9vT4kR@h/x", "@h/x"),
+    ("7qXm2B9vT4kR.com", ""),
+];
 
 type ChannelId = (u64, String);
 
@@ -68,6 +84,9 @@ struct Channel {
     undecided: VecDeque<Place>,
     skip: Skip,
     key_tail: String,
+    /// What may still come of a known literal that was redacted early, once
+    /// for each of its spellings.
+    literal_rests: Vec<String>,
     finished: bool,
 }
 
@@ -75,7 +94,16 @@ struct Channel {
 enum Skip {
     Nothing,
     Token,
+    Literal,
+    Number,
     PrivateKey,
+}
+
+/// Held text that is taken for the first part of a secret.
+struct Half {
+    start: usize,
+    skip: Skip,
+    literal_rests: Vec<String>,
 }
 
 struct Verdict {
@@ -132,6 +160,9 @@ impl Stream {
             }
             if self.is_full() {
                 self.flush();
+            }
+            // Lines that could go already must not count as a long wait.
+            if self.queued > SIBLING_WAIT || self.is_full() {
                 self.release(&mut out);
                 fresh = false;
             }
@@ -338,6 +369,7 @@ impl Stream {
             undecided: VecDeque::new(),
             skip: Skip::Nothing,
             key_tail: String::new(),
+            literal_rests: Vec::new(),
             finished: false,
         });
         self.channels.len() - 1
@@ -383,22 +415,24 @@ impl Stream {
     }
 
     fn flush_channel(&mut self, at: usize) {
-        if let Some(start) = self.channels[at].half_a_secret(&self.redactor) {
-            self.decide(at, start);
+        if let Some(half) = self.channels[at].half_a_secret(&self.redactor) {
+            self.decide(at, half.start);
             self.drop_continuation(at);
-            self.redact_held(at);
+            self.redact_held(at, half);
         }
         self.decide_all(at);
     }
 
-    fn redact_held(&mut self, at: usize) {
+    fn redact_held(&mut self, at: usize, half: Half) {
         let channel = &mut self.channels[at];
         if channel.held.is_empty() {
             return;
         }
         let text = std::mem::take(&mut channel.held);
         channel.context.push_str(MARKER);
-        channel.skip = Skip::Token;
+        channel.skip = half.skip;
+        channel.literal_rests = half.literal_rests;
+        channel.key_tail = tail(&text, KEY_END_LINE).to_owned();
         let verdict = Verdict {
             cut: 0..text.len(),
             text,
@@ -571,30 +605,56 @@ impl Channel {
         if everything {
             end = number_groups_start(held, end);
         }
+        let sent = self.context.len();
+        let joined = format!("{}{held}", self.context);
         while let Some(start) = redactor
             .literals()
-            .filter_map(|literal| literal_across(held, literal, end))
+            .filter_map(|literal| literal_across(&joined, literal, sent + end))
             .min()
         {
-            end = start;
+            if start <= sent {
+                return 0;
+            }
+            end = start - sent;
         }
         end
     }
 
-    fn half_a_secret(&self, redactor: &Redactor) -> Option<usize> {
+    fn half_a_secret(&self, redactor: &Redactor) -> Option<Half> {
         if self.skip == Skip::PrivateKey {
             return None;
         }
-        let held = self.held.as_str();
         let sent = self.context.len();
-        let joined = format!("{}{held}", self.context);
-        let token = open_token(&joined, sent, &PREFIXES, &WORDLIKE).map(|at| at - sent);
-        redactor
-            .literals()
-            .filter_map(|literal| literal_across(held, literal, held.len()))
-            .filter(|at| held.len() - at >= HOLD_FROM)
-            .chain(token)
-            .min()
+        let joined = format!("{}{}", self.context, self.held);
+        let half = |start, skip| Half {
+            start,
+            skip,
+            literal_rests: Vec::new(),
+        };
+        let token = open_token(&joined, 0, &PREFIXES, &WORDLIKE)
+            .or_else(|| unfinished_secret(redactor, &joined))
+            .map(|start| {
+                if ends_inside_key(&joined) {
+                    half(start, Skip::PrivateKey)
+                } else {
+                    half(start, Skip::Token)
+                }
+            });
+        let number = (redactor.policy == Policy::SecretsAndPii)
+            .then(|| open_number(&joined))
+            .flatten()
+            .map(|start| half(start, Skip::Number));
+        // All of them run to the end of the text. The first one tells where to
+        // begin, and the most specific one how it goes on.
+        let halves: Vec<_> = [unfinished_literal(redactor, &joined), token, number]
+            .into_iter()
+            .flatten()
+            .filter(|half| joined.len() - half.start >= HALF_FROM)
+            .collect();
+        let start = halves.iter().map(|half| half.start).min()?;
+        let half = halves.into_iter().next()?;
+        let start = start.saturating_sub(sent);
+        (start < self.held.len()).then_some(Half { start, ..half })
     }
 
     fn forced(&self, redactor: &Redactor) -> usize {
@@ -635,10 +695,23 @@ impl Channel {
             }
         }
         self.context = tail(&joined, CONTEXT).to_owned();
+        if self.skip != Skip::PrivateKey {
+            self.forget_finished_key();
+        }
         Verdict {
             text,
             cut,
             replacement,
+        }
+    }
+
+    /// Without this, the first line of a redacted key would make the text that
+    /// comes later look like more of that key.
+    fn forget_finished_key(&mut self) {
+        if let Some(begin) = self.context.rfind(KEY_BEGIN)
+            && let Some(marker) = self.context[begin..].find(MARKER)
+        {
+            self.context.drain(..begin + marker);
         }
     }
 
@@ -653,11 +726,40 @@ impl Channel {
                 }
                 len
             }
+            Skip::Number => {
+                let run = held
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit() || b" +-().".contains(b))
+                    .count();
+                if run < held.len() {
+                    self.skip = Skip::Nothing;
+                }
+                held[..run]
+                    .trim_end_matches(|c: char| !c.is_ascii_digit())
+                    .len()
+            }
+            Skip::Literal => {
+                let rests = std::mem::take(&mut self.literal_rests);
+                let common = |rest: &String| common_start(rest, held);
+                let len = rests.iter().map(common).max().unwrap_or(0);
+                if len == held.len() {
+                    self.literal_rests = rests
+                        .iter()
+                        .filter(|rest| common(rest) == len && rest.len() > len)
+                        .map(|rest| rest[len..].to_owned())
+                        .collect();
+                }
+                if self.literal_rests.is_empty() {
+                    self.skip = Skip::Nothing;
+                }
+                len
+            }
             Skip::PrivateKey => {
                 let sent = self.key_tail.len();
                 let key = std::mem::take(&mut self.key_tail) + held;
                 if let Some(end) = key_end(&key) {
                     self.skip = Skip::Nothing;
+                    self.forget_finished_key();
                     return end.saturating_sub(sent);
                 }
                 self.key_tail = tail(&key, KEY_END_LINE).to_owned();
@@ -726,6 +828,69 @@ impl<'a> Event<'a> {
             _ => (),
         }
     }
+}
+
+fn unfinished_literal(redactor: &Redactor, text: &str) -> Option<Half> {
+    let open: Vec<_> = redactor
+        .literals()
+        .filter_map(|literal| {
+            let start = literal_across(text, literal, text.len())?;
+            Some((start, literal.get(text.len() - start..)?))
+        })
+        .collect();
+    let start = open.iter().map(|(start, _)| *start).min()?;
+    Some(Half {
+        start,
+        skip: Skip::Literal,
+        literal_rests: open
+            .into_iter()
+            .filter(|(at, _)| *at == start)
+            .map(|(_, rest)| rest.to_owned())
+            .collect(),
+    })
+}
+
+/// Where a card, phone or account number starts that `text` may end inside.
+fn open_number(text: &str) -> Option<usize> {
+    let run = text
+        .bytes()
+        .rev()
+        .take_while(|b| b.is_ascii_digit() || b" +-().".contains(b))
+        .count();
+    let from = text.len() - run;
+    let first = from + text[from..].find(|c: char| c.is_ascii_digit())?;
+    let digits = text[first..].bytes().filter(u8::is_ascii_digit).count();
+    let before = text[..first].trim_end_matches(|c: char| c.is_ascii_uppercase());
+    let country = first - before.len();
+    let inside_word = before.ends_with(|c: char| c.is_alphanumeric() || c == '_');
+    (digits >= DIGITS_FROM && country <= 2 && !inside_word).then_some(before.len())
+}
+
+fn common_start(a: &str, b: &str) -> usize {
+    a.chars()
+        .zip(b.chars())
+        .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+        .map(|(a, _)| a.len_utf8())
+        .sum()
+}
+
+/// Where a secret starts that `text` ends in, if the engine would redact it
+/// once more of it was said.
+fn unfinished_secret(redactor: &Redactor, text: &str) -> Option<usize> {
+    let now = redactor.text(text);
+    let now = now.as_deref().unwrap_or(text);
+    ENDINGS
+        .iter()
+        .filter_map(|(ending, rest)| {
+            let later = redactor.text(&format!("{text}{ending}"))?;
+            let before = later.strip_suffix(rest)?.strip_suffix(MARKER)?;
+            let open = now.strip_prefix(before)?;
+            let word = WORDLIKE.iter().any(|p| open.starts_with(p))
+                || SCHEMES.iter().any(|s| common_start(s, open) == open.len());
+            (!word && !open.contains(MARKER) && text.ends_with(open))
+                .then(|| text.len() - open.len())
+        })
+        .min()
 }
 
 type Fields<'a> = Vec<(Cow<'a, str>, &'a str)>;

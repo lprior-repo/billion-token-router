@@ -103,15 +103,25 @@ pub(super) fn number_groups_start(text: &str, mut end: usize) -> usize {
     loop {
         let before = text[..end].trim_end_matches(' ');
         let start = word_start(before);
-        let group = &before[start..];
-        if group.is_empty()
-            || !group
-                .bytes()
-                .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase() || b"+-().".contains(&b))
-        {
+        let numeric = before.as_bytes()[start..]
+            .iter()
+            .rev()
+            .take_while(|b| b.is_ascii_digit() || b.is_ascii_uppercase() || b"+-().".contains(b))
+            .count();
+        let from = before.len() - numeric;
+        let inside_word = before.as_bytes()[start..from]
+            .last()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        if numeric == 0 {
             return end;
         }
-        end = start;
+        if inside_word {
+            return start;
+        }
+        end = from;
+        if from > start {
+            return end;
+        }
     }
 }
 
