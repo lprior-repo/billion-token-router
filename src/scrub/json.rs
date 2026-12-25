@@ -10,6 +10,8 @@ use std::{borrow::Cow, ops::Range};
 
 const ROUTING: [&str; 3] = ["model", "ai_deals_root", "ai_deals_session"];
 
+const TOKEN_KINDS: [&str; 6] = ["access", "refresh", "auth", "api", "bearer", "secret"];
+
 /// Shorter payloads are scanned, since they rarely look like a key by chance.
 const MIN_MEDIA: usize = 1024;
 
@@ -219,7 +221,13 @@ impl<'a> Walk<'a> {
     }
 
     fn field_name(&self) -> Option<&str> {
-        self.key.as_deref()
+        let key = self.key.as_deref()?;
+        let listed = self.open.last().is_some_and(|open| open.list);
+        listed
+            .then(|| singular(key))
+            .flatten()
+            .filter(|name| is_secret_field_name(name))
+            .or(Some(key))
     }
 
     fn is_routing(&self) -> bool {
@@ -251,6 +259,25 @@ impl<'a> Walk<'a> {
                 .iter()
                 .any(|path| self.path().skip(1).eq(path.iter().copied().map(Some)))
     }
+}
+
+/// `api_key` for `api_keys`. Lists of tokens are mostly tokenized text, so
+/// `tokens` counts only after a word that makes them credentials.
+fn singular(name: &str) -> Option<&str> {
+    let single = name.strip_suffix(['s', 'S'])?;
+    let Some(kind) = strip_end(single, "token") else {
+        return Some(single);
+    };
+    let kind = kind.trim_end_matches(['_', '-']);
+    TOKEN_KINDS
+        .iter()
+        .any(|word| strip_end(kind, word).is_some())
+        .then_some(single)
+}
+
+fn strip_end<'a>(text: &'a str, end: &str) -> Option<&'a str> {
+    let (rest, last) = text.split_at_checked(text.len().checked_sub(end.len())?)?;
+    last.eq_ignore_ascii_case(end).then_some(rest)
 }
 
 fn media_payload(value: &str) -> Option<&str> {
@@ -414,5 +441,56 @@ mod tests {
         assert_eq!(out["choices"][0]["message"]["logprobs"], probs);
         let listed = json!({"choices": {"choices": {"text": GHP, "logprobs": probs}}});
         assert_eq!(scrubbed(&listed)["choices"]["choices"]["logprobs"], probs);
+    }
+
+    #[test]
+    fn lists_under_plural_secret_names_are_redacted() {
+        for name in [
+            "api_keys",
+            "apiKeys",
+            "passwords",
+            "client_secrets",
+            "DB_PASSWORDS",
+            "access_tokens",
+            "refreshTokens",
+        ] {
+            let out = scrubbed(&json!({name: ["zq81kkq02mvn", 81234567890_u64, ["zq82kkq02mvn"]]}));
+            assert_eq!(out, json!({name: [MARKER, MARKER, [MARKER]]}), "{name}");
+        }
+        let singular = scrubbed(&json!({"db_pass": ["zq81kkq02mvn"]}));
+        assert_eq!(singular["db_pass"][0], MARKER);
+    }
+
+    #[test]
+    fn token_lists_and_plain_lists_are_kept() {
+        let body = json!({
+            "tokens": ["zq81kkq02mvn", 81234567890_u64],
+            "stop_tokens": ["zq81kkq02mvn"],
+            "stopTokens": ["zq81kkq02mvn"],
+            "bad_words_tokens": [81234567890_u64],
+            "keys": ["zq81kkq02mvn"],
+            "passwords": "zq81kkq02mvn",
+            "api_keys": [{"name": "zq81kkq02mvn"}]
+        });
+        assert_eq!(scrubbed(&body), body);
+    }
+
+    #[test]
+    fn tool_schemas_with_secret_names_are_unchanged() {
+        let body = json!({"tools": [{"type": "function", "function": {
+            "name": "login",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "password": {"type": "string", "description": "The password of the account"},
+                    "api_key": {"type": ["string", "null"], "enum": ["first-choice", "other1234"]},
+                    "passwords": {"type": "array", "items": {"type": "string"}},
+                    "api_keys": {"type": "array", "description": "Keys to rotate"}
+                },
+                "required": ["password", "api_key", "passwords", "api_keys"]
+            }
+        }}]});
+        assert_eq!(scrubbed(&body), body);
+        assert_eq!(redactor().bytes(body.to_string().as_bytes()), None);
     }
 }
