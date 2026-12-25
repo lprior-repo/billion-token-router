@@ -62,7 +62,55 @@ fn assigns_code(hay: &[u8], caps: &Captures<'_>) -> bool {
     let spaced =
         typed || separator.end() < value.start() || name.len() < separator.start() - whole.start();
     let value = &hay[value.start()..];
-    typed && is_declared_type(value) || is_code(value, spaced, is_password(name))
+    let is_member = hay[..whole.start()].ends_with(b".");
+    typed && is_declared_type(value)
+        || is_placeholder(value)
+        || is_member && spaced && is_moved_variable(value)
+        || is_comparison(separator.as_bytes(), value, is_password(name))
+        || is_code(value, spaced, is_password(name))
+}
+
+/// Whether this is `$1` of a query, `$NAME` or `$(` of a shell or `{name}` of
+/// a format string.
+fn is_placeholder(value: &[u8]) -> bool {
+    let quotes = value.iter().take_while(|b| b"\\\"'`".contains(b)).count();
+    match &value[quotes..] {
+        [b'$', b'(', ..] => true,
+        [b'$', rest @ ..] => {
+            let word = rest.iter().take_while(|b| is_word(**b)).count();
+            let word = &rest[..word];
+            !word.is_empty()
+                && (word.len() <= 2 && word.iter().all(u8::is_ascii_digit)
+                    || word.iter().all(|b| b.is_ascii_uppercase() || *b == b'_'))
+        }
+        [b'{', rest @ ..] => {
+            let word = rest.iter().take_while(|b| is_word(**b)).count();
+            let (word, rest) = rest.split_at(word);
+            word.first().is_some_and(|b| !b.is_ascii_digit())
+                && !is_opaque(word)
+                && rest.starts_with(b"}")
+        }
+        _ => false,
+    }
+}
+
+/// Whether this is the `input;` of `self.password = input;`.
+fn is_moved_variable(value: &[u8]) -> bool {
+    let word = value.iter().take_while(|b| is_word(**b)).count();
+    let (word, rest) = value.split_at(word);
+    rest.starts_with(b";") && !word.is_empty() && !word.iter().any(u8::is_ascii_digit)
+}
+
+/// Whether this is `== 0`, or `== other` for anything but a password.
+fn is_comparison(separator: &[u8], value: &[u8], password: bool) -> bool {
+    let Some(value) = value.strip_prefix(b"=").filter(|_| separator == b"=") else {
+        return false;
+    };
+    let value = value.trim_ascii_start();
+    let word = value.iter().take_while(|b| is_word(**b)).count();
+    let word = &value[..word];
+    let number = (1..=5).contains(&word.len()) && word.iter().all(u8::is_ascii_digit);
+    number || !password && !word.is_empty() && !is_opaque(word)
 }
 
 /// Whether this is `Type = ...`, or a type of a C interface before a comma.
@@ -70,9 +118,23 @@ fn is_declared_type(value: &[u8]) -> bool {
     let word = value.iter().take_while(|b| is_word(**b)).count();
     let (word, rest) = value.split_at(word);
     let capitals = word.len() >= 4 && word.iter().all(|b| b.is_ascii_uppercase() || *b == b'_');
+    let primitive = [
+        b"u8".as_slice(),
+        b"u16",
+        b"u32",
+        b"u64",
+        b"s32",
+        b"s64",
+        b"i32",
+        b"i64",
+        b"usize",
+        b"bool",
+        b"int",
+    ]
+    .contains(&word.strip_prefix(b"__").unwrap_or(word));
     !word.is_empty()
         && (rest.trim_ascii_start().starts_with(b"=")
-            || capitals && matches!(rest.first(), Some(b',' | b';' | b')')))
+            || (capitals || primitive) && matches!(rest.first(), Some(b',' | b';' | b')')))
 }
 
 fn is_password(name: &[u8]) -> bool {
@@ -102,7 +164,7 @@ fn is_code(value: &[u8], spaced: bool, password: bool) -> bool {
                 .any(|start| rest.starts_with(start))
             || spaced && matches!(rest.first(), Some(b'[' | b'(' | b'<' | b'{'));
     }
-    if is_syntax(rest) && !word[0].is_ascii_digit() {
+    if (is_syntax(rest) || !password && is_field(rest)) && !word[0].is_ascii_digit() {
         return true;
     }
     let ends = rest
@@ -147,6 +209,18 @@ fn is_syntax(rest: &[u8]) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether this is a field with a number in its name, such as `.colon2_token,`.
+fn is_field(rest: &[u8]) -> bool {
+    rest.strip_prefix(b".").is_some_and(|after| {
+        let member = after.iter().take_while(|b| is_word(**b)).count();
+        let (member, rest) = after.split_at(member);
+        member.contains(&b'_')
+            && !member[0].is_ascii_digit()
+            && !is_opaque(member)
+            && matches!(rest.first(), Some(b',' | b';' | b')'))
+    })
 }
 
 /// Whether a word looks generated rather than chosen as an identifier.

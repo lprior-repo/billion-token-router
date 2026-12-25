@@ -4,6 +4,7 @@ mod patterns;
 mod source_code;
 mod span;
 mod stream;
+mod unfinished;
 
 pub use stream::Stream;
 
@@ -560,6 +561,13 @@ mod tests {
             ("token: 81234567890", "81234567890"),
             ("password = 90210", "90210"),
             ("const API_KEY: &str = \"zq81kkq02mvn\";", "zq81kkq02mvn"),
+            ("self.password = \"hunter2\";", "hunter2"),
+            ("self.token = zq81kkq02mvn;", "zq81kkq02mvn"),
+            ("if password == \"zq81kkq02mvn\"", "zq81kkq02mvn"),
+            ("password = \"$ecret123x\"", "ecret123x"),
+            ("token = $zq81kkq02mvn", "zq81kkq02mvn"),
+            ("{\"token\": \"{zq81kkq02mvn}\"}", "zq81kkq02mvn"),
+            ("password: summer.2024", "summer.2024"),
         ] {
             let out = redactor.text(text).unwrap_or_default();
             assert!(

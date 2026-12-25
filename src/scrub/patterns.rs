@@ -56,10 +56,11 @@ const SIGNED: &str = concat!(
 const TELEGRAM: &str = "(?-i):AA[A-Za-z0-9_-]{33}";
 
 /// A constant with a type between its name and its value, as in
-/// `const API_KEY: &str = "..."`. Without digits it more likely names a header.
+/// `const API_KEY: &str = "..."`, or one that a name is compared with. Without
+/// digits it more likely names a header or a keyword.
 const TYPED: &str = concat!(
     r"(?:token|secret|passw(?:or)?d|passphrase|(?:api|access|private|secret|auth)[_-]?key)",
-    r#"\s*:\s*&?(?:'static\s+)?str(?:ing)?\s*=\s*["'`]([^\s"'`]{8,})["'`]"#,
+    r#"\s*(?::\s*&?(?:'static\s+)?str(?:ing)?\s*=|[!=]==?)\s*["'`]([^\s"'`]{8,})["'`]"#,
 );
 
 /// Built-in patterns that [`TOKENS`] covers in one pass with the others. On its

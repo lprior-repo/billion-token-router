@@ -1,11 +1,11 @@
 use super::{
     MARKER, Policy, Redactor, json,
-    patterns::{PREFIXES, WORDLIKE},
+    patterns::PREFIXES,
     span::{
         Edit, KEY_BEGIN, changed, ends_inside_key, floor, is_token_byte, key_end, literal_across,
-        may_start_token, number_groups_start, open_key_body, open_token, splice, tail, whole_chars,
-        word_start,
+        may_start_token, number_groups_start, splice, tail, whole_chars, word_start,
     },
+    unfinished::{Half, SCHEMES, Skip, Value, common_start, half_a_secret},
 };
 use bytes::{Bytes, BytesMut};
 use serde::{
@@ -24,26 +24,9 @@ const CONTEXT: usize = 256;
 const HOLD_FROM: usize = 8;
 const MAX_CHANNELS: usize = 128;
 const KEY_END_LINE: usize = 128;
-const SCHEMES: [&str; 2] = ["bearer", "basic"];
 const WHOLE_FIELDS: [&str; 7] = ["role", "id", "type", "name", "format", "signature", "data"];
 const LINE_COST: usize = 256;
 const RAW: u64 = u64::MAX;
-/// The least of an unfinished secret that is not taken for a coincidence.
-const HALF_FROM: usize = 5;
-const DIGITS_FROM: usize = 4;
-/// How a secret may go on, and what is left of it after a redaction.
-const ENDINGS: [(&str, &str); 4] = [
-    (
-        "7qXm2B9vT4kR8wN3pL6sD5hFj1Zc7Yg2Qe9Ua4Wo8Ti3Mx6Kb5Vn1Rd7Hs2Jf9Pl4Cy8Gu3Ez6At5Bw1Sq7Lk2Nv9X",
-        "",
-    ),
-    (
-        "7f2c9a4e8b3d6015c7e2f9a48b3d60157f2c9a4e8b3d6015c7e2f9a48b3d6015",
-        "",
-    ),
-    ("7qXm2B9vT4kR@h/x", "@h/x"),
-    ("7qXm2B9vT4kR.com", ""),
-];
 
 type ChannelId = (u64, String);
 
@@ -91,62 +74,6 @@ struct Channel {
     /// The value that [`Skip::Token`] is about.
     value: Value,
     finished: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Skip {
-    Nothing,
-    Token,
-    Literal,
-    Number,
-    PrivateKey,
-}
-
-/// How to tell where a value ends that is redacted before all of it is known.
-#[derive(Clone, Copy, Default)]
-struct Value {
-    quote: Option<u8>,
-    begun: bool,
-}
-
-impl Value {
-    fn at(text: &str, start: usize) -> Self {
-        let before = text.as_bytes()[..start].last().copied();
-        Self {
-            quote: before.filter(|b| b"'\"`".contains(b)),
-            begun: text[start..].bytes().any(|b| b.is_ascii_alphanumeric()),
-        }
-    }
-
-    fn is_over(self, next: u8) -> bool {
-        self.begun
-            && match self.quote {
-                Some(quote) => next == quote || next == b'\\',
-                None => next.is_ascii_whitespace() || b"'\"`,;\\".contains(&next),
-            }
-    }
-
-    /// The length of `text` up to the end of the value, if it is in there.
-    fn len_in(self, text: &str) -> usize {
-        let mut value = Self {
-            begun: false,
-            ..self
-        };
-        text.bytes()
-            .position(|b| {
-                value.begun |= b.is_ascii_alphanumeric();
-                b != b'\\' && value.is_over(b)
-            })
-            .unwrap_or(text.len())
-    }
-}
-
-/// Held text that is taken for the first part of a secret.
-struct Half {
-    start: usize,
-    skip: Skip,
-    value: Value,
-    literal_rests: Vec<String>,
 }
 
 struct Verdict {
@@ -678,52 +605,9 @@ impl Channel {
     }
 
     fn half_a_secret(&self, redactor: &Redactor) -> Option<Half> {
-        if self.skip == Skip::PrivateKey {
-            return None;
-        }
-        let sent = self.context.len();
-        let joined = format!("{}{}", self.context, self.held);
-        let half = |start, skip| Half {
-            start,
-            skip,
-            value: Value::at(&joined, start),
-            literal_rests: Vec::new(),
-        };
-        if let Some(body) = open_key_body(&joined) {
-            let key = half(body, Skip::PrivateKey);
-            let start = body.saturating_sub(sent);
-            return (start < self.held.len()).then_some(Half { start, ..key });
-        }
-        let token = open_token(&joined, 0, &PREFIXES, &WORDLIKE)
-            .or_else(|| unfinished_secret(redactor, &joined))
-            .map(|start| {
-                if ends_inside_key(&joined) {
-                    half(start, Skip::PrivateKey)
-                } else {
-                    half(start, Skip::Token)
-                }
-            });
-        let number = (redactor.policy == Policy::SecretsAndPii)
-            .then(|| open_number(&joined))
+        (self.skip != Skip::PrivateKey)
+            .then(|| half_a_secret(redactor, &self.context, &self.held))
             .flatten()
-            .map(|start| half(start, Skip::Number));
-        // By chance a token can end in the first characters of a literal.
-        let literal = unfinished_literal(redactor, &joined).filter(|literal| {
-            token
-                .as_ref()
-                .is_none_or(|token| literal.start <= token.start)
-        });
-        // All of them run to the end of the text. The first one tells where to
-        // begin, and the most specific one how it goes on.
-        let halves: Vec<_> = [literal, token, number]
-            .into_iter()
-            .flatten()
-            .filter(|half| joined.len() - half.start >= HALF_FROM)
-            .collect();
-        let start = halves.iter().map(|half| half.start).min()?;
-        let half = halves.into_iter().next()?;
-        let start = start.saturating_sub(sent);
-        (start < self.held.len()).then_some(Half { start, ..half })
     }
 
     fn forced(&self, redactor: &Redactor) -> usize {
@@ -924,73 +808,6 @@ fn is_half_an_event(line: &[u8]) -> bool {
                 .and_then(json::valid)
                 .is_none()
     })
-}
-
-fn unfinished_literal(redactor: &Redactor, text: &str) -> Option<Half> {
-    let open: Vec<_> = redactor
-        .literals()
-        .filter_map(|literal| {
-            let start = literal_across(text, literal, text.len())?;
-            Some((start, literal.get(text.len() - start..)?))
-        })
-        .collect();
-    let start = open.iter().map(|(start, _)| *start).min()?;
-    Some(Half {
-        start,
-        skip: Skip::Literal,
-        value: Value::default(),
-        literal_rests: open
-            .into_iter()
-            .filter(|(at, _)| *at == start)
-            .map(|(_, rest)| rest.to_owned())
-            .collect(),
-    })
-}
-
-/// Where a card, phone or account number starts that `text` may end inside.
-fn open_number(text: &str) -> Option<usize> {
-    let run = text
-        .bytes()
-        .rev()
-        .take_while(|b| b.is_ascii_digit() || b" +-().".contains(b))
-        .count();
-    let from = text.len() - run;
-    let first = from + text[from..].find(|c: char| c.is_ascii_digit())?;
-    let digits = text[first..].bytes().filter(u8::is_ascii_digit).count();
-    let before = text[..first].trim_end_matches(|c: char| c.is_ascii_uppercase());
-    let country = first - before.len();
-    let inside_word = before.ends_with(|c: char| c.is_alphanumeric() || c == '_');
-    (digits >= DIGITS_FROM && country <= 2 && !inside_word).then_some(before.len())
-}
-
-fn common_start(a: &str, b: &str) -> usize {
-    a.chars()
-        .zip(b.chars())
-        .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
-        .map(|(a, _)| a.len_utf8())
-        .sum()
-}
-
-/// Where a secret starts that `text` ends in, if the engine would redact it
-/// once more of it was said.
-fn unfinished_secret(redactor: &Redactor, text: &str) -> Option<usize> {
-    let now = redactor.text(text);
-    let now = now.as_deref().unwrap_or(text);
-    ENDINGS
-        .iter()
-        .filter_map(|(ending, rest)| {
-            let later = redactor.text(&format!("{text}{ending}"))?;
-            let before = later.strip_suffix(rest)?.strip_suffix(MARKER)?;
-            // An unfinished value can pass for a phone number on its own.
-            let open = text
-                .strip_prefix(before)
-                .or_else(|| now.strip_prefix(before))?;
-            let word = WORDLIKE.iter().any(|p| open.starts_with(p))
-                || SCHEMES.iter().any(|s| common_start(s, open) == open.len());
-            (!word && !open.contains(MARKER) && text.ends_with(open))
-                .then(|| text.len() - open.len())
-        })
-        .min()
 }
 
 type Fields<'a> = Vec<(Cow<'a, str>, &'a str)>;
