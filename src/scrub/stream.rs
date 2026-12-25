@@ -2,8 +2,8 @@ use super::{
     MARKER, Policy, Redactor, json,
     patterns::{PREFIXES, WORDLIKE},
     span::{
-        Edit, KEY_END, changed, ends_inside_key, floor, is_token_byte, literal_across,
-        may_start_token, number_groups_start, open_token, splice, whole_chars, word_start,
+        Edit, KEY_BEGIN, changed, ends_inside_key, floor, is_token_byte, key_end, literal_across,
+        may_start_token, number_groups_start, open_token, splice, tail, whole_chars, word_start,
     },
 };
 use bytes::{Bytes, BytesMut};
@@ -67,6 +67,7 @@ struct Channel {
     held: String,
     undecided: VecDeque<Place>,
     skip: Skip,
+    key_tail: String,
     finished: bool,
 }
 
@@ -336,6 +337,7 @@ impl Stream {
             held: String::new(),
             undecided: VecDeque::new(),
             skip: Skip::Nothing,
+            key_tail: String::new(),
             finished: false,
         });
         self.channels.len() - 1
@@ -345,7 +347,7 @@ impl Stream {
         self.channels[at].held.push_str(text);
         self.channels[at].finished = false;
         loop {
-            self.drop_continuation(at, false);
+            self.drop_continuation(at);
             let channel = &self.channels[at];
             let releasable = channel.releasable(&self.redactor);
             let forced = releasable == 0 && channel.held.len() > MAX_HELD;
@@ -383,7 +385,7 @@ impl Stream {
     fn flush_channel(&mut self, at: usize) {
         if let Some(start) = self.channels[at].half_a_secret(&self.redactor) {
             self.decide(at, start);
-            self.drop_continuation(at, true);
+            self.drop_continuation(at);
             self.redact_held(at);
         }
         self.decide_all(at);
@@ -406,7 +408,7 @@ impl Stream {
     }
 
     fn decide_all(&mut self, at: usize) {
-        self.drop_continuation(at, true);
+        self.drop_continuation(at);
         self.decide(at, self.channels[at].held.len());
     }
 
@@ -417,8 +419,8 @@ impl Stream {
         }
     }
 
-    fn drop_continuation(&mut self, at: usize, last: bool) {
-        let len = self.channels[at].continuation(last);
+    fn drop_continuation(&mut self, at: usize) {
+        let len = self.channels[at].continuation();
         if len > 0 {
             let text: String = self.channels[at].held.drain(..len).collect();
             let verdict = Verdict {
@@ -622,6 +624,8 @@ impl Channel {
                 replacement = clean[prefix..clean.len() - suffix].to_owned();
                 if suffix == 0 {
                     self.skip = if ends_inside_key(&joined) {
+                        let begin = joined.rfind(KEY_BEGIN).unwrap_or(0);
+                        self.key_tail = tail(&joined[begin..], KEY_END_LINE).to_owned();
                         Skip::PrivateKey
                     } else {
                         Skip::Token
@@ -630,11 +634,7 @@ impl Channel {
                 joined = clean;
             }
         }
-        if joined.len() > CONTEXT {
-            let start = floor(&joined, joined.len() - CONTEXT);
-            joined.drain(..start);
-        }
-        self.context = joined;
+        self.context = tail(&joined, CONTEXT).to_owned();
         Verdict {
             text,
             cut,
@@ -642,7 +642,7 @@ impl Channel {
         }
     }
 
-    fn continuation(&mut self, last: bool) -> usize {
+    fn continuation(&mut self) -> usize {
         let held = self.held.as_str();
         match self.skip {
             Skip::Nothing => 0,
@@ -654,18 +654,14 @@ impl Channel {
                 len
             }
             Skip::PrivateKey => {
-                if let Some(end) = held.find(KEY_END) {
-                    let label = end + KEY_END.len();
-                    if let Some(close) = held[label..].find("-----") {
-                        self.skip = Skip::Nothing;
-                        return label + close + "-----".len();
-                    }
+                let sent = self.key_tail.len();
+                let key = std::mem::take(&mut self.key_tail) + held;
+                if let Some(end) = key_end(&key) {
+                    self.skip = Skip::Nothing;
+                    return end.saturating_sub(sent);
                 }
-                if last {
-                    held.len()
-                } else {
-                    floor(held, held.len().saturating_sub(KEY_END_LINE))
-                }
+                self.key_tail = tail(&key, KEY_END_LINE).to_owned();
+                held.len()
             }
         }
     }
@@ -1231,6 +1227,22 @@ mod tests {
         );
         assert!(!out.contains("ghp_") && !out.contains("AAAA"), "{out}");
         assert!(out.contains(MARKER) && out.contains(" b\""), "{out}");
+    }
+
+    #[test]
+    fn a_private_key_ends_even_when_a_flush_cuts_its_last_line() {
+        let key = "-----BEGIN RSA PRIVATE KEY-----\nMIICWgIBAAKBgHvacpChvJ0Z/3rmMvH8";
+        for (head, tail) in [
+            ("\n-----EN", "D RSA PRIVATE KEY-----"),
+            ("\n-----END RSA PRIV", "ATE KEY-----"),
+            ("\n-----END RSA PRIVATE KEY---", "--"),
+        ] {
+            for (name, pressure) in pressures() {
+                let out = pressed(&format!("{key}{head}"), pressure, &format!("{tail}\nDone."));
+                assert!(out.ends_with("\nDone."), "{name} {head}: {out}");
+                assert!(!out.contains("MIIC"), "{name}: {out}");
+            }
+        }
     }
 
     #[test]

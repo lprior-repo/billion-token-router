@@ -137,6 +137,18 @@ pub(super) fn ends_inside_key(text: &str) -> bool {
     })
 }
 
+/// Where the first end line of a private key in `text` is over.
+pub(super) fn key_end(text: &str) -> Option<usize> {
+    let label = text.find(KEY_END)? + KEY_END.len();
+    let close = text[label..].find("-----")?;
+    Some(label + close + "-----".len())
+}
+
+/// The last characters of `text`, at most `len` bytes and a character.
+pub(super) fn tail(text: &str, len: usize) -> &str {
+    &text[floor(text, text.len().saturating_sub(len))..]
+}
+
 pub(super) fn is_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"_-+/=.~%".contains(&byte)
 }
