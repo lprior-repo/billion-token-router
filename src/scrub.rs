@@ -1,5 +1,7 @@
+mod credentials;
 mod json;
 mod patterns;
+mod source_code;
 mod span;
 mod stream;
 
@@ -10,8 +12,8 @@ use bytes::Bytes;
 use memchr::memmem;
 use scrubber::{EnvLoader, Scrubber, patterns::is_secret_field_name};
 use std::{
-    fmt, io,
-    sync::{Arc, LazyLock},
+    fmt, io, panic,
+    sync::{Arc, OnceLock},
 };
 
 pub const MARKER: &str = "**redacted**";
@@ -41,15 +43,6 @@ const PII: [&str; 14] = [
     "VisaCreditCard",
 ];
 
-const CREDENTIAL_HEADERS: [&str; 6] = [
-    "authorization",
-    "proxy-authorization",
-    "x-api-key",
-    "api-key",
-    "x-goog-api-key",
-    "x-auth-token",
-];
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Policy {
     #[default]
@@ -70,9 +63,13 @@ impl Redactor {
         policy: Policy,
         vars: impl IntoIterator<Item = (String, String)>,
     ) -> anyhow::Result<Self> {
+        let built_in = scrubber::patterns::NAMES
+            .iter()
+            .filter(|name| **name != patterns::REPLACED && !source_code::REPLACED.contains(name));
         let builder = patterns::extra()
             .into_iter()
-            .fold(Scrubber::builder().with_defaults(), |b, p| b.pattern(p));
+            .chain(source_code::narrowed())
+            .fold(Scrubber::builder().only(built_in), |b, p| b.pattern(p));
         Self::build(builder, policy, vars)
     }
 
@@ -81,11 +78,7 @@ impl Redactor {
         policy: Policy,
         vars: impl IntoIterator<Item = (String, String)>,
     ) -> anyhow::Result<Self> {
-        let loader = EnvLoader {
-            min_length: MIN_LITERAL,
-            ..EnvLoader::default()
-        };
-        let environment: Arc<[String]> = loader.values(vars).into();
+        let environment: Arc<[String]> = credentials::from_environment(vars).into();
         if policy == Policy::Secrets {
             builder = PII.into_iter().fold(builder, |b, name| b.exclude(name));
         }
@@ -105,31 +98,12 @@ impl Redactor {
     }
 
     pub fn from_env(policy: Policy) -> anyhow::Result<Self> {
-        static SECRETS: LazyLock<Result<Redactor, String>> = LazyLock::new(|| {
-            Redactor::new(Policy::Secrets, EnvLoader::process_vars()).map_err(|e| e.to_string())
-        });
-        match policy {
-            Policy::Secrets => SECRETS.clone().map_err(anyhow::Error::msg),
-            Policy::SecretsAndPii => Self::new(policy, EnvLoader::process_vars()),
-        }
+        Self::new(policy, EnvLoader::process_vars())
     }
 
     pub fn for_client(&self, headers: &HeaderMap) -> Self {
-        let mut found: Vec<String> = Vec::new();
-        for value in CREDENTIAL_HEADERS
-            .iter()
-            .flat_map(|name| headers.get_all(*name))
-            .filter_map(|value| value.to_str().ok())
-        {
-            let value = value.trim();
-            let token = value.split_once(' ').map_or(value, |(_, t)| t.trim());
-            if token.len() >= MIN_LITERAL && !found.iter().any(|f| f == token) {
-                found.push(token.to_owned());
-            }
-        }
-        found.sort_by_key(|token| std::cmp::Reverse(token.len()));
         Self {
-            credentials: found.into(),
+            credentials: credentials::from_headers(headers).into(),
             ..self.clone()
         }
     }
@@ -200,10 +174,10 @@ impl Redactor {
         Ok(tokio::task::spawn_blocking(move || (redactor.bytes(&body), guard)).await?)
     }
 
+    /// The value, unless it contains anything that would be redacted.
     pub fn header(&self, value: HeaderValue) -> Option<HeaderValue> {
-        self.credentials
-            .iter()
-            .all(|token| memmem::find(value.as_bytes(), token.as_bytes()).is_none())
+        self.text(&String::from_utf8_lossy(value.as_bytes()))
+            .is_none()
             .then_some(value)
     }
 
@@ -222,11 +196,39 @@ pub fn is_encoded(headers: &HeaderMap) -> bool {
         .any(|v| !v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"identity"))
 }
 
-pub fn line(message: &str) -> String {
-    withhold_unless(Redactor::from_env(Policy::Secrets), message)
+static LOGS: OnceLock<Result<Redactor, String>> = OnceLock::new();
+
+/// Choose what is redacted from this process's own output. Without this call
+/// the first log line settles on [`Policy::Secrets`].
+pub fn init_logs(policy: Policy) -> anyhow::Result<()> {
+    let redactor = Redactor::from_env(policy)?;
+    LOGS.set(Ok(redactor))
+        .map_err(|_| anyhow::anyhow!("the log redaction is already set"))
 }
 
-fn withhold_unless(redactor: anyhow::Result<Redactor>, message: &str) -> String {
+/// Panic messages bypass `elog!`, so they are scrubbed here. A panic can start
+/// inside the scrubber's own setup, so this never waits for that setup.
+pub fn scrub_panics() {
+    #[allow(clippy::print_stderr)]
+    panic::set_hook(Box::new(|info| match LOGS.get() {
+        Some(Ok(redactor)) => {
+            let message = info.to_string();
+            eprintln!("{}", redactor.text(&message).unwrap_or(message));
+        }
+        _ => match info.location() {
+            Some(at) => eprintln!("panicked at {at}, message withheld"),
+            None => eprintln!("{WITHHELD}"),
+        },
+    }));
+}
+
+pub fn line(message: &str) -> String {
+    let redactor =
+        LOGS.get_or_init(|| Redactor::from_env(Policy::Secrets).map_err(|e| e.to_string()));
+    withhold_unless(redactor.as_ref().map_err(String::as_str), message)
+}
+
+fn withhold_unless<E>(redactor: Result<&Redactor, E>, message: &str) -> String {
     match redactor {
         Ok(redactor) => redactor.text(message).unwrap_or_else(|| message.to_owned()),
         Err(_) => WITHHELD.to_owned(),
@@ -275,7 +277,10 @@ mod tests {
             )
         };
         assert!(broken().is_err());
-        assert_eq!(withhold_unless(broken(), &format!("oops {GHP}")), WITHHELD);
+        assert_eq!(
+            withhold_unless(broken().as_ref(), &format!("oops {GHP}")),
+            WITHHELD
+        );
     }
 
     #[test]
@@ -380,7 +385,7 @@ mod tests {
 
     #[test]
     fn every_credential_header_is_redacted_unless_it_is_too_short() {
-        for name in CREDENTIAL_HEADERS {
+        for name in credentials::HEADERS {
             let mut headers = HeaderMap::new();
             headers.insert(name, HeaderValue::from_static("opaque-client-value"));
             let client = redactor(&[]).for_client(&headers);
@@ -406,6 +411,173 @@ mod tests {
             None
         );
         assert!(client.header(HeaderValue::from_static("id-1")).is_some());
+    }
+
+    #[test]
+    fn a_header_with_any_kind_of_secret_is_dropped() {
+        let redactor = redactor(&[("APP_TOKEN", "horse-battery")]);
+        for value in [format!("id-{GHP}"), "id horse-battery".to_owned()] {
+            assert_eq!(
+                redactor.header(HeaderValue::from_str(&value).unwrap()),
+                None
+            );
+        }
+        for value in ["text/event-stream", "surplus/gpt-6-luna@seller", "req-1"] {
+            let value = HeaderValue::from_static(value);
+            assert_eq!(redactor.header(value.clone()), Some(value));
+        }
+    }
+
+    #[test]
+    fn keys_of_other_providers_are_redacted() {
+        let hex = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+        let word = "aB3dE5fG7hJ9kL2mN4pQ6rS8tU1vW3xY5zA7bC9dE2fG4hJ6kM8nP1qR3s";
+        let redactor = redactor(&[]);
+        for token in [
+            format!("sk-or-v1-{hex}{hex}"),
+            format!("sk-live-{hex}"),
+            format!("gsk_{word}"),
+            format!("xai-{word}"),
+            format!("pplx-{word}"),
+            format!("nvapi-{word}"),
+            format!("r8_{word}"),
+            format!("dop_v1_{hex}{hex}"),
+            format!("dckr_pat_{word}"),
+            format!("SG.{}.{word}", &word[..22]),
+            format!("shpat_{hex}"),
+            format!("lin_api_{word}"),
+            format!("figd_{word}"),
+            format!("ntn_{word}"),
+            format!("sntrys_{word}"),
+            format!("sbp_{hex}{}", &hex[..8]),
+            format!("sb_secret_{word}"),
+            format!("AGE-SECRET-KEY-1{}", word.to_ascii_uppercase()),
+            format!("ATATT3xFfGF0{word}"),
+            format!("dapi{hex}"),
+            format!("1//0{word}"),
+            format!("glpat-{}", &word[..20]),
+            format!("glpat-{}.01.0a1b2c3d4", &word[..27]),
+            format!("GR1348941{}", &word[..20]),
+        ] {
+            let text = format!("use '{token}', then go");
+            assert_eq!(
+                redactor.text(&text),
+                Some(format!("use '{MARKER}', then go")),
+                "{token}"
+            );
+        }
+        for (before, secret, after) in [
+            ("AccountKey=", format!("{word}{}==", &word[..28]), ";x"),
+            (
+                "https://h/c?sv=1&sig=",
+                format!("{}%3D", &word[..43]),
+                "&se=1",
+            ),
+            ("https://h/k?X-Amz-Signature=", hex.repeat(2), "&x=1"),
+            (
+                "https://hooks.slack.com/services/T01/B02/",
+                word[..24].into(),
+                " ok",
+            ),
+            ("https://discord.com/api/webhooks/123/", word.into(), " ok"),
+            ("bot 123456789", format!(":AA{}", &word[..33]), " ok"),
+        ] {
+            assert_eq!(
+                redactor.text(&format!("{before}{secret}{after}")),
+                Some(format!("{before}{MARKER}{after}")),
+                "{before}"
+            );
+        }
+    }
+
+    #[test]
+    fn names_that_only_look_like_keys_are_kept() {
+        let redactor = redactor(&[]);
+        for text in [
+            "pip install sk-learn-pipeline-2024-release-notes",
+            "class sk-circle-fade-dot sk-child sk-circle-10-of-12",
+            "task-or-v1-0123456789abcdef0123456789abcdef",
+            "commit 0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c",
+            "uuid 6f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+            "sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
+            "let sig = verify(&key)?; https://h/x?sig=short&y=1",
+            "xai-org/grok-prompts and gsk_test and dapi docs",
+            "10:AAPL 2026-12-25T00:17:26 at 1//0",
+        ] {
+            assert_eq!(redactor.text(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn source_code_about_tokens_is_kept() {
+        let redactor = redactor(&[]);
+        for text in [
+            "pub frag_token: __u32,",
+            "pub const IORING_MSG_RING_FLAGS_PASS: u32 = 2;",
+            "const UNPARK_TOKEN: UnparkToken = UnparkToken(0);",
+            "fn contains_token(&self, token: C) -> bool {",
+            "paren_token: parenthesized!(content in input),",
+            "colon_token: input.parse()?,",
+            "let eq_token: Token![=] = input.parse()?;",
+            "uint32_t token = next_id(ctx);",
+            "token = tokens[i];",
+            "secret: &'a [u8], token: [u8; 32], jwt: Option<Jwt>",
+            "client(token=self.token, password=config.password)",
+            "password = getpass.getpass()",
+            "let api_key = std::env::var(\"X_KEY\")?;",
+            "token = parser.next()",
+            "const apiKey = process.env.OPENAI_KEY;",
+            "NL80211_ATTR_SAE_PASSWORD = 277,",
+            "const NEED_PASSWORD: NTSTATUS = 0xC00002DF;",
+            "const OPTION_PASSWORD: u32 = 4097u32;",
+            "lpPassword: LPCWSTR,",
+            "pub pPassword: ::windows_sys::core::PWSTR,",
+            "pub Password: *mut u16,",
+            "println!(\"token={:?} {token:?}\");",
+            "($token:ident, $typ:ident) => {",
+            "DATABASE_URL: postgres://postgres:password@localhost:5432/todos",
+            "DATABASE_URL: postgres://todos:todos@localhost:5432/todos",
+        ] {
+            assert_eq!(redactor.text(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn credentials_assigned_in_text_are_redacted() {
+        let redactor = redactor(&[]);
+        for (text, secret) in [
+            ("password: hunter2", "hunter2"),
+            ("password: correcthorse", "correcthorse"),
+            ("PASSWORD=opensesame", "opensesame"),
+            ("export API_TOKEN=zq81kkq02mvn", "zq81kkq02mvn"),
+            ("token = \"plainwords\"", "plainwords"),
+            ("token: zq81kkq02mvn7", "zq81kkq02mvn7"),
+            ("secret: 0f1e2d3c4b5a69788796a5b4c3d2e1f0", "0f1e2d3c"),
+            ("api_key: abcdefabcdef12abcdefabcdef", "abcdefabcdef12"),
+            ("{\"token\": \"zq81kkq02mvn\"}", "zq81kkq02mvn"),
+            ("?api_key=zq81kkq02mvn&model=glm", "zq81kkq02mvn"),
+            ("postgres://app:hunter2pw@db/x", "hunter2pw"),
+            ("token: 81234567890", "81234567890"),
+            ("password = 90210", "90210"),
+            ("const API_KEY: &str = \"zq81kkq02mvn\";", "zq81kkq02mvn"),
+        ] {
+            let out = redactor.text(text).unwrap_or_default();
+            assert!(
+                out.contains(MARKER) && !out.contains(secret),
+                "{text}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn logs_follow_the_policy_they_were_started_with() {
+        let text = "mail bob@example.com";
+        let strict = Redactor::new(Policy::SecretsAndPii, []).unwrap();
+        assert_eq!(
+            withhold_unless::<()>(Ok(&strict), text),
+            format!("mail {MARKER}")
+        );
+        assert_eq!(withhold_unless::<()>(Ok(&redactor(&[])), text), text);
     }
 
     #[test]

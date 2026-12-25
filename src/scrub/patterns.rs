@@ -29,6 +29,9 @@ const TOKENS: &str = concat!(
     "|dapi[a-f0-9]{32}",
     "|1//0[A-Za-z0-9_-]{40,}",
     "|GOOG1E[A-Z2-7]{50,}",
+    "|gl(?:pat|oas|dt|rt|rtr|cbt|ptt|ft|imt|agent|wt|soat|ffct)-",
+    r"[0-9A-Za-z_-]{20,}(?:(?:\.[0-9a-z]{2})?\.[0-9a-z]{9})?",
+    "|GR1348941[0-9A-Za-z_-]{20,}",
     ")",
 );
 
@@ -51,7 +54,18 @@ const SIGNED: &str = concat!(
 /// in front of it.
 const TELEGRAM: &str = "(?-i):AA[A-Za-z0-9_-]{33}";
 
-pub(super) fn extra() -> [RegexPattern; 4] {
+/// A constant with a type between its name and its value, as in
+/// `const API_KEY: &str = "..."`. Without digits it more likely names a header.
+const TYPED: &str = concat!(
+    r"(?:token|secret|passw(?:or)?d|passphrase|(?:api|access|private|secret|auth)[_-]?key)",
+    r#"\s*:\s*&?(?:'static\s+)?str(?:ing)?\s*=\s*["'`]([^\s"'`]{8,})["'`]"#,
+);
+
+/// Built-in patterns that [`TOKENS`] covers in one pass with the others. On its
+/// own this one took a seventh of the time of a whole scan.
+pub(super) const REPLACED: &str = "GitlabToken";
+
+pub(super) fn extra() -> [RegexPattern; 5] {
     [
         RegexPattern::new("ProviderToken", TOKENS)
             .guard(Arc::new(|hay, caps| {
@@ -67,6 +81,15 @@ pub(super) fn extra() -> [RegexPattern; 4] {
         RegexPattern::new("SignedUrl", SIGNED)
             .redact_group(1)
             .testable("&sig=EXAMPLE0NOT0A0REAL0SIGNATURE"),
+        RegexPattern::new("TypedConstant", TYPED)
+            .redact_group(1)
+            .guard(Arc::new(|_, caps| {
+                caps.get(1).is_some_and(|value| {
+                    let digits = value.as_bytes().iter().filter(|b| b.is_ascii_digit());
+                    digits.count() >= 2
+                })
+            }))
+            .testable(r#"API_KEY: &str = "EXAMPLE00""#),
         RegexPattern::new("TelegramBotToken", TELEGRAM)
             .guard(Arc::new(|hay, caps| {
                 caps.get(0).is_some_and(|m| {
@@ -98,10 +121,17 @@ fn has_opaque_part(token: &[u8]) -> bool {
 }
 
 /// How the recognized tokens start. Case-sensitive.
-pub(super) const PREFIXES: [&str; 51] = [
+pub(super) const PREFIXES: [&str; 83] = [
     "sk-",
-    "sk_",
-    "rk_",
+    "sk-proj-",
+    "sk-svcacct-",
+    "sk-admin-",
+    "sk-ant-",
+    "sk-or-v1-",
+    "sk_live_",
+    "sk_test_",
+    "rk_live_",
+    "rk_test_",
     "whsec_",
     "ghp_",
     "gho_",
@@ -109,7 +139,19 @@ pub(super) const PREFIXES: [&str; 51] = [
     "ghs_",
     "ghr_",
     "github_pat_",
-    "gl",
+    "glpat-",
+    "gloas-",
+    "gldt-",
+    "glrt-",
+    "glrtr-",
+    "glcbt-",
+    "glptt-",
+    "glft-",
+    "glimt-",
+    "glagent-",
+    "glwt-",
+    "glsoat-",
+    "glffct-",
     "GR1348941",
     "AKIA",
     "ASIA",
@@ -118,6 +160,7 @@ pub(super) const PREFIXES: [&str; 51] = [
     "AAAA",
     "6L",
     "HRKU-",
+    "EAACEdEose0cBA",
     "eyJ",
     "eyA",
     "ewo",
@@ -137,17 +180,36 @@ pub(super) const PREFIXES: [&str; 51] = [
     "pplx-",
     "nvapi-",
     "r8_",
-    "do",
-    "dckr_",
+    "dop_v1_",
+    "doo_v1_",
+    "dor_v1_",
+    "dckr_pat_",
+    "dckr_oat_",
     "SG.",
-    "shp",
+    "shpat_",
+    "shpca_",
+    "shppa_",
+    "shpss_",
     "lin_api_",
-    "fig",
+    "figd_",
+    "figr_",
     "ntn_",
-    "sntry",
-    "sb",
-    "AGE-SECRET-KEY-",
-    "AT",
+    "sntrys_",
+    "sntryu_",
+    "sbp_",
+    "sb_secret_",
+    "AGE-SECRET-KEY-1",
+    "ATATT3x",
+    "ATCTT3x",
+    "ATBBT3x",
+    "dapi",
     "1//0",
     "GOOG1E",
+];
+
+/// The ones of [`PREFIXES`] that ordinary names and words start with too, such
+/// as `hf_hub_download`. What follows has to look random as well.
+pub(super) const WORDLIKE: [&str; 19] = [
+    "sk-", "ASIA", "AAAA", "6L", "eyA", "ewo", "ew0", "key-", "xox", "xapp-", "hvs.", "hvb.",
+    "hvr.", "npm_", "pypi-", "hf_", "api_org_", "SG.", "dapi",
 ];

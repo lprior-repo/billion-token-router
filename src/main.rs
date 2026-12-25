@@ -475,6 +475,7 @@ fn cli() -> clap::Command {
 }
 
 fn main() -> ExitCode {
+    scrub::scrub_panics();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -493,6 +494,12 @@ fn run() -> Result<()> {
             .build()
     };
     if args.get_flag("serve") {
+        let redaction = if args.get_flag("redact-pii") {
+            scrub::Policy::SecretsAndPii
+        } else {
+            scrub::Policy::Secrets
+        };
+        scrub::init_logs(redaction)?;
         let scores = load(&dir, "benchmarks.json")?;
         let (updates, live) = tokio::sync::watch::channel(Arc::new(scores));
         let http = client().build()?;
@@ -502,11 +509,7 @@ fn run() -> Result<()> {
             .block_on(serve::run(
                 serve::ADDR,
                 args.get_flag("no-local"),
-                if args.get_flag("redact-pii") {
-                    scrub::Policy::SecretsAndPii
-                } else {
-                    scrub::Policy::Secrets
-                },
+                redaction,
                 http.clone(),
                 live,
                 scan_loop(http, dir, updates),
