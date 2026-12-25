@@ -1,11 +1,12 @@
-use super::Redactor;
+use super::{
+    Redactor,
+    span::{Edit, string_end},
+};
 use ai_deals_core::wire::mend_escapes;
 use serde::de::IgnoredAny;
 use std::{borrow::Cow, ops::Range};
 
 const ROUTING: [&str; 3] = ["model", "ai_deals_root", "ai_deals_session"];
-
-pub(super) type Edit = (Range<usize>, String);
 
 pub(super) fn valid(text: &str) -> Option<&str> {
     let first = text.trim_ascii_start().bytes().next()?;
@@ -29,17 +30,6 @@ pub(super) fn decode(token: &str) -> Cow<'_, str> {
         .ok()
         .and_then(|mended| serde_json::from_slice(&mended).ok())
         .map_or(Cow::Borrowed(inner), Cow::Owned)
-}
-
-pub(super) fn splice(raw: &[u8], mut edits: Vec<Edit>, out: &mut Vec<u8>) {
-    edits.sort_unstable_by_key(|(at, _)| at.start);
-    let mut done = 0;
-    for (at, text) in edits {
-        out.extend_from_slice(&raw[done..at.start]);
-        out.extend_from_slice(text.as_bytes());
-        done = at.end;
-    }
-    out.extend_from_slice(&raw[done..]);
 }
 
 pub(super) fn scrub(redactor: &Redactor, json: &str, skip: &[Range<usize>]) -> Vec<Edit> {
@@ -101,15 +91,4 @@ pub(super) fn scrub(redactor: &Redactor, json: &str, skip: &[Range<usize>]) -> V
 
 fn is_model_token(key: &str, open: &[Option<Cow<'_, str>>]) -> bool {
     key == "token" && open.iter().flatten().any(|name| name == "logprobs")
-}
-
-fn string_end(bytes: &[u8], mut at: usize) -> usize {
-    while let Some(next) = memchr::memchr2(b'"', b'\\', &bytes[at..]) {
-        at += next + 1;
-        if bytes[at - 1] == b'"' {
-            return at;
-        }
-        at += 1;
-    }
-    bytes.len()
 }

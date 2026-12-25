@@ -1,4 +1,6 @@
 mod json;
+mod patterns;
+mod span;
 mod stream;
 
 pub use stream::Stream;
@@ -6,7 +8,7 @@ pub use stream::Stream;
 use axum::http::{HeaderMap, HeaderValue, header};
 use bytes::Bytes;
 use memchr::memmem;
-use scrubber::{EnvLoader, Scrubber, patterns};
+use scrubber::{EnvLoader, Scrubber, patterns::is_secret_field_name};
 use std::{
     fmt, io,
     sync::{Arc, LazyLock},
@@ -68,7 +70,10 @@ impl Redactor {
         policy: Policy,
         vars: impl IntoIterator<Item = (String, String)>,
     ) -> anyhow::Result<Self> {
-        Self::build(Scrubber::builder().with_defaults(), policy, vars)
+        let builder = patterns::extra()
+            .into_iter()
+            .fold(Scrubber::builder().with_defaults(), |b, p| b.pattern(p));
+        Self::build(builder, policy, vars)
     }
 
     fn build(
@@ -155,7 +160,7 @@ impl Redactor {
 
     fn field(&self, key: Option<&str>, value: &str) -> Option<String> {
         let scrubbed = self.text(value);
-        let Some(key) = key.filter(|key| patterns::is_secret_field_name(key)) else {
+        let Some(key) = key.filter(|key| is_secret_field_name(key)) else {
             return scrubbed;
         };
         let input = scrubbed.as_deref().unwrap_or(value);
@@ -176,7 +181,7 @@ impl Redactor {
             let edits = json::scrub(self, json, &[]);
             return (!edits.is_empty()).then(|| {
                 let mut out = Vec::with_capacity(json.len());
-                json::splice(json.as_bytes(), edits, &mut out);
+                span::splice(json.as_bytes(), edits, &mut out);
                 out.into()
             });
         }
@@ -347,7 +352,10 @@ mod tests {
     fn personal_data_is_rewritten_only_on_request() {
         let body =
             json!({"content": "mail bob@example.com, card 4111 1111 1111 1111, host 10.1.2.3"});
-        assert!(PII.iter().all(|name| patterns::NAMES.contains(name)));
+        assert!(
+            PII.iter()
+                .all(|name| scrubber::patterns::NAMES.contains(name))
+        );
         assert_eq!(scrubbed(&redactor(&[]), &body), body);
         let pii = Redactor::new(Policy::SecretsAndPii, []).unwrap();
         let out = scrubbed(&pii, &body).to_string();

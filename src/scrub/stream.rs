@@ -1,6 +1,9 @@
 use super::{
-    Policy, Redactor,
-    json::{self, Edit},
+    Policy, Redactor, json,
+    span::{
+        Edit, KEY_END, changed, ends_inside_key, floor, is_token_byte, literal_across,
+        number_groups_start, splice, whole_chars, word_start,
+    },
 };
 use bytes::{Bytes, BytesMut};
 use serde::{
@@ -18,8 +21,6 @@ const OVERLAP: usize = 4 * 1024;
 const CONTEXT: usize = 256;
 const HOLD_FROM: usize = 8;
 const MAX_CHANNELS: usize = 128;
-const KEY_BEGIN: &str = "-----BEGIN ";
-const KEY_END: &str = "-----END ";
 const KEY_END_LINE: usize = 64;
 const WHOLE_FIELDS: [&str; 7] = ["role", "id", "type", "name", "format", "signature", "data"];
 const RAW: u64 = u64::MAX;
@@ -169,7 +170,7 @@ impl Stream {
             let comment = line.fragments.is_empty() && line.raw.starts_with(b":");
             if comment {
                 *queued -= line.raw.len();
-                json::splice(&line.raw, std::mem::take(&mut line.edits), &mut out);
+                splice(&line.raw, std::mem::take(&mut line.edits), &mut out);
             }
             !comment
         });
@@ -409,7 +410,7 @@ impl Line {
             };
             edits.push((fragment.span, text));
         }
-        json::splice(&self.raw, edits, out);
+        splice(&self.raw, edits, out);
     }
 }
 
@@ -645,77 +646,6 @@ fn offset(outer: &[u8], inner: &[u8]) -> usize {
 
 fn shift(at: &Range<usize>, by: usize) -> Range<usize> {
     at.start + by..at.end + by
-}
-
-fn floor(text: &str, at: usize) -> usize {
-    (0..=at)
-        .rev()
-        .find(|at| text.is_char_boundary(*at))
-        .unwrap_or(0)
-}
-
-fn whole_chars(bytes: &[u8]) -> usize {
-    match std::str::from_utf8(bytes) {
-        Err(e) if e.error_len().is_none() => e.valid_up_to(),
-        _ => bytes.len(),
-    }
-}
-
-fn word_start(text: &str) -> usize {
-    text.char_indices()
-        .rev()
-        .find(|(_, c)| c.is_whitespace() || !c.is_ascii())
-        .map_or(0, |(at, c)| at + c.len_utf8())
-}
-
-fn literal_across(held: &str, literal: &str, end: usize) -> Option<usize> {
-    (end.saturating_sub(literal.len() - 1)..end).find(|at| {
-        let rest = &held.as_bytes()[*at..];
-        let len = rest.len().min(literal.len());
-        held.is_char_boundary(*at) && rest[..len].eq_ignore_ascii_case(&literal.as_bytes()[..len])
-    })
-}
-
-fn number_groups_start(text: &str, mut end: usize) -> usize {
-    loop {
-        let before = text[..end].trim_end_matches(' ');
-        let start = word_start(before);
-        let group = &before[start..];
-        if group.is_empty()
-            || !group
-                .bytes()
-                .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase() || b"+-().".contains(&b))
-        {
-            return end;
-        }
-        end = start;
-    }
-}
-
-fn changed(before: &str, after: &str) -> (usize, usize) {
-    let common = |a: &mut dyn Iterator<Item = char>, b: &mut dyn Iterator<Item = char>| {
-        a.zip(b)
-            .take_while(|(a, b)| a == b)
-            .map(|(c, _)| c.len_utf8())
-            .sum::<usize>()
-    };
-    let prefix = common(&mut before.chars(), &mut after.chars());
-    let suffix = common(
-        &mut before[prefix..].chars().rev(),
-        &mut after[prefix..].chars().rev(),
-    );
-    (prefix, suffix)
-}
-
-fn ends_inside_key(text: &str) -> bool {
-    text.rfind(KEY_BEGIN).is_some_and(|begin| {
-        let block = &text[begin..];
-        block.contains("PRIVATE KEY") && !block.contains(KEY_END)
-    })
-}
-
-fn is_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"_-+/=.~%".contains(&byte)
 }
 
 #[cfg(test)]
