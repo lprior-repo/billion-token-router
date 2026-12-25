@@ -1612,7 +1612,7 @@ fn streamed_text_is_redacted_like_whole_text() {
 #[test]
 fn every_catalog_entry_is_redacted_in_whole_text() {
     let mut missed = Vec::new();
-    for kind in 0..CATALOG.len() {
+    for (kind, (name, ..)) in CATALOG.iter().enumerate() {
         let plan = Plan {
             policy: Policy::SecretsAndPii,
             clients: ["aB3dE5fG7hJ9kL2mN4pQ6rS8".into(), "zQ8wX7cV6".into()],
@@ -1631,7 +1631,7 @@ fn every_catalog_entry_is_redacted_in_whole_text() {
             continue;
         };
         if out.is_empty() || exposed(&out, secret, &channel.text[secret.span.clone()]) > 0 {
-            missed.push((CATALOG[kind].0, out));
+            missed.push((*name, out));
         }
     }
     assert!(missed.is_empty(), "{missed:#?}");
