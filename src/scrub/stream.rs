@@ -67,6 +67,7 @@ struct Channel {
     held: String,
     undecided: VecDeque<Place>,
     skip: Skip,
+    finished: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -268,10 +269,7 @@ impl Stream {
     }
 
     fn follow(&mut self, event: Event<'_>, base: usize, mut line: Line) {
-        if self.channels.len() + event.texts.len() > MAX_CHANNELS {
-            self.flush();
-            self.channels.retain(|c| c.skip != Skip::Nothing);
-        }
+        self.make_room(&event.texts);
         let mut texts = Vec::with_capacity(event.texts.len());
         for text in event.texts {
             let channel = self.channel(text.channel);
@@ -295,6 +293,37 @@ impl Stream {
             self.extend(channel, &text);
         }
         self.settle(|choice| event.finished.contains(&choice));
+        for channel in &mut self.channels {
+            channel.finished |= event.finished.contains(&channel.id.0);
+        }
+    }
+
+    fn make_room(&mut self, texts: &[Text<'_>]) {
+        let known = |t: &&Text<'_>| self.channels.iter().any(|c| c.id == t.channel);
+        let new = texts.len() - texts.iter().filter(known).count();
+        let room = MAX_CHANNELS.saturating_sub(new);
+        if self.channels.len() <= room {
+            return;
+        }
+        let idle = |c: &Channel| !texts.iter().any(|t| t.channel == c.id);
+        self.forget(room, |c| c.finished && idle(c));
+        self.forget(room, |c| c.is_settled() && idle(c));
+        if self.channels.len() > room {
+            self.flush();
+            self.forget(room, Channel::is_settled);
+            self.forget(room, |_| true);
+        }
+    }
+
+    /// Drop the oldest channels until `room` are left. Only channels without
+    /// held text can go, since queued fragments wait for the others.
+    fn forget(&mut self, room: usize, which: impl Fn(&Channel) -> bool) {
+        let mut excess = self.channels.len().saturating_sub(room);
+        self.channels.retain(|channel| {
+            let gone = excess > 0 && channel.held.is_empty() && which(channel);
+            excess -= usize::from(gone);
+            !gone
+        });
     }
 
     fn channel(&mut self, id: ChannelId) -> usize {
@@ -307,12 +336,14 @@ impl Stream {
             held: String::new(),
             undecided: VecDeque::new(),
             skip: Skip::Nothing,
+            finished: false,
         });
         self.channels.len() - 1
     }
 
     fn extend(&mut self, at: usize, text: &str) {
         self.channels[at].held.push_str(text);
+        self.channels[at].finished = false;
         loop {
             self.drop_continuation(at, false);
             let channel = &self.channels[at];
@@ -485,6 +516,10 @@ impl Fragment {
 }
 
 impl Channel {
+    fn is_settled(&self) -> bool {
+        self.held.is_empty() && self.skip == Skip::Nothing
+    }
+
     fn releasable(&self, redactor: &Redactor) -> usize {
         if self.skip == Skip::PrivateKey {
             return 0;
@@ -1151,6 +1186,51 @@ mod tests {
             assert_eq!(out, format!(": ping {at}\n: {MARKER}\n"));
         }
         assert_eq!(stream.finish(), [held, other.repeat(100).into()].concat());
+    }
+
+    #[test]
+    fn finished_choices_make_room_without_a_flush() {
+        let mut stream = Stream::new(redactor());
+        let held = event(json!({"content": "extraordinarily"}));
+        stream.push(&held);
+        for index in 1..=2 * MAX_CHANNELS {
+            let choice =
+                json!({"index": index, "delta": {"content": "ab"}, "finish_reason": "stop"});
+            let done = format!("data: {}\n\n", json!({"choices": [choice]}));
+            assert_eq!(stream.push(&done.into()), Bytes::new(), "{index}");
+        }
+        assert!(stream.channels.len() <= MAX_CHANNELS);
+    }
+
+    #[test]
+    fn settled_tool_calls_make_room_without_a_flush() {
+        let mut stream = Stream::new(redactor());
+        let held = event(json!({"content": "extraordinarily"}));
+        stream.push(&held);
+        for index in 0..2 * MAX_CHANNELS {
+            let call = json!({"index": index, "function": {"arguments": "ab "}});
+            let out = stream.push(&at(1, &json!({"tool_calls": [call]})));
+            assert_eq!(out, Bytes::new(), "{index}");
+        }
+        assert!(stream.channels.len() <= MAX_CHANNELS);
+    }
+
+    #[test]
+    fn a_finished_choice_can_go_on() {
+        let (head, tail) = GHP.split_at(20);
+        let end = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]});
+        let others = (1..=2 * MAX_CHANNELS).map(|choice| at(choice, &json!({"content": "ab "})));
+        let events = [
+            format!("data: {end}\n\n").into(),
+            event(json!({"content": format!("a {head}")})),
+        ];
+        let events = events.into_iter().chain(others);
+        let out = relay(
+            redactor(),
+            events.chain([event(json!({"content": format!("{tail} b")}))]),
+        );
+        assert!(!out.contains("ghp_") && !out.contains("AAAA"), "{out}");
+        assert!(out.contains(MARKER) && out.contains(" b\""), "{out}");
     }
 
     #[test]
