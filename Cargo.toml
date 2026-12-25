@@ -68,6 +68,10 @@ turmoil = "0.7.2"
 name = "allocations"
 harness = false
 
+[[bench]]
+name = "scrub"
+harness = false
+
 [profile.profiling]
 inherits = "release"
 debug = "full"
