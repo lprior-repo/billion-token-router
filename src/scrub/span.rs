@@ -97,7 +97,7 @@ pub(super) fn string_end(bytes: &[u8], mut at: usize) -> usize {
         if bytes[at - 1] == b'"' {
             return at;
         }
-        at += 1;
+        at = bytes.len().min(at + 1);
     }
     bytes.len()
 }

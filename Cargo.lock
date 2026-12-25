@@ -220,6 +220,7 @@ dependencies = [
  "anyhow",
  "axum",
  "backon",
+ "base64",
  "bigdecimal",
  "bytes",
  "chrono",
