@@ -1188,6 +1188,38 @@ mod tests {
     }
 
     #[test]
+    fn sibling_pressure_never_releases_a_partial_phone_or_card() {
+        let r = Redactor::new(Policy::SecretsAndPii, []).unwrap();
+        let joined_bytes = |bytes: &Bytes| {
+            joined(
+                std::str::from_utf8(bytes).unwrap(),
+                "/choices/0/delta/content",
+            )
+        };
+        for (first, rest, secret) in [
+            ("id555-123", "-4567", "5551234567"),
+            ("id(555) 123", "-4567", "5551234567"),
+            ("id4111-1111-1111", "-1111", "4111111111111111"),
+        ] {
+            let mut stream = Stream::new(r.clone());
+            let mut output = joined_bytes(&stream.push(&event(json!({"content": first}))));
+            for _ in 0..400 {
+                output.push_str(&joined_bytes(
+                    &stream.push(&event(json!({"reasoning_content": "word "}))),
+                ));
+            }
+            output.push_str(&joined_bytes(
+                &stream.push(&event(json!({"content": rest}))),
+            ));
+            output.push_str(&joined_bytes(&stream.finish()));
+            assert!(
+                !output.contains(secret),
+                "{first}{rest} leaked in {output:?}"
+            );
+        }
+    }
+
+    #[test]
     fn separated_numbers_and_cards_are_redacted_at_every_piece_size() {
         let r = Redactor::new(Policy::SecretsAndPii, []).unwrap();
         for text in [

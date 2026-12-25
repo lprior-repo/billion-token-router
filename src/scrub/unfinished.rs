@@ -11,7 +11,6 @@ pub(super) const SCHEMES: [&str; 2] = ["bearer", "basic"];
 
 /// The least of an unfinished secret that is not taken for a coincidence.
 const HALF_FROM: usize = 5;
-const DIGITS_FROM: usize = 4;
 /// How a secret may go on, and what is left of it after a redaction.
 const ENDINGS: [(&str, &str); 4] = [
     (
@@ -108,7 +107,7 @@ pub(super) fn half_a_secret(redactor: &Redactor, context: &str, held: &str) -> O
             }
         });
     let number = (redactor.policy == Policy::SecretsAndPii)
-        .then(|| open_number(&joined))
+        .then(|| open_number(redactor, &joined))
         .flatten()
         .map(|start| half(start, Skip::Number));
     // By chance a token can end in the first characters of a literal.
@@ -118,11 +117,13 @@ pub(super) fn half_a_secret(redactor: &Redactor, context: &str, held: &str) -> O
             .is_none_or(|token| literal.start <= token.start)
     });
     // All of them run to the end of the text. The first one tells where to
-    // begin, and the most specific one how it goes on.
+    // begin, and the most specific one how it goes on. A number needs no
+    // minimum length of its own: `open_number` has already seen it can
+    // still become a phone or a card.
     let halves: Vec<_> = [literal, token, number]
         .into_iter()
         .flatten()
-        .filter(|half| joined.len() - half.start >= HALF_FROM)
+        .filter(|half| half.skip == Skip::Number || joined.len() - half.start >= HALF_FROM)
         .collect();
     let start = halves.iter().map(|half| half.start).min()?;
     let half = halves.into_iter().next()?;
@@ -152,7 +153,17 @@ fn unfinished_literal(redactor: &Redactor, text: &str) -> Option<Half> {
 }
 
 /// Where a card, phone or account number starts that `text` may end inside.
-fn open_number(text: &str) -> Option<usize> {
+///
+/// The held run is tried with the endings it could still take. If the
+/// engine would then redact a number that begins in the run and reaches
+/// the end of the text, the run is held: what was sent is already too
+/// late to take back, and the rest of the number must be swallowed.
+///
+/// A run that could be a table of numbers rather than one number, as in
+/// `sha256 12`, is held as well, for `sha256 129-4567` is a phone to the
+/// engine. Only a flush shows the difference, and then the run is
+/// redacted rather than leaked.
+fn open_number(redactor: &Redactor, text: &str) -> Option<usize> {
     let run = text
         .bytes()
         .rev()
@@ -160,11 +171,91 @@ fn open_number(text: &str) -> Option<usize> {
         .count();
     let from = text.len() - run;
     let first = from + text[from..].find(|c: char| c.is_ascii_digit())?;
-    let digits = text[first..].bytes().filter(u8::is_ascii_digit).count();
-    let before = text[..first].trim_end_matches(|c: char| c.is_ascii_uppercase());
-    let country = first - before.len();
-    let inside_word = before.ends_with(|c: char| c.is_alphanumeric() || c == '_');
-    (digits >= DIGITS_FROM && country <= 2 && !inside_word).then_some(before.len())
+    let digits: Vec<usize> = text[first..]
+        .bytes()
+        .enumerate()
+        .filter(|(_, b)| b.is_ascii_digit())
+        .map(|(at, _)| first + at)
+        .collect();
+    if digits.len() < 2 {
+        return None;
+    }
+    let mut start = first;
+    while start > 0 && matches!(text.as_bytes()[start - 1], b'(' | b'+') {
+        start -= 1;
+    }
+    // The digit groups of the run, as lengths.
+    let groups: Vec<usize> = text[first..]
+        .split(|c: char| !c.is_ascii_digit())
+        .map(str::len)
+        .filter(|len| *len > 0)
+        .collect();
+    let mut completions: Vec<String> = Vec::new();
+    let pad = |group: usize, to: usize| "9".repeat(to.saturating_sub(group));
+    let opening = text[..first].ends_with('(');
+    let closing = text[first..].contains(')');
+    let in_parens = opening || closing;
+    if in_parens && groups.as_slice() == [3] {
+        completions.push(if closing { " 123-4567" } else { ") 123-4567" }.to_owned());
+    }
+    match groups.as_slice() {
+        [first] if *first < 3 => completions.push(format!("{}-123-4567", pad(*first, 3))),
+        [first] if *first == 3 && !in_parens => completions.push("-123-4567".to_owned()),
+        [_, last] if *last < 3 => completions.push(format!("{}-4567", pad(*last, 3))),
+        [_, last] if *last == 3 => completions.push("-4567".to_owned()),
+        [_, _, last] if *last < 4 => completions.push(pad(*last, 4)),
+        _ => {}
+    }
+    // A separator at the end of the text already opens the next group.
+    let joined_ending = |ending: &str| -> String {
+        if text.ends_with(['-', '.', ' ']) {
+            ending.trim_start_matches(['-', '.', ' ']).to_owned()
+        } else {
+            ending.to_owned()
+        }
+    };
+    if matches!(text.as_bytes().get(first), Some(b'3'..=b'6')) {
+        for total in [15, 16] {
+            if digits.len() < total {
+                completions.push(card_ending(&digits, text, total));
+            }
+        }
+    }
+    completions
+        .iter()
+        .any(|ending| {
+            let joined = format!("{text}{}", joined_ending(ending));
+            let Some(clean) = redactor.text(&joined) else {
+                return false;
+            };
+            let (prefix, suffix) = super::span::changed(&joined, &clean);
+            prefix <= first && suffix == 0 && clean != joined
+        })
+        .then_some(start)
+}
+
+/// Digits that take the number in `text` to `total` digits and pass the
+/// Luhn check, the last one computed from the others.
+fn card_ending(digits: &[usize], text: &str, total: usize) -> String {
+    let mut ending = "1".repeat(total - digits.len() - 1);
+    let sum = |last: u32| -> u32 {
+        digits
+            .iter()
+            .map(|at| u32::from(text.as_bytes()[*at] - b'0'))
+            .chain(ending.bytes().map(|b| u32::from(b - b'0')))
+            .chain(std::iter::once(last))
+            .rev()
+            .enumerate()
+            .map(|(i, d)| match (i % 2, d) {
+                (0, d) => d,
+                (_, d) if d > 4 => d * 2 - 9,
+                (_, d) => d * 2,
+            })
+            .sum()
+    };
+    let last = (0..10).find(|last| sum(*last) % 10 == 0).unwrap_or(0);
+    ending.push(char::from_digit(last, 10).unwrap_or('0'));
+    ending
 }
 
 pub(super) fn common_start(a: &str, b: &str) -> usize {
