@@ -881,6 +881,12 @@ impl Heard {
                     self.add(index, Field::Tool(tool), text);
                 }
             }
+            if choice["logprobs"].is_null() {
+                // Tokens on both sides of a gap are not next to each other.
+                for said in self.logprobs.entry(index).or_default() {
+                    said.push('\u{0}');
+                }
+            }
             let mut spelled = Vec::new();
             for token in choice["logprobs"]["content"]
                 .as_array()
@@ -1215,6 +1221,15 @@ fn check_field(
             );
         }
     }
+    // After an early redaction the punctuation right behind it may belong to
+    // the secret, as in `password=ab$c`, so it goes too.
+    let mut clean = said.clean.clone();
+    if !alone {
+        for part in clean.iter_mut().skip(1) {
+            let kept = part.trim_start_matches(|c: char| c.is_ascii_punctuation());
+            *part = kept.to_owned();
+        }
+    }
     let whole_keeps = said.torn || keeps(reference, &said.clean);
     if !whole_keeps {
         fail(
@@ -1223,7 +1238,7 @@ fn check_field(
             format!("{at:?} {}", excerpt(reference)),
         );
     }
-    if whole_keeps && !said.torn && !keeps(got, &said.clean) {
+    if whole_keeps && !said.torn && !keeps(got, &clean) {
         fail(
             failures,
             "stream: clean text is lost",
@@ -1235,15 +1250,11 @@ fn check_field(
         *complete && CATALOG[secret.kind].0 != "ip"
     };
     let marks = |text: &str| text.matches(MARKER).count() + text.matches(MASKED).count();
-    // A private key without its end hides the secrets after it.
-    if said
-        .secrets
-        .iter()
-        .filter(marked)
-        .count()
-        .min(marks(reference))
-        > marks(got)
-    {
+    // A private key without its end hides the secrets after it, and one marker
+    // can stand for two secrets when the first is redacted early.
+    let expected = said.secrets.iter().filter(marked).count();
+    let expected = expected.min(if alone { marks(reference) } else { 1 });
+    if expected > marks(got) {
         fail(
             failures,
             "stream: a secret left no marker",

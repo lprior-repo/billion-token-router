@@ -432,9 +432,12 @@ impl Stream {
         if channel.held.is_empty() {
             return;
         }
-        // The space after a number may be the end of it.
+        // The space or bracket after a number may be the end of it.
         let len = if half.skip == Skip::Number {
-            channel.held.trim_end_matches(' ').len()
+            channel
+                .held
+                .trim_end_matches(|c: char| !c.is_ascii_digit())
+                .len()
         } else {
             channel.held.len()
         };
@@ -658,9 +661,15 @@ impl Channel {
             .then(|| open_number(&joined))
             .flatten()
             .map(|start| half(start, Skip::Number));
+        // By chance a token can end in the first characters of a literal.
+        let literal = unfinished_literal(redactor, &joined).filter(|literal| {
+            token
+                .as_ref()
+                .is_none_or(|token| literal.start <= token.start)
+        });
         // All of them run to the end of the text. The first one tells where to
         // begin, and the most specific one how it goes on.
-        let halves: Vec<_> = [unfinished_literal(redactor, &joined), token, number]
+        let halves: Vec<_> = [literal, token, number]
             .into_iter()
             .flatten()
             .filter(|half| joined.len() - half.start >= HALF_FROM)
@@ -745,8 +754,13 @@ impl Channel {
             Skip::Nothing => 0,
             Skip::Token => {
                 let len = held.bytes().take_while(|b| is_token_byte(*b)).count();
-                if len < held.len() {
+                if let Some(next) = held.as_bytes().get(len) {
                     self.skip = Skip::Nothing;
+                    // The value is over, so its name says nothing about the
+                    // text from here on.
+                    if next.is_ascii_whitespace() || b"'\"`,;\\".contains(next) {
+                        self.context.clear();
+                    }
                 }
                 len
             }
@@ -918,7 +932,10 @@ fn unfinished_secret(redactor: &Redactor, text: &str) -> Option<usize> {
         .filter_map(|(ending, rest)| {
             let later = redactor.text(&format!("{text}{ending}"))?;
             let before = later.strip_suffix(rest)?.strip_suffix(MARKER)?;
-            let open = now.strip_prefix(before)?;
+            // An unfinished value can pass for a phone number on its own.
+            let open = text
+                .strip_prefix(before)
+                .or_else(|| now.strip_prefix(before))?;
             let word = WORDLIKE.iter().any(|p| open.starts_with(p))
                 || SCHEMES.iter().any(|s| common_start(s, open) == open.len());
             (!word && !open.contains(MARKER) && text.ends_with(open))
