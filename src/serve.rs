@@ -153,7 +153,7 @@ impl Upstream for ReqwestUpstream {
             truncated,
             request_id,
             stream: if encoded {
-                futures_util::stream::empty().boxed()
+                futures_util::stream::once(std::future::ready(Ok(unreadable()))).boxed()
             } else {
                 response
                     .bytes_stream()
@@ -162,6 +162,15 @@ impl Upstream for ReqwestUpstream {
             },
         })
     }
+}
+
+fn unreadable() -> Bytes {
+    plan::error_json(
+        "upstream_error",
+        "billion-token-router: the seller's error was compressed and could not be read",
+    )
+    .to_string()
+    .into()
 }
 
 struct Ledger {
@@ -1704,7 +1713,56 @@ mod tests {
             .await
             .map_err(|cause| anyhow::anyhow!("{cause:?}"))?;
         assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
-        assert!(limited.stream.next().await.is_none());
+        let mut body = Vec::new();
+        while let Some(chunk) = limited.stream.next().await {
+            body.extend_from_slice(&chunk?);
+        }
+        let body: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(body["error"]["type"], "upstream_error");
+        Ok(())
+    }
+
+    async fn ask(router: std::net::SocketAddr, prompt: &str) -> anyhow::Result<reqwest::Response> {
+        let body = serde_json::json!({
+            "model": "auto",
+            "stream": false,
+            "messages": [{"role": "user", "content": prompt}]
+        });
+        Ok(reqwest::Client::new()
+            .post(format!("http://{router}/v1/chat/completions"))
+            .header("Authorization", "Bearer e2e-ask-4f81c2d7")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.to_string())
+            .send()
+            .await?)
+    }
+
+    #[tokio::test]
+    async fn an_encoded_error_is_retried_like_a_plain_one_and_explained() -> anyhow::Result<()> {
+        async fn calls(encoding: &'static str) -> anyhow::Result<(usize, serde_json::Value)> {
+            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = Arc::clone(&count);
+            let failing = move || {
+                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::future::ready((
+                    StatusCode::BAD_GATEWAY,
+                    [(header::CONTENT_ENCODING, encoding)],
+                    r#"{"error":"plain"}"#,
+                ))
+            };
+            let router = serve_mock(Router::new().route("/{*path}", post(failing))).await?;
+            let reply = ask(router, "hello").await?;
+            assert_eq!(reply.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(reply.headers()[header::CONTENT_TYPE], "application/json");
+            assert!(reply.headers().get("x-ai-deals-redacted").is_none());
+            let body = serde_json::from_slice(&reply.bytes().await?)?;
+            Ok((count.load(std::sync::atomic::Ordering::Relaxed), body))
+        }
+        let (plain, body) = calls("identity").await?;
+        assert_eq!(body["error"], "plain");
+        let (encoded, body) = calls("gzip").await?;
+        assert_eq!(body["error"]["type"], "upstream_error");
+        assert_eq!(encoded, plain);
         Ok(())
     }
 
