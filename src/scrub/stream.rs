@@ -3,7 +3,8 @@ use super::{
     patterns::{PREFIXES, WORDLIKE},
     span::{
         Edit, KEY_BEGIN, changed, ends_inside_key, floor, is_token_byte, key_end, literal_across,
-        may_start_token, number_groups_start, open_token, splice, tail, whole_chars, word_start,
+        may_start_token, number_groups_start, open_key_body, open_token, splice, tail, whole_chars,
+        word_start,
     },
 };
 use bytes::{Bytes, BytesMut};
@@ -191,7 +192,10 @@ impl Stream {
     pub fn finish(&mut self) -> Bytes {
         if !self.partial.is_empty() {
             let rest = self.partial.split().freeze();
-            if self.overlong {
+            if is_half_an_event(&rest) && !self.overlong {
+                // Without its end no client can use the line, and a secret in
+                // half a JSON string is hard to recognize.
+            } else if self.overlong {
                 self.overlong_part(rest);
             } else {
                 self.line(rest);
@@ -428,7 +432,13 @@ impl Stream {
         if channel.held.is_empty() {
             return;
         }
-        let text = std::mem::take(&mut channel.held);
+        // The space after a number may be the end of it.
+        let len = if half.skip == Skip::Number {
+            channel.held.trim_end_matches(' ').len()
+        } else {
+            channel.held.len()
+        };
+        let text: String = channel.held.drain(..len).collect();
         channel.context.push_str(MARKER);
         channel.skip = half.skip;
         channel.literal_rests = half.literal_rests;
@@ -631,6 +641,10 @@ impl Channel {
             skip,
             literal_rests: Vec::new(),
         };
+        if let Some(body) = open_key_body(&joined) {
+            let start = body.saturating_sub(sent);
+            return (start < self.held.len()).then(|| half(start, Skip::PrivateKey));
+        }
         let token = open_token(&joined, 0, &PREFIXES, &WORDLIKE)
             .or_else(|| unfinished_secret(redactor, &joined))
             .map(|start| {
@@ -672,12 +686,22 @@ impl Channel {
 
     fn decide(&mut self, redactor: &Redactor, len: usize) -> Verdict {
         let text: String = self.held.drain(..len).collect();
-        let sent = self.context.len();
+        let mut sent = self.context.len();
         let mut joined = std::mem::take(&mut self.context);
         joined.push_str(&text);
         let mut cut = 0..0;
         let mut replacement = String::new();
-        if let Some(clean) = redactor.text(&joined) {
+        let mut clean = redactor.text(&joined);
+        // What was sent stays sent, even if its start was cut off since then
+        // and the rest looks like a secret now.
+        if clean.is_some()
+            && let Some(context) = redactor.text(&joined[..sent])
+        {
+            joined.replace_range(..sent, &context);
+            sent = context.len();
+            clean = redactor.text(&joined);
+        }
+        if let Some(clean) = clean {
             let (prefix, suffix) = changed(&joined, &clean);
             if suffix < text.len() {
                 cut = prefix.saturating_sub(sent)..text.len() - suffix;
@@ -828,6 +852,16 @@ impl<'a> Event<'a> {
             _ => (),
         }
     }
+}
+
+fn is_half_an_event(line: &[u8]) -> bool {
+    line.strip_prefix(b"data:").is_some_and(|payload| {
+        payload.trim_ascii_start().starts_with(b"{")
+            && std::str::from_utf8(payload)
+                .ok()
+                .and_then(json::valid)
+                .is_none()
+    })
 }
 
 fn unfinished_literal(redactor: &Redactor, text: &str) -> Option<Half> {
@@ -1118,6 +1152,25 @@ mod tests {
                 "split {split}: {text}"
             );
         }
+    }
+
+    #[test]
+    fn a_number_that_is_cut_in_the_context_does_not_repeat_the_text() {
+        let mut stream = Stream::new(Redactor::new(Policy::SecretsAndPii, []).unwrap());
+        let said = format!("1234345678/O47Fn {} 6Lg5t32woP", "and so on ".repeat(24));
+        let mut out = String::new();
+        for end in 0..30 {
+            let text = if end == 0 {
+                said.clone()
+            } else {
+                "word ".to_owned()
+            };
+            let event = serde_json::json!({"choices": [{"index": 0, "delta": {"content": text}}]});
+            let sent = stream.push(&format!("data: {event}\n\n").into());
+            out.push_str(&String::from_utf8_lossy(&sent));
+        }
+        out.push_str(&String::from_utf8_lossy(&stream.finish()));
+        assert_eq!(out.matches("/O47Fn").count(), 1, "{out}");
     }
 
     #[test]

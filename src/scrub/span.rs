@@ -32,7 +32,7 @@ pub(super) fn word_start(text: &str) -> usize {
 
 /// Whether a token can start at `at`: not inside a word, but right after an
 /// escape such as `\n`, which JSON inside a string leaves in the text.
-fn opens_word(text: &[u8], at: usize) -> bool {
+pub(super) fn opens_word(text: &[u8], at: usize) -> bool {
     match text[..at] {
         [.., b'\\', b'n' | b'r' | b't'] | [] => true,
         [.., before] => !before.is_ascii_alphanumeric(),
@@ -145,6 +145,22 @@ pub(super) fn ends_inside_key(text: &str) -> bool {
         let block = &text[begin..];
         block.contains("PRIVATE KEY") && !block.contains(KEY_END)
     })
+}
+
+/// Where the body of a private key starts that `text` ends inside of, if what
+/// is there of it looks like one.
+pub(super) fn open_key_body(text: &str) -> Option<usize> {
+    if !ends_inside_key(text) {
+        return None;
+    }
+    let label = text.rfind(KEY_BEGIN)? + KEY_BEGIN.len();
+    let start = label + text[label..].find("-----")? + "-----".len();
+    let body = &text[start..];
+    let is_key = body.bytes().any(|b| b.is_ascii_alphanumeric())
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=\\\r\n".contains(&b));
+    is_key.then_some(start)
 }
 
 /// Where the first end line of a private key in `text` is over.

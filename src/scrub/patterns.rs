@@ -1,6 +1,7 @@
 //! Credential formats that the `scrubber` crate does not know, and the
 //! prefixes that tell the streaming scrubber to hold a word back early.
 
+use super::span::opens_word;
 use scrubber::RegexPattern;
 use std::sync::Arc;
 
@@ -108,9 +109,7 @@ pub(super) fn extra() -> [RegexPattern; 5] {
 }
 
 fn starts_a_word(hay: &[u8], at: usize) -> bool {
-    at.checked_sub(1)
-        .and_then(|before| hay.get(before))
-        .is_none_or(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+    opens_word(hay, at) && !hay[..at].ends_with(b"_") && !hay[..at].ends_with(b"-")
 }
 
 fn has_opaque_part(token: &[u8]) -> bool {
