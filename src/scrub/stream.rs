@@ -2,8 +2,8 @@ use super::{
     MARKER, Policy, Redactor, json,
     patterns::PREFIXES,
     span::{
-        Edit, KEY_BEGIN, changed, ends_inside_key, floor, is_token_byte, key_end, literal_across,
-        may_start_token, number_groups_start, splice, tail, whole_chars, word_start,
+        Edit, KEY_BEGIN, changed, ends_inside_key, floor, is_token_byte, key_end, may_start_token,
+        number_groups_start, splice, tail, whole_chars, word_start,
     },
     unfinished::{Half, SCHEMES, Skip, Value, common_start, half_a_secret},
 };
@@ -575,10 +575,7 @@ impl Channel {
         };
         let known = || {
             let start = self.context.len() - sent;
-            may_start_token(
-                &format!("{}{}", &self.context[start..], &held[word..]),
-                &PREFIXES,
-            )
+            may_start_token_two(&self.context[start..], &held[word..], &PREFIXES)
         };
         let mut end = held.len();
         if length > 0
@@ -590,10 +587,9 @@ impl Channel {
             end = number_groups_start(held, end);
         }
         let sent = self.context.len();
-        let joined = format!("{}{held}", self.context);
         while let Some(start) = redactor
             .literals()
-            .filter_map(|literal| literal_across(&joined, literal, sent + end))
+            .filter_map(|literal| literal_across_two(&self.context, held, literal, sent + end))
             .min()
         {
             if start <= sent {
@@ -658,7 +654,10 @@ impl Channel {
                 joined = clean;
             }
         }
-        self.context = tail(&joined, CONTEXT).to_owned();
+        // Keep the tail of `joined` in place instead of copying it out.
+        let start = floor(&joined, joined.len().saturating_sub(CONTEXT));
+        joined.drain(..start);
+        self.context = joined;
         if self.skip != Skip::PrivateKey {
             self.forget_finished_key();
         }
@@ -848,6 +847,65 @@ fn offset(outer: &[u8], inner: &[u8]) -> usize {
 
 fn shift(at: &Range<usize>, by: usize) -> Range<usize> {
     at.start + by..at.end + by
+}
+
+/// The byte of `head` and `tail` joined at `at`.
+fn joined_byte(head: &[u8], tail: &[u8], at: usize) -> u8 {
+    match head.get(at) {
+        Some(byte) => *byte,
+        None => tail[at - head.len()],
+    }
+}
+
+/// [`may_start_token`] over `head` and `tail` joined, without copying them.
+fn may_start_token_two(head: &str, tail: &str, prefixes: &[&str]) -> bool {
+    if head.is_empty() {
+        return may_start_token(tail, prefixes);
+    }
+    if tail.is_empty() {
+        return may_start_token(head, prefixes);
+    }
+    let (head, tail) = (head.as_bytes(), tail.as_bytes());
+    let total = head.len() + tail.len();
+    (0..total)
+        .filter(|at| {
+            *at == 0
+                || matches!(
+                    (*at, joined_byte(head, tail, at - 1)),
+                    (2.., b'n' | b'r' | b't')
+                        if *at >= 2 && joined_byte(head, tail, at - 2) == b'\\'
+                )
+                || !joined_byte(head, tail, at - 1).is_ascii_alphanumeric()
+        })
+        .any(|at| {
+            let rest = total - at;
+            prefixes.iter().any(|prefix| {
+                let prefix = prefix.as_bytes();
+                let len = rest.min(prefix.len());
+                (0..len).all(|i| joined_byte(head, tail, at + i) == prefix[i])
+            })
+        })
+}
+
+/// [`literal_across`] over `head` and `tail` joined, without copying them.
+fn literal_across_two(head: &str, tail: &str, literal: &str, end: usize) -> Option<usize> {
+    let (head_bytes, tail_bytes) = (head.as_bytes(), tail.as_bytes());
+    let boundary = |at: usize| {
+        if at <= head.len() {
+            head.is_char_boundary(at)
+        } else {
+            tail.is_char_boundary(at - head.len())
+        }
+    };
+    let literal = literal.as_bytes();
+    (end.saturating_sub(literal.len().saturating_sub(1))..end).find(|at| {
+        let rest = head_bytes.len() + tail_bytes.len() - at;
+        let len = rest.min(literal.len());
+        boundary(*at)
+            && (0..len).all(|i| {
+                joined_byte(head_bytes, tail_bytes, at + i).eq_ignore_ascii_case(&literal[i])
+            })
+    })
 }
 
 #[cfg(test)]
