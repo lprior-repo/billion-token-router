@@ -1,4 +1,4 @@
-.PHONY: all verify install install-macos bench profile dst mutants fuzz baseline baseline-build
+.PHONY: all verify install install-macos bench bench-scrub profile dst scrub-dst mutants fuzz baseline baseline-build
 
 all:
 	cargo build --locked --release
@@ -12,8 +12,14 @@ verify:
 dst:
 	DST_SEEDS=$${DST_SEEDS:-100000} cargo test --locked --release -p ai-deals-core --test dst -- --nocapture
 
+scrub-dst:
+	DST_SEEDS=$${DST_SEEDS:-20000} cargo test --locked --release --test scrub_dst
+
 bench:
 	cargo bench --locked -p ai-deals-core --bench core
+
+bench-scrub:
+	cargo bench --locked --bench scrub
 
 baseline-build:
 	nice -n 10 cargo build --locked --offline --release --example baseline --target-dir target/baseline -j 2
@@ -30,7 +36,7 @@ mutants:
 	DST_SEEDS=256 cargo mutants --package ai-deals-core -j 3
 
 fuzz:
-	cd fuzz && for t in core_ops book_parse wire_body wire_stream; do cargo +nightly fuzz run --fuzz-dir . $$t -- -max_total_time=$${FUZZ_SECS:-120} || exit 1; done
+	cd fuzz && for t in core_ops book_parse wire_body wire_stream scrub_body scrub_stream scrub_engine; do dict=; case $$t in scrub_*) dict=-dict=scrub.dict;; esac; cargo +nightly fuzz run --fuzz-dir . $$t -- $$dict -max_total_time=$${FUZZ_SECS:-120} || exit 1; done
 
 install install-macos:
 	sh scripts/install-unix.sh
