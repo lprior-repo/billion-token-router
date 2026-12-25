@@ -1159,6 +1159,34 @@ mod tests {
         assert_eq!(out.matches("/O47Fn").count(), 1, "{out}");
     }
 
+    /// A number the engine redacts, or any other, reads the same streamed as
+    /// it does in one piece. The truncation that tells a card number from a
+    /// date is the one thing the two paths could disagree about.
+    #[test]
+    fn numbers_read_the_same_streamed_as_in_one_piece() {
+        let r = Redactor::new(Policy::SecretsAndPii, []).unwrap();
+        let mut reads = Vec::new();
+        for digits in [4usize, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 19, 20] {
+            for separator in ["", " ", "-"] {
+                let number: Vec<String> = (0..digits)
+                    .map(|at| char::from(b'1' + (at % 9) as u8).to_string())
+                    .collect();
+                let number = number.join(separator);
+                for around in ["", "call ", "id ", "N ", "call me on "] {
+                    for after in ["", " now"] {
+                        reads.push(format!("{around}{number}{after}"));
+                    }
+                }
+            }
+        }
+        for text in &reads {
+            let whole = r.text(text).unwrap_or_else(|| text.clone());
+            for size in [1, 2, 3, 5, 8, 100] {
+                assert_eq!(say(r.clone(), text, size), whole, "size {size}: {text}");
+            }
+        }
+    }
+
     #[test]
     fn separated_numbers_and_cards_are_redacted_at_every_piece_size() {
         let r = Redactor::new(Policy::SecretsAndPii, []).unwrap();
