@@ -75,6 +75,7 @@ pub(super) fn decode(token: &str) -> Cow<'_, str> {
 
 struct Open<'a> {
     key: Option<Cow<'a, str>>,
+    list: bool,
 }
 
 struct Walk<'a> {
@@ -83,6 +84,15 @@ struct Walk<'a> {
     open: Vec<Open<'a>>,
     key: Option<Cow<'a, str>>,
     edits: Vec<Edit>,
+    choice: Choice,
+}
+
+/// The choice of a reply that is being read, and what to drop from it if
+/// anything in it is redacted.
+#[derive(Default)]
+struct Choice {
+    first_edit: usize,
+    logprobs: Vec<Range<usize>>,
 }
 
 pub(super) fn scrub(redactor: &Redactor, json: &str, skip: &[Range<usize>]) -> Vec<Edit> {
@@ -93,14 +103,15 @@ pub(super) fn scrub(redactor: &Redactor, json: &str, skip: &[Range<usize>]) -> V
         open: Vec::new(),
         key: None,
         edits: Vec::new(),
+        choice: Choice::default(),
     };
     let mut at = 0;
     while let Some(&byte) = bytes.get(at) {
         let start = at;
         at += 1;
         match byte {
-            b'{' | b'[' => walk.enter(byte == b'['),
-            b'}' | b']' => walk.leave(),
+            b'{' | b'[' => walk.enter(start, byte == b'['),
+            b'}' | b']' => walk.leave(at),
             b'"' => {
                 at = string_end(bytes, at);
                 let is_key = bytes[at..]
@@ -127,17 +138,54 @@ pub(super) fn scrub(redactor: &Redactor, json: &str, skip: &[Range<usize>]) -> V
 }
 
 impl<'a> Walk<'a> {
-    fn enter(&mut self, list: bool) {
+    fn enter(&mut self, start: usize, list: bool) {
+        if self.is_in_choice() && self.key.as_deref() == Some("logprobs") {
+            self.choice.logprobs.push(start..start);
+        }
         let key = if list {
             self.key.clone()
         } else {
             self.key.take()
         };
-        self.open.push(Open { key });
+        self.open.push(Open { key, list });
+        if self.is_in_choice() {
+            self.choice = Choice {
+                first_edit: self.edits.len(),
+                logprobs: Vec::new(),
+            };
+        }
     }
 
-    fn leave(&mut self) {
+    fn leave(&mut self, end: usize) {
+        if self.is_in_choice() {
+            self.drop_logprobs();
+        }
         self.key = self.open.pop().and_then(|open| open.key);
+        if self.is_in_choice()
+            && self.key.as_deref() == Some("logprobs")
+            && let Some(at) = self.choice.logprobs.last_mut()
+        {
+            at.end = end;
+        }
+    }
+
+    fn is_in_choice(&self) -> bool {
+        matches!(
+            self.open.as_slice(),
+            [Open { list: false, .. }, Open { key: Some(name), list: true }, Open { list: false, .. }]
+                if name == "choices"
+        )
+    }
+
+    fn drop_logprobs(&mut self) {
+        let spans = std::mem::take(&mut self.choice.logprobs);
+        let edits = self.edits.split_off(self.choice.first_edit);
+        if !edits.is_empty() {
+            let outside = |(at, _): &Edit| !spans.iter().any(|span| span.contains(&at.start));
+            self.edits.extend(edits.into_iter().filter(outside));
+            self.edits
+                .extend(spans.into_iter().map(|span| (span, "null".to_owned())));
+        }
     }
 
     fn name(&mut self, start: usize, token: &'a str) {
@@ -322,5 +370,49 @@ mod tests {
         ] {
             assert!(!scrubbed(&body).to_string().contains(AWS), "{body}");
         }
+    }
+
+    #[test]
+    fn logprobs_are_dropped_from_a_choice_with_a_redaction() {
+        let spelled = json!({"content": [
+            {"token": "ghp_", "logprob": -1, "top_logprobs": [{"token": GHP}]},
+            {"token": "AAAA", "logprob": -1}
+        ]});
+        let out = scrubbed(&json!({"choices": [
+            {"logprobs": spelled, "message": {"content": format!("use {GHP}")}},
+            {"message": {"content": format!("use {GHP}")}, "logprobs": spelled},
+            {"message": {"tool_calls": [{"function": {"arguments": GHP}}]}, "logprobs": spelled},
+            {"message": {"content": "clean"}, "logprobs": {"content": [{"token": "clean"}]}},
+            {"message": {"content": GHP}, "logprobs": null},
+            {"text": GHP, "logprobs": {"tokens": ["ghp_", "AAAA"]}}
+        ]}));
+        for at in [0, 1, 2, 4, 5] {
+            assert!(out["choices"][at]["logprobs"].is_null(), "{at}: {out}");
+        }
+        assert_eq!(
+            out["choices"][0]["message"]["content"],
+            format!("use {MARKER}")
+        );
+        assert_eq!(
+            out["choices"][3]["logprobs"]["content"][0]["token"],
+            "clean"
+        );
+    }
+
+    #[test]
+    fn logprobs_outside_a_choice_are_kept() {
+        let probs = json!({"content": [{"token": "keep"}]});
+        let out = scrubbed(&json!({
+            "logprobs": true,
+            "messages": [{"role": "user", "content": GHP, "logprobs": probs}],
+            "nested": {"choices": [{"text": GHP, "logprobs": probs}]},
+            "choices": [{"message": {"content": GHP, "logprobs": probs}}]
+        }));
+        assert_eq!(out["logprobs"], true);
+        assert_eq!(out["messages"][0]["logprobs"], probs);
+        assert_eq!(out["nested"]["choices"][0]["logprobs"], probs);
+        assert_eq!(out["choices"][0]["message"]["logprobs"], probs);
+        let listed = json!({"choices": {"choices": {"text": GHP, "logprobs": probs}}});
+        assert_eq!(scrubbed(&listed)["choices"]["choices"]["logprobs"], probs);
     }
 }
