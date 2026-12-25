@@ -1,8 +1,9 @@
 use super::{
     Policy, Redactor, json,
+    patterns::PREFIXES,
     span::{
         Edit, KEY_END, changed, ends_inside_key, floor, is_token_byte, literal_across,
-        number_groups_start, splice, whole_chars, word_start,
+        may_start_token, number_groups_start, splice, whole_chars, word_start,
     },
 };
 use bytes::{Bytes, BytesMut};
@@ -21,7 +22,8 @@ const OVERLAP: usize = 4 * 1024;
 const CONTEXT: usize = 256;
 const HOLD_FROM: usize = 8;
 const MAX_CHANNELS: usize = 128;
-const KEY_END_LINE: usize = 64;
+const KEY_END_LINE: usize = 128;
+const SCHEMES: [&str; 2] = ["bearer", "basic"];
 const WHOLE_FIELDS: [&str; 7] = ["role", "id", "type", "name", "format", "signature", "data"];
 const RAW: u64 = u64::MAX;
 
@@ -446,16 +448,32 @@ impl Channel {
             0
         };
         let length = held.len() - word + sent;
+        let before = || held[..word].chars().rev().chain(context.chars().rev());
         let assigned = || {
-            held[..word]
-                .chars()
-                .rev()
-                .chain(context.chars().rev())
+            before()
                 .find(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '`'))
                 .is_some_and(|c| matches!(c, ':' | '='))
         };
+        let authorized = || {
+            SCHEMES.iter().any(|scheme| {
+                let mut before = before().skip_while(|c| c.is_whitespace());
+                scheme
+                    .chars()
+                    .rev()
+                    .all(|c| before.next().is_some_and(|b| b.eq_ignore_ascii_case(&c)))
+            })
+        };
+        let known = || {
+            let start = self.context.len() - sent;
+            may_start_token(
+                &format!("{}{}", &self.context[start..], &held[word..]),
+                &PREFIXES,
+            )
+        };
         let mut end = held.len();
-        if length > 0 && (everything || length >= HOLD_FROM || assigned()) {
+        if length > 0
+            && (everything || length >= HOLD_FROM || assigned() || authorized() || known())
+        {
             end = word;
         }
         if everything {
@@ -849,6 +867,48 @@ mod tests {
         assert_eq!(stream.push(&after), [long, after.clone()].concat());
         assert_eq!(stream.push(&after.slice(..30)), Bytes::new());
         assert_eq!(stream.push(&after.slice(30..)), after);
+    }
+
+    #[test]
+    fn no_first_letters_of_a_key_are_sent_at_any_piece_size() {
+        let body = "aB3dE5fG7hJ9kL2mN4pQ6rS8tU1vW3xY5zA7bC9dE2fG4hJ6";
+        let keys = [
+            GHP.to_owned(),
+            format!("sk-proj-{body}"),
+            format!("gsk_{body}"),
+            format!("glpat-{body}"),
+            format!("shpat_{}", "0f1e2d3c".repeat(4)),
+            format!("dapi{}", "0f1e2d3c".repeat(4)),
+            "AKIAIOSFODNN7EXAMPLE".to_owned(),
+        ];
+        let texts = keys
+            .iter()
+            .flat_map(|key| ["see ", "(", "a-", "x\\n"].map(|before| format!("{before}{key} ok")));
+        let schemes =
+            ["Bearer", "basic", "BEARER "].map(|scheme| format!("send {scheme} {body} ok"));
+        for text in texts.chain(schemes) {
+            let whole = redactor().text(&text).unwrap_or_else(|| text.clone());
+            for size in 1..12 {
+                assert_eq!(say(redactor(), &text, size), whole, "size {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_word_like_the_start_of_a_key_waits_for_one_event_only() {
+        let words = [
+            "do", "go", "glad", "AT", "figure", "sbt", "shape", "so", "sky", "key",
+        ];
+        for word in words {
+            let mut stream = Stream::new(redactor());
+            stream.push(&event(json!({"content": format!(" {word}")})));
+            let next = event(json!({"content": " it"}));
+            assert!(stream.push(&next).ends_with(&next), "{word}");
+        }
+        for word in ["glad", "ATM", "figure", "shape", "done", "sbt", "sky"] {
+            let only = event(json!({"content": format!(" {word}")}));
+            assert_eq!(Stream::new(redactor()).push(&only), only, "{word}");
+        }
     }
 
     #[test]

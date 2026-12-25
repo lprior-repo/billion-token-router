@@ -30,6 +30,29 @@ pub(super) fn word_start(text: &str) -> usize {
         .map_or(0, |(at, c)| at + c.len_utf8())
 }
 
+/// Whether a token can start at `at`: not inside a word, but right after an
+/// escape such as `\n`, which JSON inside a string leaves in the text.
+fn opens_word(text: &[u8], at: usize) -> bool {
+    match text[..at] {
+        [.., b'\\', b'n' | b'r' | b't'] | [] => true,
+        [.., before] => !before.is_ascii_alphanumeric(),
+    }
+}
+
+/// Whether `word` holds one of `prefixes`, or ends in the first part of one.
+pub(super) fn may_start_token(word: &str, prefixes: &[&str]) -> bool {
+    let word = word.as_bytes();
+    (0..word.len())
+        .filter(|at| opens_word(word, *at))
+        .any(|at| {
+            let rest = &word[at..];
+            prefixes.iter().any(|prefix| {
+                let len = rest.len().min(prefix.len());
+                rest[..len] == prefix.as_bytes()[..len]
+            })
+        })
+}
+
 pub(super) fn literal_across(held: &str, literal: &str, end: usize) -> Option<usize> {
     (end.saturating_sub(literal.len().saturating_sub(1))..end).find(|at| {
         let rest = &held.as_bytes()[*at..];
