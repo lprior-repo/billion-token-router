@@ -64,7 +64,8 @@ impl Redactor {
     ) -> anyhow::Result<Self> {
         let builder = patterns::extra()
             .into_iter()
-            .fold(Scrubber::builder().with_defaults(), |b, p| b.pattern(p));
+            .fold(Scrubber::builder().with_defaults(), |b, p| b.pattern(p))
+            .exclude(patterns::REPLACED);
         Self::build(builder, policy, vars)
     }
 
@@ -450,6 +451,9 @@ mod tests {
             format!("ATATT3xFfGF0{word}"),
             format!("dapi{hex}"),
             format!("1//0{word}"),
+            format!("glpat-{}", &word[..20]),
+            format!("glpat-{}.01.0a1b2c3d4", &word[..27]),
+            format!("GR1348941{}", &word[..20]),
         ] {
             let text = format!("use '{token}', then go");
             assert_eq!(

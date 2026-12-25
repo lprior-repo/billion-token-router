@@ -29,6 +29,9 @@ const TOKENS: &str = concat!(
     "|dapi[a-f0-9]{32}",
     "|1//0[A-Za-z0-9_-]{40,}",
     "|GOOG1E[A-Z2-7]{50,}",
+    "|gl(?:pat|oas|dt|rt|rtr|cbt|ptt|ft|imt|agent|wt|soat|ffct)-",
+    r"[0-9A-Za-z_-]{20,}(?:(?:\.[0-9a-z]{2})?\.[0-9a-z]{9})?",
+    "|GR1348941[0-9A-Za-z_-]{20,}",
     ")",
 );
 
@@ -50,6 +53,10 @@ const SIGNED: &str = concat!(
 /// The secret half of a Telegram bot token. The guard wants the bot's number
 /// in front of it.
 const TELEGRAM: &str = "(?-i):AA[A-Za-z0-9_-]{33}";
+
+/// Built-in patterns that [`TOKENS`] covers in one pass with the others. On its
+/// own this one took a seventh of the time of a whole scan.
+pub(super) const REPLACED: &str = "GitlabToken";
 
 pub(super) fn extra() -> [RegexPattern; 4] {
     [
