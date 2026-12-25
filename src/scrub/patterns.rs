@@ -2,6 +2,7 @@
 //! prefixes that tell the streaming scrubber to hold a word back early.
 
 use super::span::opens_word;
+use regex::bytes::Captures;
 use scrubber::RegexPattern;
 use std::sync::Arc;
 
@@ -58,16 +59,29 @@ const TELEGRAM: &str = "(?-i):AA[A-Za-z0-9_-]{33}";
 /// A constant with a type between its name and its value, as in
 /// `const API_KEY: &str = "..."`, or one that a name is compared with. Without
 /// digits it more likely names a header or a keyword.
+///
+/// `key` is in a pattern of its own, since a common word in an alternation
+/// stops the regex engine from skipping clean text quickly.
 const TYPED: &str = concat!(
-    r"(?:token|secret|passw(?:or)?d|passphrase|(?:api|access|private|secret|auth)[_-]?key)",
+    r"(?:token|secret|passw(?:or)?d|passphrase)",
     r#"\s*(?::\s*&?(?:'static\s+)?str(?:ing)?\s*=|[!=]==?)\s*["'`]([^\s"'`]{8,})["'`]"#,
 );
+
+/// The [`TYPED`] names that end in `key`, told from `monkey` by the guard.
+const TYPED_KEY: &str = concat!(
+    "key",
+    r#"\s*(?::\s*&?(?:'static\s+)?str(?:ing)?\s*=|[!=]==?)\s*["'`]([^\s"'`]{8,})["'`]"#,
+);
+
+// What follows one of the `TYPED` names: a type, a comparison, a value.
+// The same tail is written out in `TYPED` and `TYPED_KEY`, since
+// `concat!` takes literals only.
 
 /// Built-in patterns that [`TOKENS`] covers in one pass with the others. On its
 /// own this one took a seventh of the time of a whole scan.
 pub(super) const REPLACED: &str = "GitlabToken";
 
-pub(super) fn extra() -> [RegexPattern; 5] {
+pub(super) fn extra() -> [RegexPattern; 6] {
     [
         RegexPattern::new("ProviderToken", TOKENS)
             .guard(Arc::new(|hay, caps| {
@@ -85,11 +99,13 @@ pub(super) fn extra() -> [RegexPattern; 5] {
             .testable("&sig=EXAMPLE0NOT0A0REAL0SIGNATURE"),
         RegexPattern::new("TypedConstant", TYPED)
             .redact_group(1)
-            .guard(Arc::new(|_, caps| {
-                caps.get(1).is_some_and(|value| {
-                    let digits = value.as_bytes().iter().filter(|b| b.is_ascii_digit());
-                    digits.count() >= 2
-                })
+            .guard(Arc::new(has_digits))
+            .testable(r#"API_KEY: &str = "EXAMPLE00""#),
+        RegexPattern::new("TypedKeyConstant", TYPED_KEY)
+            .redact_group(1)
+            .guard(Arc::new(|hay, caps| {
+                has_digits(hay, caps)
+                    && whole_word_before(hay, caps, &["api", "access", "private", "secret", "auth"])
             }))
             .testable(r#"API_KEY: &str = "EXAMPLE00""#),
         RegexPattern::new("TelegramBotToken", TELEGRAM)
@@ -111,6 +127,35 @@ pub(super) fn extra() -> [RegexPattern; 5] {
 
 fn starts_a_word(hay: &[u8], at: usize) -> bool {
     opens_word(hay, at) && !hay[..at].ends_with(b"_") && !hay[..at].ends_with(b"-")
+}
+
+/// Whether the redacted value holds a digit, which a name or a keyword lacks.
+fn has_digits(_hay: &[u8], caps: &Captures<'_>) -> bool {
+    caps.get(1).is_some_and(|value| {
+        let digits = value.as_bytes().iter().filter(|b| b.is_ascii_digit());
+        digits.count() >= 2
+    })
+}
+
+/// Whether the word before `key` is one of `words`, so that `API_KEY` and
+/// `api key` count but `monkey` does not.
+fn whole_word_before(hay: &[u8], caps: &Captures<'_>, words: &[&str]) -> bool {
+    let Some(whole) = caps.get(0) else {
+        return false;
+    };
+    let before = &hay[..whole.start()];
+    let before = before.trim_ascii_end();
+    let before = before
+        .strip_suffix(b"_")
+        .or_else(|| before.strip_suffix(b"-"))
+        .map_or(before, |rest| rest.trim_ascii_end());
+    words.iter().any(|word| {
+        let word = word.as_bytes();
+        let at = before.len().wrapping_sub(word.len());
+        before.len() >= word.len()
+            && before[at..].eq_ignore_ascii_case(word)
+            && (at == 0 || !before[at - 1].is_ascii_alphanumeric())
+    })
 }
 
 fn has_opaque_part(token: &[u8]) -> bool {

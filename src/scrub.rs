@@ -110,16 +110,33 @@ impl Redactor {
     }
 
     pub fn text(&self, text: &str) -> Option<String> {
+        self.scrub_text(None, text)
+    }
+
+    fn scrub_text(&self, key: Option<&str>, text: &str) -> Option<String> {
         if text.len() < MIN_TEXT {
             return None;
         }
         let known = self.known(text);
         let input = known.as_deref().unwrap_or(text);
-        let scrubbed = self.patterns.scrub(input);
-        if scrubbed == input {
-            known
-        } else {
-            Some(scrubbed)
+        let Some(key) = key.filter(|key| is_secret_field_name(key)) else {
+            let scrubbed = self.patterns.scrub(input);
+            return if scrubbed == input {
+                known
+            } else {
+                Some(scrubbed)
+            };
+        };
+        // The value is only a secret through its name, so a JSON field
+        // holding it is the shape the keyed patterns know.
+        let object = serde_json::json!({ key: input });
+        match self.patterns.scrub_json(&object) {
+            serde_json::Value::Object(fields) => match fields.into_iter().next() {
+                Some((_, serde_json::Value::String(out))) if out == input => known,
+                Some((_, serde_json::Value::String(out))) => Some(out),
+                _ => Some(MARKER.to_owned()),
+            },
+            _ => Some(MARKER.to_owned()),
         }
     }
 
@@ -134,20 +151,7 @@ impl Redactor {
     }
 
     fn field(&self, key: Option<&str>, value: &str) -> Option<String> {
-        let scrubbed = self.text(value);
-        let Some(key) = key.filter(|key| is_secret_field_name(key)) else {
-            return scrubbed;
-        };
-        let input = scrubbed.as_deref().unwrap_or(value);
-        let object = serde_json::json!({ key: input });
-        match self.patterns.scrub_json(&object) {
-            serde_json::Value::Object(fields) => match fields.into_iter().next() {
-                Some((_, serde_json::Value::String(out))) if out == input => scrubbed,
-                Some((_, serde_json::Value::String(out))) => Some(out),
-                _ => Some(MARKER.to_owned()),
-            },
-            _ => Some(MARKER.to_owned()),
-        }
+        self.scrub_text(key, value)
     }
 
     pub fn bytes(&self, body: &[u8]) -> Option<Bytes> {
@@ -574,6 +578,32 @@ mod tests {
                 out.contains(MARKER) && !out.contains(secret),
                 "{text}: {out}"
             );
+        }
+    }
+
+    #[test]
+    fn typed_key_constants_need_a_whole_word_before_key() {
+        let redactor = redactor(&[]);
+        for text in [
+            r#"const API_KEY: &str = "zq81kkq02mvn";"#,
+            r#"const SECRET_KEY: &str = "zq81kkq02mvn";"#,
+            r#"const PRIVATE_KEY: &str = "zq81kkq02mvn";"#,
+            r#"const ACCESS_KEY: &str = "zq81kkq02mvn";"#,
+            r#"const AUTH_KEY: &str = "zq81kkq02mvn";"#,
+            r#"api_key = "zq81kkq02mvn""#,
+            r#"api-key == "zq81kkq02mvn""#,
+            r#"const apiKey: &str = "zq81kkq02mvn";"#,
+        ] {
+            let out = redactor.text(text).unwrap_or_default();
+            assert!(out.contains(MARKER), "{text}: {out}");
+        }
+        // A key that is not a credential keeps its value.
+        for text in [
+            r#"const monkey: &str = "zq81kkq02mvn";"#,
+            r#"selector_key: &str = "zq81kkq02mvn""#,
+            r#"turkey: &str = "zq81kkq02mvn""#,
+        ] {
+            assert_eq!(redactor.text(text), None, "{text}");
         }
     }
 
