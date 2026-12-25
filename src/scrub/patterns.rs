@@ -1,6 +1,7 @@
 //! Credential formats that the `scrubber` crate does not know, and the
 //! prefixes that tell the streaming scrubber to hold a word back early.
 
+use super::span::opens_word;
 use scrubber::RegexPattern;
 use std::sync::Arc;
 
@@ -46,7 +47,7 @@ const SIGNED: &str = concat!(
     "|[?&;]sig=",
     "|X-(?:Amz|Goog)-(?:Signature|Security-Token)=",
     "|hooks\\.slack\\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/",
-    "|discord(?:app)?\\.com/api/webhooks/[0-9]+/",
+    "|discord(?:app)?\\.com/api/webhooks/[^/\\s]{1,40}/",
     ")([A-Za-z0-9%+/=_.-]{20,})",
 );
 
@@ -99,7 +100,8 @@ pub(super) fn extra() -> [RegexPattern; 5] {
                         .take(11)
                         .take_while(|b| b.is_ascii_digit())
                         .count();
-                    (8..=10).contains(&digits)
+                    // The number may be gone already, masked as personal data.
+                    (8..=10).contains(&digits) || hay[..m.start()].ends_with(b"*")
                 })
             }))
             .testable("123456789:AAEXAMPLE0NOT0A0REAL0TOKEN00000000"),
@@ -107,9 +109,7 @@ pub(super) fn extra() -> [RegexPattern; 5] {
 }
 
 fn starts_a_word(hay: &[u8], at: usize) -> bool {
-    at.checked_sub(1)
-        .and_then(|before| hay.get(before))
-        .is_none_or(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+    opens_word(hay, at) && !hay[..at].ends_with(b"_") && !hay[..at].ends_with(b"-")
 }
 
 fn has_opaque_part(token: &[u8]) -> bool {
@@ -121,7 +121,11 @@ fn has_opaque_part(token: &[u8]) -> bool {
 }
 
 /// How the recognized tokens start. Case-sensitive.
-pub(super) const PREFIXES: [&str; 83] = [
+pub(super) const PREFIXES: [&str; 87] = [
+    "AA",
+    "AC",
+    "AP",
+    "SK",
     "sk-",
     "sk-proj-",
     "sk-svcacct-",
@@ -209,7 +213,7 @@ pub(super) const PREFIXES: [&str; 83] = [
 
 /// The ones of [`PREFIXES`] that ordinary names and words start with too, such
 /// as `hf_hub_download`. What follows has to look random as well.
-pub(super) const WORDLIKE: [&str; 19] = [
-    "sk-", "ASIA", "AAAA", "6L", "eyA", "ewo", "ew0", "key-", "xox", "xapp-", "hvs.", "hvb.",
-    "hvr.", "npm_", "pypi-", "hf_", "api_org_", "SG.", "dapi",
+pub(super) const WORDLIKE: [&str; 23] = [
+    "AA", "AC", "AP", "SK", "sk-", "ASIA", "AAAA", "6L", "eyA", "ewo", "ew0", "key-", "xox",
+    "xapp-", "hvs.", "hvb.", "hvr.", "npm_", "pypi-", "hf_", "api_org_", "SG.", "dapi",
 ];
