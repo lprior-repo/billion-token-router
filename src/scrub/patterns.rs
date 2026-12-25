@@ -54,11 +54,18 @@ const SIGNED: &str = concat!(
 /// in front of it.
 const TELEGRAM: &str = "(?-i):AA[A-Za-z0-9_-]{33}";
 
+/// A constant with a type between its name and its value, as in
+/// `const API_KEY: &str = "..."`. Without digits it more likely names a header.
+const TYPED: &str = concat!(
+    r"(?:token|secret|passw(?:or)?d|passphrase|(?:api|access|private|secret|auth)[_-]?key)",
+    r#"\s*:\s*&?(?:'static\s+)?str(?:ing)?\s*=\s*["'`]([^\s"'`]{8,})["'`]"#,
+);
+
 /// Built-in patterns that [`TOKENS`] covers in one pass with the others. On its
 /// own this one took a seventh of the time of a whole scan.
 pub(super) const REPLACED: &str = "GitlabToken";
 
-pub(super) fn extra() -> [RegexPattern; 4] {
+pub(super) fn extra() -> [RegexPattern; 5] {
     [
         RegexPattern::new("ProviderToken", TOKENS)
             .guard(Arc::new(|hay, caps| {
@@ -74,6 +81,15 @@ pub(super) fn extra() -> [RegexPattern; 4] {
         RegexPattern::new("SignedUrl", SIGNED)
             .redact_group(1)
             .testable("&sig=EXAMPLE0NOT0A0REAL0SIGNATURE"),
+        RegexPattern::new("TypedConstant", TYPED)
+            .redact_group(1)
+            .guard(Arc::new(|_, caps| {
+                caps.get(1).is_some_and(|value| {
+                    let digits = value.as_bytes().iter().filter(|b| b.is_ascii_digit());
+                    digits.count() >= 2
+                })
+            }))
+            .testable(r#"API_KEY: &str = "EXAMPLE00""#),
         RegexPattern::new("TelegramBotToken", TELEGRAM)
             .guard(Arc::new(|hay, caps| {
                 caps.get(0).is_some_and(|m| {

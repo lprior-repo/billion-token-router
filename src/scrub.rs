@@ -1,6 +1,7 @@
 mod credentials;
 mod json;
 mod patterns;
+mod source_code;
 mod span;
 mod stream;
 
@@ -62,10 +63,13 @@ impl Redactor {
         policy: Policy,
         vars: impl IntoIterator<Item = (String, String)>,
     ) -> anyhow::Result<Self> {
+        let built_in = scrubber::patterns::NAMES
+            .iter()
+            .filter(|name| **name != patterns::REPLACED && !source_code::REPLACED.contains(name));
         let builder = patterns::extra()
             .into_iter()
-            .fold(Scrubber::builder().with_defaults(), |b, p| b.pattern(p))
-            .exclude(patterns::REPLACED);
+            .chain(source_code::narrowed())
+            .fold(Scrubber::builder().only(built_in), |b, p| b.pattern(p));
         Self::build(builder, policy, vars)
     }
 
@@ -501,6 +505,67 @@ mod tests {
             "10:AAPL 2026-12-25T00:17:26 at 1//0",
         ] {
             assert_eq!(redactor.text(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn source_code_about_tokens_is_kept() {
+        let redactor = redactor(&[]);
+        for text in [
+            "pub frag_token: __u32,",
+            "pub const IORING_MSG_RING_FLAGS_PASS: u32 = 2;",
+            "const UNPARK_TOKEN: UnparkToken = UnparkToken(0);",
+            "fn contains_token(&self, token: C) -> bool {",
+            "paren_token: parenthesized!(content in input),",
+            "colon_token: input.parse()?,",
+            "let eq_token: Token![=] = input.parse()?;",
+            "uint32_t token = next_id(ctx);",
+            "token = tokens[i];",
+            "secret: &'a [u8], token: [u8; 32], jwt: Option<Jwt>",
+            "client(token=self.token, password=config.password)",
+            "password = getpass.getpass()",
+            "let api_key = std::env::var(\"X_KEY\")?;",
+            "token = parser.next()",
+            "const apiKey = process.env.OPENAI_KEY;",
+            "NL80211_ATTR_SAE_PASSWORD = 277,",
+            "const NEED_PASSWORD: NTSTATUS = 0xC00002DF;",
+            "const OPTION_PASSWORD: u32 = 4097u32;",
+            "lpPassword: LPCWSTR,",
+            "pub pPassword: ::windows_sys::core::PWSTR,",
+            "pub Password: *mut u16,",
+            "println!(\"token={:?} {token:?}\");",
+            "($token:ident, $typ:ident) => {",
+            "DATABASE_URL: postgres://postgres:password@localhost:5432/todos",
+            "DATABASE_URL: postgres://todos:todos@localhost:5432/todos",
+        ] {
+            assert_eq!(redactor.text(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn credentials_assigned_in_text_are_redacted() {
+        let redactor = redactor(&[]);
+        for (text, secret) in [
+            ("password: hunter2", "hunter2"),
+            ("password: correcthorse", "correcthorse"),
+            ("PASSWORD=opensesame", "opensesame"),
+            ("export API_TOKEN=zq81kkq02mvn", "zq81kkq02mvn"),
+            ("token = \"plainwords\"", "plainwords"),
+            ("token: zq81kkq02mvn7", "zq81kkq02mvn7"),
+            ("secret: 0f1e2d3c4b5a69788796a5b4c3d2e1f0", "0f1e2d3c"),
+            ("api_key: abcdefabcdef12abcdefabcdef", "abcdefabcdef12"),
+            ("{\"token\": \"zq81kkq02mvn\"}", "zq81kkq02mvn"),
+            ("?api_key=zq81kkq02mvn&model=glm", "zq81kkq02mvn"),
+            ("postgres://app:hunter2pw@db/x", "hunter2pw"),
+            ("token: 81234567890", "81234567890"),
+            ("password = 90210", "90210"),
+            ("const API_KEY: &str = \"zq81kkq02mvn\";", "zq81kkq02mvn"),
+        ] {
+            let out = redactor.text(text).unwrap_or_default();
+            assert!(
+                out.contains(MARKER) && !out.contains(secret),
+                "{text}: {out}"
+            );
         }
     }
 

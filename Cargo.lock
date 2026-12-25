@@ -242,6 +242,7 @@ dependencies = [
  "notify-rust",
  "parking_lot",
  "prometheus-client",
+ "regex",
  "reqwest",
  "scrubber",
  "serde",
