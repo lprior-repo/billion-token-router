@@ -88,6 +88,8 @@ struct Channel {
     /// What may still come of a known literal that was redacted early, once
     /// for each of its spellings.
     literal_rests: Vec<String>,
+    /// The value that [`Skip::Token`] is about.
+    value: Value,
     finished: bool,
 }
 
@@ -100,10 +102,50 @@ enum Skip {
     PrivateKey,
 }
 
+/// How to tell where a value ends that is redacted before all of it is known.
+#[derive(Clone, Copy, Default)]
+struct Value {
+    quote: Option<u8>,
+    begun: bool,
+}
+
+impl Value {
+    fn at(text: &str, start: usize) -> Self {
+        let before = text.as_bytes()[..start].last().copied();
+        Self {
+            quote: before.filter(|b| b"'\"`".contains(b)),
+            begun: text[start..].bytes().any(|b| b.is_ascii_alphanumeric()),
+        }
+    }
+
+    fn is_over(self, next: u8) -> bool {
+        self.begun
+            && match self.quote {
+                Some(quote) => next == quote || next == b'\\',
+                None => next.is_ascii_whitespace() || b"'\"`,;\\".contains(&next),
+            }
+    }
+
+    /// The length of `text` up to the end of the value, if it is in there.
+    fn len_in(self, text: &str) -> usize {
+        let mut value = Self {
+            begun: false,
+            ..self
+        };
+        text.bytes()
+            .position(|b| {
+                value.begun |= b.is_ascii_alphanumeric();
+                b != b'\\' && value.is_over(b)
+            })
+            .unwrap_or(text.len())
+    }
+}
+
 /// Held text that is taken for the first part of a secret.
 struct Half {
     start: usize,
     skip: Skip,
+    value: Value,
     literal_rests: Vec<String>,
 }
 
@@ -374,6 +416,7 @@ impl Stream {
             skip: Skip::Nothing,
             key_tail: String::new(),
             literal_rests: Vec::new(),
+            value: Value::default(),
             finished: false,
         });
         self.channels.len() - 1
@@ -419,7 +462,7 @@ impl Stream {
     }
 
     fn flush_channel(&mut self, at: usize) {
-        if let Some(half) = self.channels[at].half_a_secret(&self.redactor) {
+        while let Some(half) = self.channels[at].half_a_secret(&self.redactor) {
             self.decide(at, half.start);
             self.drop_continuation(at);
             self.redact_held(at, half);
@@ -432,18 +475,19 @@ impl Stream {
         if channel.held.is_empty() {
             return;
         }
-        // The space or bracket after a number may be the end of it.
-        let len = if half.skip == Skip::Number {
-            channel
+        let len = match half.skip {
+            // The space or bracket after a number may be the end of it.
+            Skip::Number => channel
                 .held
                 .trim_end_matches(|c: char| !c.is_ascii_digit())
-                .len()
-        } else {
-            channel.held.len()
+                .len(),
+            Skip::Token => half.value.len_in(&channel.held),
+            _ => channel.held.len(),
         };
         let text: String = channel.held.drain(..len).collect();
         channel.context.push_str(MARKER);
         channel.skip = half.skip;
+        channel.value = half.value;
         channel.literal_rests = half.literal_rests;
         channel.key_tail = tail(&text, KEY_END_LINE).to_owned();
         let verdict = Verdict {
@@ -642,11 +686,13 @@ impl Channel {
         let half = |start, skip| Half {
             start,
             skip,
+            value: Value::at(&joined, start),
             literal_rests: Vec::new(),
         };
         if let Some(body) = open_key_body(&joined) {
+            let key = half(body, Skip::PrivateKey);
             let start = body.saturating_sub(sent);
-            return (start < self.held.len()).then(|| half(start, Skip::PrivateKey));
+            return (start < self.held.len()).then_some(Half { start, ..key });
         }
         let token = open_token(&joined, 0, &PREFIXES, &WORDLIKE)
             .or_else(|| unfinished_secret(redactor, &joined))
@@ -721,6 +767,7 @@ impl Channel {
                         self.key_tail = tail(&joined[begin..], KEY_END_LINE).to_owned();
                         Skip::PrivateKey
                     } else {
+                        self.value = Value::at(&joined, prefix);
                         Skip::Token
                     };
                 }
@@ -754,11 +801,12 @@ impl Channel {
             Skip::Nothing => 0,
             Skip::Token => {
                 let len = held.bytes().take_while(|b| is_token_byte(*b)).count();
+                self.value.begun |= held[..len].bytes().any(|b| b.is_ascii_alphanumeric());
                 if let Some(next) = held.as_bytes().get(len) {
                     self.skip = Skip::Nothing;
                     // The value is over, so its name says nothing about the
                     // text from here on.
-                    if next.is_ascii_whitespace() || b"'\"`,;\\".contains(next) {
+                    if self.value.is_over(*next) {
                         self.context.clear();
                     }
                 }
@@ -890,6 +938,7 @@ fn unfinished_literal(redactor: &Redactor, text: &str) -> Option<Half> {
     Some(Half {
         start,
         skip: Skip::Literal,
+        value: Value::default(),
         literal_rests: open
             .into_iter()
             .filter(|(at, _)| *at == start)
@@ -1168,6 +1217,51 @@ mod tests {
                 "plain words more words",
                 "split {split}: {text}"
             );
+        }
+    }
+
+    #[test]
+    fn a_secret_that_is_interrupted_for_long_is_redacted_and_its_end_is_found() {
+        let key = "-----BEGIN PRIVATE KEY-----\nabc";
+        for (first, rest, expected) in [
+            ("waan e\u{301} ", "x y", "waan e\u{301} x y"),
+            (
+                "password=Zq81kk",
+                "q02 and more",
+                "password=**redacted** and more",
+            ),
+            (
+                "apiKey: 'Zq81kk",
+                "q02' and more",
+                "apiKey: '**redacted**' and more",
+            ),
+            ("Bearer aB3dE5", "fG7hJ9 and", "Bearer **redacted** and"),
+            ("see extraordi", "narily long", "see extraordinarily long"),
+            (key, "d\n-----END PRIVATE KEY----- and", " and"),
+        ] {
+            let event = |field: &str, text: &str| -> Bytes {
+                let event = serde_json::json!({"choices": [{"index": 0, "delta": {field: text}}]});
+                format!("data: {event}\n\n").into()
+            };
+            let mut stream = Stream::new(Redactor::new(Policy::Secrets, []).unwrap());
+            let mut out = stream.push(&event("content", "e\u{301} ")).to_vec();
+            out.extend_from_slice(&stream.push(&event("content", first)));
+            for _ in 0..200 {
+                out.extend_from_slice(&stream.push(&event("reasoning", "some other words ")));
+            }
+            out.extend_from_slice(&stream.push(&event("content", rest)));
+            out.extend_from_slice(&stream.finish());
+            let said: String = String::from_utf8(out)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|json| {
+                    let event: serde_json::Value = serde_json::from_str(json).unwrap();
+                    Some(event["choices"][0]["delta"]["content"].as_str()?.to_owned())
+                })
+                .collect();
+            assert!(said.ends_with(expected), "{said:?} for {expected:?}");
+            assert!(!said.contains("Zq81") && !said.contains("abc"), "{said:?}");
         }
     }
 

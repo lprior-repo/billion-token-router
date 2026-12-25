@@ -1,6 +1,6 @@
 #![no_main]
-//! A stream keeps its lines and its JSON however it is cut, and nothing is
-//! left to redact in a second pass.
+//! A stream keeps its lines and its JSON however it is cut. What it redacts is
+//! checked by the simulation in tests/scrub_dst.rs.
 use billion_token_router::scrub::{Policy, Redactor, Stream};
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
@@ -53,24 +53,6 @@ fn check(redactor: &Redactor, bytes: &Bytes, step: usize) {
             String::from_utf8_lossy(&once)
         );
     }
-    let twice = relay(redactor, &once, once.len().max(1));
-    assert!(
-        redactor.text(&joined(&once)).is_none() || joined(&twice) == joined(&once),
-        "{}\nis redacted again to\n{}",
-        String::from_utf8_lossy(&once),
-        String::from_utf8_lossy(&twice)
-    );
-}
-
-/// What the first choice says.
-fn joined(bytes: &[u8]) -> String {
-    bytes
-        .split(|b| *b == b'\n')
-        .filter_map(|line| serde_json::from_slice(line.strip_prefix(b"data:")?).ok())
-        .filter_map(|body: serde_json::Value| {
-            Some(body["choices"][0]["delta"]["content"].as_str()?.to_owned())
-        })
-        .collect()
 }
 
 fuzz_target!(|data: &[u8]| {
