@@ -1160,6 +1160,26 @@ mod tests {
     }
 
     #[test]
+    fn separated_numbers_and_cards_are_redacted_at_every_piece_size() {
+        let r = Redactor::new(Policy::SecretsAndPii, []).unwrap();
+        for text in [
+            "Card 4111 1111 1111 1111",
+            "Card 4111-1111-1111-1111",
+            "4111 1111 1111 1111",
+            "call 555-123-4567 now",
+            "call 555 123 4567 now",
+            "ring +44 20 7946 0958 today",
+        ] {
+            for size in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 100] {
+                let out = say(r.clone(), text, size);
+                for leak in ["4111", "555", "7946", "0958", "123-4567"] {
+                    assert!(!out.contains(leak), "size {size} {text}: {leak} in {out}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn clean_events_keep_their_bytes_and_short_words_are_not_delayed() {
         let first = Bytes::from_static(
             b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"x\":1.50}\r\n\r\n",
