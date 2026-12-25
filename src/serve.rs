@@ -51,6 +51,7 @@ use tokio_util::sync::CancellationToken;
 pub const ADDR: &str = "127.0.0.1:11400";
 const MAX_STEPS: usize = MAX_TRIED + 4;
 pub(crate) const UPLOAD_BYTES: usize = 1024 * 1024 * 1024;
+const REDACTED: &str = "x-ai-deals-redacted";
 const RELAY_BUFFER: usize = 8;
 const REQUEST_LIMIT: Duration = Duration::from_secs(19 * 60);
 
@@ -739,6 +740,7 @@ async fn respond<U: Upstream>(
         }
         l.step(lease.hub.at(), Input::Committed { id, seller });
     });
+    let mut redacted = false;
     let body = if up.exchange.tail().is_some() {
         Relay {
             lease,
@@ -755,7 +757,10 @@ async fn respond<U: Upstream>(
         unresolved(id, cloud, usage.as_ref());
         lease.hub.apply(Input::Finished { id, usage });
         match redactor.body(up.head.clone(), ()).await {
-            Ok((scrubbed, ())) => Body::from(scrubbed.unwrap_or(up.head)),
+            Ok((scrubbed, ())) => {
+                redacted = scrubbed.is_some();
+                Body::from(scrubbed.unwrap_or(up.head))
+            }
             Err(_) => return unscrubbed(),
         }
     };
@@ -763,6 +768,9 @@ async fn respond<U: Upstream>(
     let headers = response.headers_mut();
     if let Some(ct) = up.content_type.and_then(|v| redactor.header(v)) {
         headers.insert(header::CONTENT_TYPE, ct);
+    }
+    if redacted {
+        mark_reply(headers);
     }
     for (name, value) in [
         ("x-ai-deals-route", HeaderValue::from_str(&route).ok()),
@@ -774,6 +782,10 @@ async fn respond<U: Upstream>(
         }
     }
     response
+}
+
+fn mark_reply(headers: &mut HeaderMap) {
+    headers.insert(REDACTED, HeaderValue::from_static("response"));
 }
 
 fn unscrubbed() -> Response {
@@ -914,9 +926,13 @@ async fn chat<U: Upstream>(
         ),
     };
     if redacted {
-        response
-            .headers_mut()
-            .insert("x-ai-deals-redacted", HeaderValue::from_static("request"));
+        let headers = response.headers_mut();
+        let sides = if headers.contains_key(REDACTED) {
+            "request, response"
+        } else {
+            "request"
+        };
+        headers.insert(REDACTED, HeaderValue::from_static(sides));
     }
     response
 }
@@ -962,12 +978,16 @@ async fn execute<U: Upstream>(
                         else {
                             return unscrubbed();
                         };
+                        let redacted = scrubbed.is_some();
                         let mut response = (
                             detail.status,
                             [(header::CONTENT_TYPE, "application/json")],
                             scrubbed.unwrap_or(detail.body),
                         )
                             .into_response();
+                        if redacted {
+                            mark_reply(response.headers_mut());
+                        }
                         if detail.throttled {
                             shell.hub.retry_hint(&mut response);
                         }
@@ -1763,6 +1783,38 @@ mod tests {
         let (encoded, body) = calls("gzip").await?;
         assert_eq!(body["error"]["type"], "upstream_error");
         assert_eq!(encoded, plain);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_redacted_header_names_every_changed_side() -> anyhow::Result<()> {
+        const GHP: &str = "ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        async fn reply(body: Bytes) -> Response {
+            let prompt = String::from_utf8_lossy(&body);
+            let answer = if prompt.contains("leak") { GHP } else { "keep" };
+            let status = if prompt.contains("fail") {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::OK
+            };
+            let body = serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": answer}}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 5, "buyer_cost_micro": 2}
+            });
+            (status, axum::Json(body)).into_response()
+        }
+        let router = serve_mock(Router::new().route("/{*path}", post(reply))).await?;
+        for (prompt, expected) in [
+            ("hello".to_owned(), None),
+            (format!("hello {GHP}"), Some("request")),
+            ("leak".to_owned(), Some("response")),
+            (format!("leak {GHP}"), Some("request, response")),
+            (format!("leak fail {GHP}"), Some("request, response")),
+        ] {
+            let reply = ask(router, &prompt).await?;
+            let header = reply.headers().get("x-ai-deals-redacted").cloned();
+            assert_eq!(header, expected.map(HeaderValue::from_static), "{prompt}");
+        }
         Ok(())
     }
 
