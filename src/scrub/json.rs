@@ -44,11 +44,22 @@ const MEDIA: [&str; 25] = [
     "application/pdf",
 ];
 
-/// Where the chat API puts base64 audio without a `data:` prefix, in `data`.
-const RAW_AUDIO: [&[&str]; 3] = [
-    &["messages", "messages", "content", "content", "input_audio"],
-    &["choices", "choices", "message", "audio"],
-    &["choices", "choices", "delta", "audio"],
+/// Where chat APIs put base64 media without a `data:` prefix.
+const RAW_MEDIA: [(&str, &[&str]); 5] = [
+    (
+        "data",
+        &["messages", "messages", "content", "content", "input_audio"],
+    ),
+    ("data", &["choices", "choices", "message", "audio"]),
+    ("data", &["choices", "choices", "delta", "audio"]),
+    (
+        "data",
+        &["messages", "messages", "content", "content", "source"],
+    ),
+    (
+        "file_data",
+        &["messages", "messages", "content", "content", "file"],
+    ),
 ];
 
 pub(super) fn valid(text: &str) -> Option<&str> {
@@ -198,11 +209,15 @@ impl<'a> Walk<'a> {
     }
 
     fn string(&mut self, start: usize, token: &str) {
-        if self.is_routing() || self.skip.iter().any(|s| s.start == start) || self.is_media(token) {
+        if self.is_routing() || self.skip.iter().any(|s| s.start == start) {
+            return;
+        }
+        let value = decode(token);
+        if self.is_media(&value) {
             return;
         }
         let key = self.field_name().filter(|key| !self.is_model_token(key));
-        let clean = self.redactor.field(key, &decode(token));
+        let clean = self.redactor.field(key, &value);
         self.replace(start, token, clean);
     }
 
@@ -242,9 +257,8 @@ impl<'a> Walk<'a> {
         self.open.iter().map(|open| open.key.as_deref())
     }
 
-    fn is_media(&self, token: &str) -> bool {
-        let value = token.trim_matches('"');
-        let payload = media_payload(value).or_else(|| self.is_raw_audio().then_some(value));
+    fn is_media(&self, value: &str) -> bool {
+        let payload = media_payload(value).or_else(|| self.is_raw_media().then_some(value));
         payload.is_some_and(is_long_base64)
             && !self.field_name().is_some_and(is_secret_field_name)
             && !self
@@ -253,11 +267,11 @@ impl<'a> Walk<'a> {
                 .any(|secret| memmem::find(value.as_bytes(), secret.as_bytes()).is_some())
     }
 
-    fn is_raw_audio(&self) -> bool {
-        self.key.as_deref() == Some("data")
-            && RAW_AUDIO
-                .iter()
-                .any(|path| self.path().skip(1).eq(path.iter().copied().map(Some)))
+    fn is_raw_media(&self) -> bool {
+        RAW_MEDIA.iter().any(|(key, path)| {
+            self.key.as_deref() == Some(*key)
+                && self.path().skip(1).eq(path.iter().copied().map(Some))
+        })
     }
 }
 
@@ -377,11 +391,29 @@ mod tests {
     }
 
     #[test]
-    fn raw_audio_is_left_alone_only_in_its_own_place() {
+    fn media_with_escaped_slashes_is_left_alone() {
+        let body = image(format!("data:image/png;base64,{}", payload())).to_string();
+        let escaped = body.replace('/', "\\/");
+        assert_ne!(body, escaped);
+        assert_eq!(redactor().bytes(escaped.as_bytes()), None);
+        let leaking = escaped.replace("Rw0K\"", &format!("Rw0K {GHP}\""));
+        assert_ne!(escaped, leaking);
+        let out = redactor().bytes(leaking.as_bytes()).unwrap();
+        assert!(!String::from_utf8_lossy(&out).contains(GHP));
+    }
+
+    #[test]
+    fn raw_media_is_left_alone_only_in_its_own_place() {
         let data = payload();
         for body in [
             json!({"messages": [{"role": "user", "content": [
                 {"type": "input_audio", "input_audio": {"data": data, "format": "wav"}}
+            ]}]}),
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "file", "file": {"file_data": data, "filename": "a.pdf"}}
+            ]}]}),
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}
             ]}]}),
             json!({"choices": [{"message": {"audio": {"data": data, "transcript": "hi"}}}]}),
             json!({"choices": [{"delta": {"audio": {"data": data}}}]}),
@@ -390,6 +422,8 @@ mod tests {
         }
         for body in [
             json!({"data": data}),
+            json!({"file_data": data}),
+            json!({"messages": [{"content": [{"source": {"file_data": data}}]}]}),
             json!({"messages": [{"content": [{"input": {"data": data}}]}]}),
             json!({"messages": [{"content": [{"input_audio": {"format": data}}]}]}),
             json!({"metadata": {"input_audio": {"data": data}}}),
