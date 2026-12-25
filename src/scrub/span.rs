@@ -30,6 +30,67 @@ pub(super) fn word_start(text: &str) -> usize {
         .map_or(0, |(at, c)| at + c.len_utf8())
 }
 
+/// Whether a token can start at `at`: not inside a word, but right after an
+/// escape such as `\n`, which JSON inside a string leaves in the text.
+fn opens_word(text: &[u8], at: usize) -> bool {
+    match text[..at] {
+        [.., b'\\', b'n' | b'r' | b't'] | [] => true,
+        [.., before] => !before.is_ascii_alphanumeric(),
+    }
+}
+
+/// Whether `word` holds one of `prefixes`, or ends in the first part of one.
+pub(super) fn may_start_token(word: &str, prefixes: &[&str]) -> bool {
+    let word = word.as_bytes();
+    (0..word.len())
+        .filter(|at| opens_word(word, *at))
+        .any(|at| {
+            let rest = &word[at..];
+            prefixes.iter().any(|prefix| {
+                let len = rest.len().min(prefix.len());
+                rest[..len] == prefix.as_bytes()[..len]
+            })
+        })
+}
+
+/// Where a token starts that runs to the end of `text`, not before `from`.
+/// A prefix that is in `wordlike` counts only if the rest looks random.
+pub(super) fn open_token(
+    text: &str,
+    from: usize,
+    prefixes: &[&str],
+    wordlike: &[&str],
+) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let run = bytes
+        .iter()
+        .rev()
+        .take_while(|b| is_token_byte(**b))
+        .count();
+    (from.max(bytes.len() - run)..bytes.len())
+        .filter(|at| opens_word(bytes, *at) && !follows_token_byte(bytes, *at))
+        .find(|at| {
+            prefixes.iter().any(|prefix| {
+                bytes[*at..]
+                    .strip_prefix(prefix.as_bytes())
+                    .is_some_and(|body| {
+                        !body.is_empty() && (!wordlike.contains(prefix) || looks_random(body))
+                    })
+            })
+        })
+}
+
+fn follows_token_byte(text: &[u8], at: usize) -> bool {
+    text[..at]
+        .last()
+        .is_some_and(|b| is_token_byte(*b) && !b.is_ascii_alphabetic() && *b != b'=')
+}
+
+fn looks_random(body: &[u8]) -> bool {
+    body.iter().any(u8::is_ascii_digit)
+        || body.iter().any(u8::is_ascii_uppercase) && body.iter().any(u8::is_ascii_lowercase)
+}
+
 pub(super) fn literal_across(held: &str, literal: &str, end: usize) -> Option<usize> {
     (end.saturating_sub(literal.len().saturating_sub(1))..end).find(|at| {
         let rest = &held.as_bytes()[*at..];
