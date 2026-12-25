@@ -183,3 +183,10 @@ pub(super) const PREFIXES: [&str; 83] = [
     "1//0",
     "GOOG1E",
 ];
+
+/// The ones of [`PREFIXES`] that ordinary names and words start with too, such
+/// as `hf_hub_download`. What follows has to look random as well.
+pub(super) const WORDLIKE: [&str; 19] = [
+    "sk-", "ASIA", "AAAA", "6L", "eyA", "ewo", "ew0", "key-", "xox", "xapp-", "hvs.", "hvb.",
+    "hvr.", "npm_", "pypi-", "hf_", "api_org_", "SG.", "dapi",
+];

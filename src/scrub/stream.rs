@@ -1,9 +1,9 @@
 use super::{
-    Policy, Redactor, json,
-    patterns::PREFIXES,
+    MARKER, Policy, Redactor, json,
+    patterns::{PREFIXES, WORDLIKE},
     span::{
         Edit, KEY_END, changed, ends_inside_key, floor, is_token_byte, literal_across,
-        may_start_token, number_groups_start, splice, whole_chars, word_start,
+        may_start_token, number_groups_start, open_token, splice, whole_chars, word_start,
     },
 };
 use bytes::{Bytes, BytesMut};
@@ -122,7 +122,7 @@ impl Stream {
         self.partial.extend_from_slice(&chunk[start..]);
         if self.overlong || self.partial.len() > MAX_LINE {
             if !self.overlong {
-                self.settle(|_| true);
+                self.flush();
                 self.overlong = true;
             }
             let whole = whole_chars(&self.partial);
@@ -130,7 +130,7 @@ impl Stream {
             self.overlong_part(part);
         }
         if self.queued > MAX_QUEUED && !self.overlong {
-            self.settle(|_| true);
+            self.flush();
         }
         if fresh && self.partial.is_empty() && self.queue.iter().all(Line::is_clean) {
             self.queue.clear();
@@ -241,8 +241,8 @@ impl Stream {
 
     fn follow(&mut self, event: Event<'_>, base: usize, mut line: Line) {
         if self.channels.len() + event.texts.len() > MAX_CHANNELS {
-            self.settle(|_| true);
-            self.channels.clear();
+            self.flush();
+            self.channels.retain(|c| c.skip != Skip::Nothing);
         }
         let mut texts = Vec::with_capacity(event.texts.len());
         for text in event.texts {
@@ -262,7 +262,7 @@ impl Stream {
                 if texts.iter().any(|(c, _)| same_choice(*c))
                     && !texts.iter().any(|(c, _)| *c == at)
                 {
-                    self.decide_all(at);
+                    self.flush_channel(at);
                 }
             }
         }
@@ -315,6 +315,38 @@ impl Stream {
                 self.decide_all(at);
             }
         }
+    }
+
+    /// Decide everything while the answer goes on, so half a key may be held.
+    fn flush(&mut self) {
+        for at in 0..self.channels.len() {
+            self.flush_channel(at);
+        }
+    }
+
+    fn flush_channel(&mut self, at: usize) {
+        if let Some(start) = self.channels[at].half_a_secret(&self.redactor) {
+            self.decide(at, start);
+            self.drop_continuation(at, true);
+            self.redact_held(at);
+        }
+        self.decide_all(at);
+    }
+
+    fn redact_held(&mut self, at: usize) {
+        let channel = &mut self.channels[at];
+        if channel.held.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut channel.held);
+        channel.context.push_str(MARKER);
+        channel.skip = Skip::Token;
+        let verdict = Verdict {
+            cut: 0..text.len(),
+            text,
+            replacement: MARKER.to_owned(),
+        };
+        self.apply(at, &verdict);
     }
 
     fn decide_all(&mut self, at: usize) {
@@ -487,6 +519,22 @@ impl Channel {
             end = start;
         }
         end
+    }
+
+    fn half_a_secret(&self, redactor: &Redactor) -> Option<usize> {
+        if self.skip == Skip::PrivateKey {
+            return None;
+        }
+        let held = self.held.as_str();
+        let sent = self.context.len();
+        let joined = format!("{}{held}", self.context);
+        let token = open_token(&joined, sent, &PREFIXES, &WORDLIKE).map(|at| at - sent);
+        redactor
+            .literals()
+            .filter_map(|literal| literal_across(held, literal, held.len()))
+            .filter(|at| held.len() - at >= HOLD_FROM)
+            .chain(token)
+            .min()
     }
 
     fn forced(&self, redactor: &Redactor) -> usize {
@@ -669,7 +717,6 @@ fn shift(at: &Range<usize>, by: usize) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scrub::MARKER;
     use axum::http::{HeaderMap, HeaderValue};
     use serde_json::{Value, json};
 
@@ -962,6 +1009,95 @@ mod tests {
             expected.extend_from_slice(&tool);
         }
         assert_eq!(received, expected);
+    }
+
+    fn at(choice: usize, delta: &Value) -> Bytes {
+        let body = json!({"choices": [{"index": choice, "delta": delta}]});
+        format!("data: {body}\n\n").into()
+    }
+
+    fn pressures() -> [(&'static str, Vec<Bytes>); 4] {
+        let sibling = event(json!({"reasoning_content": "words "}));
+        let other = at(1, &json!({"content": "words ".repeat(2000)}));
+        let line = Bytes::from(format!(": {}\n", "word ".repeat(MAX_LINE / 5 + 1)));
+        let many =
+            (1..=MAX_CHANNELS).map(|choice| at(choice, &json!({"content": "extraordinarily"})));
+        [
+            ("sibling", vec![sibling; 60]),
+            ("queue", vec![other; MAX_QUEUED / 12_000 + 2]),
+            (
+                "line",
+                vec![line.slice(..line.len() - 1), line.slice(line.len() - 1..)],
+            ),
+            ("channels", many.collect()),
+        ]
+    }
+
+    fn pressed(first: &str, pressure: Vec<Bytes>, second: &str) -> String {
+        let say = |text: &str| event(json!({"content": text}));
+        let events = [say(first)]
+            .into_iter()
+            .chain(pressure)
+            .chain([say(second)]);
+        let text = relay(redactor(), events);
+        text.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|v| v["choices"][0]["index"] == 0)
+            .filter_map(|v| {
+                v["choices"][0]["delta"]["content"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn half_a_key_is_redacted_when_it_cannot_be_held_any_longer() {
+        let halves = [
+            ("ghp_AAAAAAAA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            ("sk-aB3dE5fG7hJ9", "kL2mN4pQ6rS8tU1vW3xY5zA7"),
+            ("opaque-client-", "credential"),
+        ];
+        for (head, tail) in halves {
+            for before in ["", "KEY=", "x \"", "is\\n"] {
+                for (name, pressure) in pressures() {
+                    let out = pressed(&format!("{before}{head}"), pressure, &format!("{tail} ok"));
+                    assert_eq!(out, format!("{before}{MARKER} ok"), "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn words_like_the_start_of_a_key_survive_when_they_cannot_be_held() {
+        for word in [
+            "extraordinarily",
+            "key-value-store",
+            "sk-learn-pipeline",
+            "hf_hub_download",
+            "npm_config_registry",
+            "ASIAN",
+            "xoxoxoxo",
+            "https://key-value.example/",
+            "ghp_",
+        ] {
+            for (name, pressure) in pressures() {
+                assert_eq!(
+                    pressed(word, pressure, " ok"),
+                    format!("{word} ok"),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn half_a_key_at_the_end_of_the_answer_is_kept() {
+        assert_eq!(
+            say(redactor(), "it starts with ghp_AAAAAAAA", 5),
+            "it starts with ghp_AAAAAAAA"
+        );
     }
 
     #[test]

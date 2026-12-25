@@ -53,6 +53,44 @@ pub(super) fn may_start_token(word: &str, prefixes: &[&str]) -> bool {
         })
 }
 
+/// Where a token starts that runs to the end of `text`, not before `from`.
+/// A prefix that is in `wordlike` counts only if the rest looks random.
+pub(super) fn open_token(
+    text: &str,
+    from: usize,
+    prefixes: &[&str],
+    wordlike: &[&str],
+) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let run = bytes
+        .iter()
+        .rev()
+        .take_while(|b| is_token_byte(**b))
+        .count();
+    (from.max(bytes.len() - run)..bytes.len())
+        .filter(|at| opens_word(bytes, *at) && !follows_token_byte(bytes, *at))
+        .find(|at| {
+            prefixes.iter().any(|prefix| {
+                bytes[*at..]
+                    .strip_prefix(prefix.as_bytes())
+                    .is_some_and(|body| {
+                        !body.is_empty() && (!wordlike.contains(prefix) || looks_random(body))
+                    })
+            })
+        })
+}
+
+fn follows_token_byte(text: &[u8], at: usize) -> bool {
+    text[..at]
+        .last()
+        .is_some_and(|b| is_token_byte(*b) && !b.is_ascii_alphabetic() && *b != b'=')
+}
+
+fn looks_random(body: &[u8]) -> bool {
+    body.iter().any(u8::is_ascii_digit)
+        || body.iter().any(u8::is_ascii_uppercase) && body.iter().any(u8::is_ascii_lowercase)
+}
+
 pub(super) fn literal_across(held: &str, literal: &str, end: usize) -> Option<usize> {
     (end.saturating_sub(literal.len().saturating_sub(1))..end).find(|at| {
         let rest = &held.as_bytes()[*at..];
