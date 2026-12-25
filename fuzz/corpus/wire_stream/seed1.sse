@@ -1,4 +1,0 @@
-data: {"choices":[{"delta":{"content":"hi"}}]}
-
-data: {"error":{"code":503,"message":"boom"}}
-
