@@ -1,7 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::{fmt, sync::Arc};
 
-pub const LOCAL_MODEL: &str = "qwen4-35b-a3b";
+/// Model name both local GPU servers accept.
+pub const LOCAL_MODEL: &str = "muse-glimmer-1.5-30b";
+
+/// Model whose published score a cloud model must beat. It is only looked up,
+/// never requested, so it does not follow what the GPUs serve.
+pub const BASELINE_MODEL: &str = "qwen4-35b-a3b";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Invalid {

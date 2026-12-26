@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{FLOOR, FREE_GLM, LUNA, OCTOBER};
-use ai_deals_core::domain::{LOCAL_MODEL, ModelId, Score as DomainScore};
+use ai_deals_core::domain::{BASELINE_MODEL, ModelId, Score as DomainScore};
 
 const AA: &str = "https://artificialanalysis.ai";
 
@@ -67,7 +67,7 @@ impl Benchmarks {
 
     pub fn local_score(&self) -> Result<f64> {
         let baseline = self
-            .measured(LOCAL_MODEL)
+            .measured(BASELINE_MODEL)
             .filter(|s| {
                 s.creator == "Alibaba" && s.name.starts_with("Qwen4 35B A3B ") && s.score > 0.0
             })

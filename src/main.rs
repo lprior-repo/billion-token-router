@@ -4,7 +4,7 @@ mod markets;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use ai_deals_core::domain::LOCAL_MODEL;
+use ai_deals_core::domain::BASELINE_MODEL;
 use anyhow::{Context, Result, bail, ensure};
 use benchmark::slug;
 use billion_token_router::benchmark;
@@ -138,7 +138,7 @@ impl Scan {
             .iter()
             .map(|m| slug(m))
             .chain(scan.quotes.values().map(|q| slug(&q.identity)))
-            .chain([slug(LOCAL_MODEL), slug(LUNA)])
+            .chain([slug(BASELINE_MODEL), slug(LUNA)])
             .chain(TARGETS.iter().map(|m| slug(m)))
             .chain(scan.text.iter().map(|m| slug(m)))
             .collect();
