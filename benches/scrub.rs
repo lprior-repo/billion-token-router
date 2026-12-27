@@ -16,6 +16,12 @@ static REDACTOR: LazyLock<Redactor> = LazyLock::new(|| {
     }
 });
 
+static PERSONAL: LazyLock<Redactor> =
+    LazyLock::new(|| match Redactor::new(Policy::SecretsAndPii, []) {
+        Ok(redactor) => redactor,
+        Err(e) => unreachable!("the built-in patterns compile: {e}"),
+    });
+
 const PROSE: &str = "The quick brown fox reads src/main.rs, then writes a test for it.\n";
 const KEY: &str = "ghp_aB3dE5fG7hJ9kL2mN4pQ6rS8tU1vW3xY5zA7";
 const EVENTS: usize = 1_000;
@@ -23,6 +29,7 @@ const EVENTS: usize = 1_000;
 fn main() {
     // The patterns compile on first use, which is not part of any result.
     let _ = REDACTOR.text(PROSE);
+    let _ = PERSONAL.text(PROSE);
     divan::main();
 }
 
@@ -79,6 +86,10 @@ fn image_4_mb(bencher: Bencher) {
 }
 
 fn relay(bencher: Bencher, words: &[&str]) {
+    relay_with(&REDACTOR, bencher, words);
+}
+
+fn relay_with(redactor: &Redactor, bencher: Bencher, words: &[&str]) {
     let events: Vec<Bytes> = words
         .iter()
         .cycle()
@@ -93,7 +104,7 @@ fn relay(bencher: Bencher, words: &[&str]) {
     bencher
         .counter(divan::counter::ItemsCount::new(EVENTS))
         .bench(|| {
-            let mut stream = Stream::new(REDACTOR.clone());
+            let mut stream = Stream::new(redactor.clone());
             for event in &events {
                 black_box(stream.push(black_box(event)));
             }
@@ -126,4 +137,18 @@ fn stream_1000_events_prose(bencher: Bencher) {
 #[divan::bench]
 fn stream_1000_events_unbroken(bencher: Bencher) {
     relay(bencher, &["QUJD", "RUZH", "SUpL"]);
+}
+
+#[divan::bench]
+fn stream_1000_events_personal_prose(bencher: Bencher) {
+    relay_with(
+        &PERSONAL,
+        bencher,
+        &["The", " quick", " brown", " fox", " reads", " tests", "."],
+    );
+}
+
+#[divan::bench]
+fn stream_1000_events_personal_numbers(bencher: Bencher) {
+    relay_with(&PERSONAL, bencher, &[" 12", " 7", " 2048", " 31", " 5"]);
 }

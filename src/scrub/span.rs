@@ -128,12 +128,15 @@ fn ends_in_phone(text: &str) -> bool {
             .rev()
             .take_while(|c| is_number_char(*c))
             .filter(char::is_ascii_digit)
-            .count()
-            >= 9
+            .nth(8)
+            .is_some()
 }
 
 fn before_extension(text: &str) -> Option<usize> {
     let named = text.trim_end_matches(|c: char| c.is_whitespace() || ".:=".contains(c));
+    if named.ends_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
     let bare = EXTENSIONS
         .iter()
         .find_map(|name| {
