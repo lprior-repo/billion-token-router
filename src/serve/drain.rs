@@ -72,11 +72,11 @@ impl Drain {
 
     fn interrupt(&self) -> bool {
         if self.is_draining() {
-            eprintln!("billion-token-router: second stop signal, terminating active requests");
+            crate::elog!("billion-token-router: second stop signal, terminating active requests");
             return true;
         }
         self.begin();
-        eprintln!(
+        crate::elog!(
             "billion-token-router: draining active requests; new chats receive 503 Retry-After"
         );
         false

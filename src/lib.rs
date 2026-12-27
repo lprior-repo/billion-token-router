@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![deny(clippy::print_stderr)]
 
 pub mod net;
 pub use net::{load, save};
@@ -8,6 +9,7 @@ pub mod benchmark;
 #[path = "markets/heartbeat.rs"]
 pub mod heartbeat;
 pub mod plan;
+pub mod scrub;
 pub mod serve;
 
 use serde::Serialize;

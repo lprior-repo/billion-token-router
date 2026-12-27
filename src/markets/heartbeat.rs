@@ -1,4 +1,5 @@
 use crate::benchmark::{Benchmarks, wanted_targets};
+use crate::elog;
 use crate::{
     TARGETS,
     net::{MAX_PAGE, get},
@@ -132,11 +133,11 @@ pub(crate) async fn with_scores(
     let local = Score::try_from(scores.local_score()?)?;
     let catalog = match get(http, &format!("{base}/api/markets")).await {
         Ok(page) => affordable(&page).unwrap_or_else(|e| {
-            eprintln!("Surplus catalog unreadable: {e:#}");
+            elog!("Surplus catalog unreadable: {e:#}");
             BTreeSet::new()
         }),
         Err(e) => {
-            eprintln!("Surplus catalog unavailable: {e:#}");
+            elog!("Surplus catalog unavailable: {e:#}");
             BTreeSet::new()
         }
     };
@@ -154,7 +155,7 @@ pub(crate) async fn with_scores(
     .await;
     let markets = books
         .into_iter()
-        .filter_map(|(model, r)| r.inspect_err(|e| eprintln!("Skipping {model}: {e:#}")).ok())
+        .filter_map(|(model, r)| r.inspect_err(|e| elog!("Skipping {model}: {e:#}")).ok())
         .collect();
     Ok(Heartbeat::new(at, local, markets))
 }
