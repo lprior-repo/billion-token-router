@@ -132,8 +132,8 @@ fn ends_in_phone(text: &str) -> bool {
             .is_some()
 }
 
-fn before_extension(text: &str) -> Option<usize> {
-    let named = text.trim_end_matches(|c: char| c.is_whitespace() || ".:=".contains(c));
+pub(super) fn before_extension(text: &str) -> Option<usize> {
+    let named = text.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ':' | '='));
     if named.ends_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
@@ -144,7 +144,7 @@ fn before_extension(text: &str) -> Option<usize> {
             named.get(at..)?.eq_ignore_ascii_case(name).then_some(at)
         })
         .map_or(text, |at| &text[..at]);
-    let phone = bare.trim_end_matches(|c: char| c.is_whitespace() || ",;".contains(c));
+    let phone = bare.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';'));
     (phone.len() < text.len() && ends_in_phone(phone)).then_some(phone.len())
 }
 
@@ -160,7 +160,11 @@ pub(super) fn number_groups_start(text: &str, mut end: usize) -> usize {
         let numeric = before.as_bytes()[start..]
             .iter()
             .rev()
-            .take_while(|b| b.is_ascii_digit() || b.is_ascii_uppercase() || b"+-()./".contains(b))
+            .take_while(|b| {
+                b.is_ascii_digit()
+                    || b.is_ascii_uppercase()
+                    || matches!(b, b'+' | b'-' | b'(' | b')' | b'.' | b'/')
+            })
             .count();
         let from = before.len() - numeric;
         let inside_word = before.as_bytes()[start..from]
