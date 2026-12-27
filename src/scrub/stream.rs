@@ -1351,6 +1351,42 @@ mod tests {
     }
 
     #[test]
+    fn numbers_with_an_extension_or_a_letter_behind_read_the_same_streamed() {
+        let r = Redactor::new(Policy::SecretsAndPii, []).unwrap();
+        for number in [
+            "555-123-4567",
+            "555 123 4567",
+            "(555) 123 4567",
+            "+44 20 7946 0958",
+        ] {
+            for behind in [
+                "x",
+                "x89",
+                "a9",
+                " x89",
+                " ext 89",
+                " ext. 89",
+                " Ext: 89",
+                "; extn 89",
+                ", extension 89",
+                " # 89",
+                "#89",
+                " extra 89",
+                " x",
+                " ext",
+                ",",
+                " and 89",
+            ] {
+                let text = format!("call {number}{behind} now");
+                let whole = r.text(&text).unwrap();
+                for size in 1..=text.chars().count() {
+                    assert_eq!(say(r.clone(), &text, size), whole, "size {size}: {text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn numbers_split_by_any_space_or_dash_read_the_same_streamed() {
         let r = Redactor::new(Policy::SecretsAndPii, []).unwrap();
         for gap in [

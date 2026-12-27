@@ -119,8 +119,38 @@ pub(super) fn is_number_char(c: char) -> bool {
     c.is_ascii_digit() || separates_digits(c) || matches!(c, '+' | '(' | ')')
 }
 
+const EXTENSIONS: [&str; 5] = ["extension", "extn", "ext", "x", "#"];
+
+fn ends_in_phone(text: &str) -> bool {
+    text.ends_with(|c: char| c.is_ascii_digit())
+        && text
+            .chars()
+            .rev()
+            .take_while(|c| is_number_char(*c))
+            .filter(char::is_ascii_digit)
+            .count()
+            >= 9
+}
+
+fn before_extension(text: &str) -> Option<usize> {
+    let named = text.trim_end_matches(|c: char| c.is_whitespace() || ".:=".contains(c));
+    let bare = EXTENSIONS
+        .iter()
+        .find_map(|name| {
+            let at = named.len().checked_sub(name.len())?;
+            named.get(at..)?.eq_ignore_ascii_case(name).then_some(at)
+        })
+        .map_or(text, |at| &text[..at]);
+    let phone = bare.trim_end_matches(|c: char| c.is_whitespace() || ",;".contains(c));
+    (phone.len() < text.len() && ends_in_phone(phone)).then_some(phone.len())
+}
+
 pub(super) fn number_groups_start(text: &str, mut end: usize) -> usize {
     loop {
+        if let Some(phone) = before_extension(&text[..end]) {
+            end = phone;
+            continue;
+        }
         let before =
             text[..end].trim_end_matches(|c: char| separates_digits(c) && !matches!(c, '-' | '.'));
         let start = word_start(before);
@@ -136,11 +166,15 @@ pub(super) fn number_groups_start(text: &str, mut end: usize) -> usize {
         if numeric == 0 {
             return end;
         }
-        if inside_word {
-            return start;
-        }
         end = from;
-        if from > start {
+        if from == start || before_extension(&text[..from]).is_some() {
+            continue;
+        }
+        if !inside_word {
+            return end;
+        }
+        end = start;
+        if !text[start..].starts_with(|c: char| c.is_ascii_digit() || c == '(' || c == '+') {
             return end;
         }
     }
