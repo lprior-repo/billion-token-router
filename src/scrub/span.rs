@@ -80,6 +80,18 @@ pub(super) fn open_token(
         })
 }
 
+pub(super) fn open_prefix(text: &str, prefixes: &[&str]) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let longest = prefixes.iter().map(|prefix| prefix.len()).max()?;
+    (bytes.len().saturating_sub(longest)..bytes.len())
+        .filter(|at| opens_word(bytes, *at))
+        .find(|at| {
+            prefixes
+                .iter()
+                .any(|prefix| prefix.as_bytes().starts_with(&bytes[*at..]))
+        })
+}
+
 fn follows_token_byte(text: &[u8], at: usize) -> bool {
     text[..at]
         .last()
@@ -99,14 +111,23 @@ pub(super) fn literal_across(held: &str, literal: &str, end: usize) -> Option<us
     })
 }
 
+pub(super) fn separates_digits(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '-' | '.' | '\u{2010}'..='\u{2013}' | '\u{2212}')
+}
+
+pub(super) fn is_number_char(c: char) -> bool {
+    c.is_ascii_digit() || separates_digits(c) || matches!(c, '+' | '(' | ')')
+}
+
 pub(super) fn number_groups_start(text: &str, mut end: usize) -> usize {
     loop {
-        let before = text[..end].trim_end_matches(' ');
+        let before =
+            text[..end].trim_end_matches(|c: char| separates_digits(c) && !matches!(c, '-' | '.'));
         let start = word_start(before);
         let numeric = before.as_bytes()[start..]
             .iter()
             .rev()
-            .take_while(|b| b.is_ascii_digit() || b.is_ascii_uppercase() || b"+-().".contains(b))
+            .take_while(|b| b.is_ascii_digit() || b.is_ascii_uppercase() || b"+-()./".contains(b))
             .count();
         let from = before.len() - numeric;
         let inside_word = before.as_bytes()[start..from]

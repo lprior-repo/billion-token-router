@@ -2,8 +2,8 @@ use super::{
     MARKER, Policy, Redactor, json,
     patterns::PREFIXES,
     span::{
-        Edit, KEY_BEGIN, changed, ends_inside_key, floor, is_token_byte, key_end, may_start_token,
-        number_groups_start, splice, tail, whole_chars, word_start,
+        Edit, KEY_BEGIN, changed, ends_inside_key, floor, is_number_char, is_token_byte, key_end,
+        may_start_token, number_groups_start, splice, tail, whole_chars, word_start,
     },
     unfinished::{Half, SCHEMES, Skip, Value, common_start, half_a_secret},
 };
@@ -71,6 +71,8 @@ struct Channel {
     /// What may still come of a known literal that was redacted early, once
     /// for each of its spellings.
     literal_rests: Vec<String>,
+    or_number: bool,
+    abroad: bool,
     /// The value that [`Skip::Token`] is about.
     value: Value,
     finished: bool,
@@ -343,6 +345,8 @@ impl Stream {
             skip: Skip::Nothing,
             key_tail: String::new(),
             literal_rests: Vec::new(),
+            or_number: false,
+            abroad: false,
             value: Value::default(),
             finished: false,
         });
@@ -416,6 +420,8 @@ impl Stream {
         channel.skip = half.skip;
         channel.value = half.value;
         channel.literal_rests = half.literal_rests;
+        channel.or_number = half.or_number;
+        channel.abroad = half.abroad;
         channel.key_tail = tail(&text, KEY_END_LINE).to_owned();
         let verdict = Verdict {
             cut: 0..text.len(),
@@ -648,6 +654,7 @@ impl Channel {
                         Skip::PrivateKey
                     } else {
                         self.value = Value::at(&joined, prefix);
+                        self.or_number = false;
                         Skip::Token
                     };
                 }
@@ -685,7 +692,12 @@ impl Channel {
             Skip::Token => {
                 let len = held.bytes().take_while(|b| is_token_byte(*b)).count();
                 self.value.begun |= held[..len].bytes().any(|b| b.is_ascii_alphanumeric());
+                self.or_number &= held[..len].chars().all(is_number_char);
                 if let Some(next) = held.as_bytes().get(len) {
+                    if self.or_number && held[len..].starts_with(is_number_char) {
+                        self.skip = Skip::Number;
+                        return self.continuation().max(len);
+                    }
                     self.skip = Skip::Nothing;
                     // The value is over, so its name says nothing about the
                     // text from here on.
@@ -697,9 +709,8 @@ impl Channel {
             }
             Skip::Number => {
                 let run = held
-                    .bytes()
-                    .take_while(|b| b.is_ascii_digit() || b" +-().".contains(b))
-                    .count();
+                    .find(|c| !(is_number_char(c) || self.abroad && c == '/'))
+                    .unwrap_or(held.len());
                 if run < held.len() {
                     self.skip = Skip::Nothing;
                 }
@@ -711,6 +722,8 @@ impl Channel {
                 let rests = std::mem::take(&mut self.literal_rests);
                 let common = |rest: &String| common_start(rest, held);
                 let len = rests.iter().map(common).max().unwrap_or(0);
+                let done = rests.iter().any(|rest| common(rest) == rest.len());
+                self.or_number &= !done && held[..len].chars().all(is_number_char);
                 if len == held.len() {
                     self.literal_rests = rests
                         .iter()
@@ -720,6 +733,10 @@ impl Channel {
                 }
                 if self.literal_rests.is_empty() {
                     self.skip = Skip::Nothing;
+                    if self.or_number {
+                        self.skip = Skip::Number;
+                        return self.continuation().max(len);
+                    }
                 }
                 len
             }
@@ -1216,6 +1233,143 @@ mod tests {
                 !output.contains(secret),
                 "{first}{rest} leaked in {output:?}"
             );
+        }
+    }
+
+    #[test]
+    fn sibling_pressure_never_releases_a_half_address_or_a_key_that_starts_with_digits() {
+        let r = Redactor::new(Policy::SecretsAndPii, []).unwrap();
+        for (first, rest, leaks, expected) in [
+            (
+                "a 10.41.72",
+                ".93 b",
+                &["10.41", "93"][..],
+                "a **redacted** b",
+            ),
+            ("a 10.41.", "72.93 b", &["10.41", "72"], "a **redacted**. b"),
+            (
+                "AccountKey=4232",
+                "h3bYWqhhmiTRcsynXZ0Ar1TUdfxzoUYOyxJashp b",
+                &["4232", "h3bY"],
+                "AccountKey=**redacted** b",
+            ),
+            (
+                "doc (4111 1111",
+                " 1111 1111 b",
+                &["1111"],
+                "doc (**redacted** b",
+            ),
+            (
+                "a ya29",
+                ".r3B4kWv8pyOS1mwSJgBQH51ABi3sOGR2OfYh5FIx b",
+                &["29", "r3B4"],
+                "a **redacted** b",
+            ),
+            (
+                "x https://discord.com/api/webhooks/123",
+                "456789012345678/83g46HFxItchnwBKrixe5Jp3aDJlaYcYnTVxN1TIMsB1lWYsjneJ b",
+                &["83g4", "g46H"],
+                "x https://discord.com/api/webhooks/**redacted**/**redacted** b",
+            ),
+            (
+                "a +44",
+                "/20 7946 0958 b",
+                &["44", "20", "7946", "0958"],
+                "a +**redacted** b",
+            ),
+            (
+                "a +44 20 7946",
+                " 0958 b",
+                &["44", "20", "7946", "0958"],
+                "a +**redacted** b",
+            ),
+            (
+                "a +49 30 1234 56",
+                " 78 90 b",
+                &["49", "1234", "78"],
+                "a +**redacted** b",
+            ),
+            ("a ya29", "9 555 1234 b", &["29", "555"], "a **redacted** b"),
+            (
+                "a ya29",
+                ".r3B4 555 b",
+                &["29", "r3B4"],
+                "a **redacted** 555 b",
+            ),
+            (
+                concat!("AC", "a7f37f6c99df41bdb0abdc47bcc8e006 "),
+                "b",
+                &["ACa7", "006"],
+                "**redacted** b",
+            ),
+        ] {
+            let mut stream = Stream::new(r.clone());
+            let mut out = stream.push(&event(json!({"content": first}))).to_vec();
+            for _ in 0..400 {
+                out.extend_from_slice(&stream.push(&event(json!({"reasoning_content": "word "}))));
+            }
+            out.extend_from_slice(&stream.push(&event(json!({"content": rest}))));
+            out.extend_from_slice(&stream.finish());
+            let said = joined(
+                std::str::from_utf8(&out).unwrap(),
+                "/choices/0/delta/content",
+            );
+            assert_eq!(said, expected);
+            assert!(leaks.iter().all(|leak| !said.contains(leak)), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn sibling_pressure_tells_a_literal_from_a_number_once_more_is_said() {
+        let r = Redactor::new(
+            Policy::SecretsAndPii,
+            [(
+                "CLIENT_TOKEN".to_owned(),
+                "V414ClVgAzEfoU8VUrBZgk0o".to_owned(),
+            )],
+        )
+        .unwrap();
+        for (first, rest, leak) in [
+            ("a V414", "ClVgAzEfoU8VUrBZgk0o b", "ClVg"),
+            ("a V414", "-555-1234 b", "555"),
+            ("a V41", "4-555-1234 b", "555"),
+        ] {
+            let mut stream = Stream::new(r.clone());
+            let mut out = stream.push(&event(json!({"content": first}))).to_vec();
+            for _ in 0..400 {
+                out.extend_from_slice(&stream.push(&event(json!({"reasoning_content": "word "}))));
+            }
+            out.extend_from_slice(&stream.push(&event(json!({"content": rest}))));
+            out.extend_from_slice(&stream.finish());
+            let said = joined(
+                std::str::from_utf8(&out).unwrap(),
+                "/choices/0/delta/content",
+            );
+            assert!(!said.contains(leak) && !said.contains("41"), "{said:?}");
+            assert!(said.starts_with("a ") && said.ends_with(" b"), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn numbers_split_by_any_space_or_dash_read_the_same_streamed() {
+        let r = Redactor::new(Policy::SecretsAndPii, []).unwrap();
+        for gap in [
+            "\n", "\t", "\r\n", "-\n", "\u{a0}", "\u{2007}", "\u{202f}", "\u{2010}", "\u{2013}",
+            "\u{2212}",
+        ] {
+            for groups in [
+                &["555", "123", "4567"][..],
+                &["(555)", "123-4567"],
+                &["+44", "20", "7946", "0958"],
+                &["+44/20", "7946", "0958"],
+                &["4111", "1111", "1111", "1111"],
+            ] {
+                let text = format!("call {} now", groups.join(gap));
+                let whole = r.text(&text).unwrap();
+                for size in 1..=text.chars().count() {
+                    assert_eq!(say(r.clone(), &text, size), whole, "size {size}: {text:?}");
+                }
+            }
         }
     }
 

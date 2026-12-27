@@ -4,7 +4,10 @@
 use super::{
     MARKER, Policy, Redactor,
     patterns::{PREFIXES, WORDLIKE},
-    span::{ends_inside_key, literal_across, open_key_body, open_token},
+    span::{
+        changed, ends_inside_key, is_number_char, literal_across, open_key_body, open_prefix,
+        open_token, separates_digits,
+    },
 };
 
 pub(super) const SCHEMES: [&str; 2] = ["bearer", "basic"];
@@ -79,6 +82,8 @@ pub(super) struct Half {
     pub(super) skip: Skip,
     pub(super) value: Value,
     pub(super) literal_rests: Vec<String>,
+    pub(super) or_number: bool,
+    pub(super) abroad: bool,
 }
 
 /// The secret that `held` ends in the middle of. It can begin in `context`,
@@ -91,14 +96,27 @@ pub(super) fn half_a_secret(redactor: &Redactor, context: &str, held: &str) -> O
         skip,
         value: Value::at(&joined, start),
         literal_rests: Vec::new(),
+        or_number: false,
+        abroad: joined[..start].ends_with('+'),
     };
     if let Some(body) = open_key_body(&joined) {
         let key = half(body, Skip::PrivateKey);
         let start = body.saturating_sub(sent);
         return (start < held.len()).then_some(Half { start, ..key });
     }
-    let token = open_token(&joined, 0, &PREFIXES, &WORDLIKE)
-        .or_else(|| unfinished_secret(redactor, &joined))
+    let number = (redactor.policy == Policy::SecretsAndPii)
+        .then(|| open_number(redactor, &joined))
+        .flatten()
+        .map(|start| half(start, Skip::Number));
+    let known = open_token(&joined, 0, &PREFIXES, &WORDLIKE)
+        .or_else(|| unfinished_secret(redactor, &joined));
+    let is_known = known.is_some();
+    let token = known
+        .or_else(|| {
+            number
+                .as_ref()
+                .and_then(|_| open_prefix(&joined, &PREFIXES))
+        })
         .map(|start| {
             if ends_inside_key(&joined) {
                 half(start, Skip::PrivateKey)
@@ -106,10 +124,6 @@ pub(super) fn half_a_secret(redactor: &Redactor, context: &str, held: &str) -> O
                 half(start, Skip::Token)
             }
         });
-    let number = (redactor.policy == Policy::SecretsAndPii)
-        .then(|| open_number(redactor, &joined))
-        .flatten()
-        .map(|start| half(start, Skip::Number));
     // By chance a token can end in the first characters of a literal.
     let literal = unfinished_literal(redactor, &joined).filter(|literal| {
         token
@@ -120,15 +134,20 @@ pub(super) fn half_a_secret(redactor: &Redactor, context: &str, held: &str) -> O
     // begin, and the most specific one how it goes on. A number needs no
     // minimum length of its own: `open_number` has already seen it can
     // still become a phone or a card.
+    let has_number = number.is_some();
     let halves: Vec<_> = [literal, token, number]
         .into_iter()
         .flatten()
-        .filter(|half| half.skip == Skip::Number || joined.len() - half.start >= HALF_FROM)
+        .filter(|half| has_number || joined.len() - half.start >= HALF_FROM)
         .collect();
     let start = halves.iter().map(|half| half.start).min()?;
     let half = halves.into_iter().next()?;
     let start = start.saturating_sub(sent);
-    (start < held.len()).then_some(Half { start, ..half })
+    (start < held.len()).then_some(Half {
+        start,
+        or_number: has_number && (half.skip == Skip::Literal || !is_known),
+        ..half
+    })
 }
 
 fn unfinished_literal(redactor: &Redactor, text: &str) -> Option<Half> {
@@ -144,6 +163,8 @@ fn unfinished_literal(redactor: &Redactor, text: &str) -> Option<Half> {
         start,
         skip: Skip::Literal,
         value: Value::default(),
+        or_number: false,
+        abroad: false,
         literal_rests: open
             .into_iter()
             .filter(|(at, _)| *at == start)
@@ -164,12 +185,13 @@ fn unfinished_literal(redactor: &Redactor, text: &str) -> Option<Half> {
 /// engine. Only a flush shows the difference, and then the run is
 /// redacted rather than leaked.
 fn open_number(redactor: &Redactor, text: &str) -> Option<usize> {
-    let run = text
-        .bytes()
-        .rev()
-        .take_while(|b| b.is_ascii_digit() || b" +-().".contains(b))
-        .count();
-    let from = text.len() - run;
+    let wide = text
+        .trim_end_matches(|c| is_number_char(c) || c == '/')
+        .len();
+    let from = text[wide..].rfind('+').map_or_else(
+        || text.trim_end_matches(is_number_char).len(),
+        |at| wide + at,
+    );
     let first = from + text[from..].find(|c: char| c.is_ascii_digit())?;
     let digits: Vec<usize> = text[first..]
         .bytes()
@@ -180,9 +202,12 @@ fn open_number(redactor: &Redactor, text: &str) -> Option<usize> {
     if digits.len() < 2 {
         return None;
     }
-    let mut start = first;
-    while start > 0 && matches!(text.as_bytes()[start - 1], b'(' | b'+') {
-        start -= 1;
+    let abroad = text[..first].ends_with('+');
+    if let Some(clean) = redactor.text(text) {
+        let (prefix, suffix) = changed(text, &clean);
+        if prefix + usize::from(abroad) < first && first < text.len() - suffix {
+            return None;
+        }
     }
     // The digit groups of the run, as lengths.
     let groups: Vec<usize> = text[first..]
@@ -206,10 +231,26 @@ fn open_number(redactor: &Redactor, text: &str) -> Option<usize> {
         [_, _, last] if *last < 4 => completions.push(pad(*last, 4)),
         _ => {}
     }
+    let least: usize = if text[first..].starts_with('1') {
+        11
+    } else {
+        9
+    };
+    if abroad && digits.len() < 15 {
+        completions.push("9".repeat(least.saturating_sub(digits.len()).max(1)));
+    }
+    let dots = text[first..].bytes().filter(|b| *b == b'.').count();
+    let dotted = text[first..]
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'.');
+    if dotted && (1..=3).contains(&dots) {
+        let octet = if text.ends_with('.') { "1" } else { "" };
+        completions.push(format!("{octet}{}", ".1".repeat(3 - dots)));
+    }
     // A separator at the end of the text already opens the next group.
     let joined_ending = |ending: &str| -> String {
-        if text.ends_with(['-', '.', ' ']) {
-            ending.trim_start_matches(['-', '.', ' ']).to_owned()
+        if text.ends_with(separates_digits) {
+            ending.trim_start_matches(separates_digits).to_owned()
         } else {
             ending.to_owned()
         }
@@ -228,10 +269,10 @@ fn open_number(redactor: &Redactor, text: &str) -> Option<usize> {
             let Some(clean) = redactor.text(&joined) else {
                 return false;
             };
-            let (prefix, suffix) = super::span::changed(&joined, &clean);
+            let (prefix, suffix) = changed(&joined, &clean);
             prefix <= first && suffix == 0 && clean != joined
         })
-        .then_some(start)
+        .then_some(first)
 }
 
 /// Digits that take the number in `text` to `total` digits and pass the

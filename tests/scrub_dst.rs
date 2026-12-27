@@ -1351,11 +1351,14 @@ fn check_buffered(
 /// Takes events, pieces and options away for as long as the failure stays.
 fn shrink(plan: &Plan, mut case: Case, class: &str) -> (Case, Failure) {
     let mut runs = 0;
+    let is_whole = |f: &Failure| f.class.starts_with("whole text");
+    let whole_fails = check(plan, &case).iter().any(is_whole);
     let mut try_case = |case: &Case| {
         runs += 1;
         (runs <= MAX_SHRINK_RUNS)
-            .then(|| check(plan, case).into_iter().find(|f| f.class == class))
-            .flatten()
+            .then(|| check(plan, case))
+            .filter(|failures| whole_fails || !failures.iter().any(is_whole))
+            .and_then(|failures| failures.into_iter().find(|f| f.class == class))
     };
     let Some(mut best) = try_case(&case) else {
         let detail = "does not reproduce".to_owned();
