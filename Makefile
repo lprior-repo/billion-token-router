@@ -1,4 +1,4 @@
-.PHONY: all verify install install-macos bench bench-scrub profile dst scrub-dst mutants fuzz baseline baseline-build
+.PHONY: all verify verify-formal install install-macos bench profile dst mutants fuzz baseline baseline-build bench-scrub scrub-dst
 
 all:
 	cargo build --locked --release
@@ -40,3 +40,6 @@ fuzz:
 
 install install-macos:
 	sh scripts/install-unix.sh
+
+verify-formal:
+	verify/check.sh
