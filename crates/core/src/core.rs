@@ -128,6 +128,104 @@ impl Choice<'_> {
     }
 }
 
+// Field-based mirrors of `Core::{usable, available, cloud_choice}` and the
+// helpers they use. `wake`'s sweep borrows `waiting` mutably while choosing,
+// so the choice closure cannot borrow `&self`; these take the disjoint field
+// borrows instead. They must stay in lockstep with the `&self` versions.
+fn usable_fields(cards: &[Card; 2], no_local: bool, now: Millis, req: &Request, g: Gpu) -> bool {
+    !no_local
+        && req.only.is_none()
+        && !matches!(req.lane, Lane::Pinned(pin) if pin != g)
+        && req.gpus & g.bit() == 0
+        && cards[g.index()].down_until <= now
+}
+
+fn available_fields(cards: &[Card; 2], no_local: bool, now: Millis, req: &Request, g: Gpu) -> bool {
+    cards[g.index()].busy < Gpu::SLOTS && usable_fields(cards, no_local, now, req, g)
+}
+
+fn is_ejected_fields(ejected: &BTreeMap<ModelId, Millis>, model: &ModelId, now: Millis) -> bool {
+    ejected.get(model).is_some_and(|&until| now < until)
+}
+
+fn routes_fields<'a>(
+    now: Millis,
+    beat: &'a Option<Heartbeat>,
+    supply: &'a BTreeMap<ModelId, Supply>,
+) -> impl Iterator<Item = (&'a Market, &'a Arc<Route>)> + 'a {
+    beat.iter()
+        .flat_map(move |b| b.routes(now))
+        .filter_map(move |(m, route)| match supply.get(&m.model) {
+            Some(supply) => supply.alternative.as_ref().map(|(m, r)| (m, r)),
+            None => Some((m, route)),
+        })
+}
+
+fn retry_fields<'a>(
+    now: Millis,
+    req: &'a Request,
+    ejected: &'a BTreeMap<ModelId, Millis>,
+    beat: &'a Option<Heartbeat>,
+    supply: &'a BTreeMap<ModelId, Supply>,
+) -> Option<Choice<'a>> {
+    let previous = req.retry_after.as_ref()?;
+    let model = req.models.last()?;
+    if is_ejected_fields(ejected, model, now) {
+        return None;
+    }
+    let (market, route) = routes_fields(now, beat, supply).find(|(m, _)| m.model == *model)?;
+    let preferred = market
+        .sellers
+        .iter()
+        .find(|s| s.id != *previous)
+        .filter(|s| route.ids().next() != Some(&s.id))
+        .map(|s| (market, &s.id));
+    Some(Choice::Cloud(route, preferred))
+}
+
+fn next_route_fields<'a>(
+    now: Millis,
+    req: &Request,
+    ejected: &BTreeMap<ModelId, Millis>,
+    beat: &'a Option<Heartbeat>,
+    supply: &'a BTreeMap<ModelId, Supply>,
+) -> Option<&'a Arc<Route>> {
+    routes_fields(now, beat, supply)
+        .find(|(m, _)| {
+            req.accepts(&m.model)
+                && !req.models.contains(&m.model)
+                && !is_ejected_fields(ejected, &m.model, now)
+        })
+        .map(|(_, route)| route)
+}
+
+fn cloud_choice_fields<'a>(
+    now: Millis,
+    req: &'a Request,
+    sessions: &'a Sessions,
+    ejected: &'a BTreeMap<ModelId, Millis>,
+    beat: &'a Option<Heartbeat>,
+    supply: &'a BTreeMap<ModelId, Supply>,
+) -> Option<Choice<'a>> {
+    if !Core::cloud_allowed(req) {
+        return None;
+    }
+    if let Some(retry) = retry_fields(now, req, ejected, beat, supply) {
+        return Some(retry);
+    }
+    let cached = req.session.as_ref().and_then(|id| sessions.0.peek(id));
+    if let Some((model, seller)) = cached.and_then(|a| a.cloud.as_ref())
+        && req.accepts(model)
+        && !req.models.contains(model)
+        && !is_ejected_fields(ejected, model, now)
+        && let Some((market, route)) = routes_fields(now, beat, supply).find(|(m, _)| m.model == *model)
+    {
+        let preferred = seller.as_ref().filter(|s| route.ids().next() != Some(*s));
+        return Some(Choice::Cloud(route, preferred.map(|s| (market, s))));
+    }
+    next_route_fields(now, req, ejected, beat, supply).map(|route| Choice::Cloud(route, None))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dispatch {
     pub attempt: Attempt,
@@ -902,57 +1000,72 @@ impl Core {
         }
         let mut dead_roots = 0usize;
         while cloud_open > 0 || card_open.iter().any(|&o| o > 0) {
-            let mut free = if cloud_open > 0 { CLOUD } else { 0 };
-            for (i, &open) in card_open.iter().enumerate() {
-                if open > 0 {
-                    free |= Gpu::ALL[i].bit() << 1;
-                }
-            }
-            let (found, dead) = self.waiting.sweep_select(dead_roots, free, |id| {
-                let req = self.requests.get(&id)?;
+            let free = card_open
+                .iter()
+                .enumerate()
+                .fold(if cloud_open > 0 { CLOUD } else { 0 }, |mask, (i, &open)| {
+                    mask | (u8::from(open > 0) << (i + 1))
+                });
+            // Split the borrow: `waiting` goes out mutably while the choice
+            // closure reads the other fields through the field-based helpers.
+            let Self {
+                waiting,
+                requests,
+                sessions,
+                cards,
+                paused_until,
+                cloud_busy,
+                gated,
+                no_local,
+                beat,
+                supply,
+                ejected,
+                cloud_cap: cap,
+                ..
+            } = self;
+            let (found, dead) = waiting.sweep_select(dead_roots, free, |id| {
+                let req = requests.get(&id)?;
                 req.phase.eligible(now)?;
                 match &req.lane {
-                    Lane::Pinned(g) => (card_open[g.index()] > 0 && self.available(now, req, *g))
-                        .then_some(Attempt::Local(*g)),
+                    Lane::Pinned(g) => {
+                        (card_open[g.index()] > 0 && available_fields(cards, *no_local, now, req, *g))
+                            .then_some(Attempt::Local(*g))
+                    }
                     _ => {
                         // Mirrors `next_attempt`'s cloud branch exactly: if a
                         // cloud route exists under the capacity conditions,
                         // gated mode waits for a permit (None) and open mode
                         // dispatches it; with no route, both fall through to
                         // the local scan.
-                        if now >= self.paused_until
-                            && self.cloud_busy < self.cloud_cap()
-                            && let Some(choice) = self.cloud_choice(now, req)
+                        if now >= *paused_until
+                            && *cloud_busy < cap.unwrap_or(MAX_CLOUD)
+                            && let Some(choice) = cloud_choice_fields(now, req, sessions, ejected, beat, supply)
                         {
-                            return if self.gated {
-                                None
-                            } else {
-                                Some(choice.dispatch())
-                            };
+                            return if *gated { None } else { Some(choice.dispatch()) };
                         }
-                        let cached = req.session.as_ref().and_then(|id| self.sessions.0.peek(id));
+                        let cached = req.session.as_ref().and_then(|id| sessions.0.peek(id));
                         if let Some(g) = cached.and_then(|a| a.fallback_gpu)
                             && card_open[g.index()] > 0
-                            && self.usable(now, req, g)
+                            && usable_fields(cards, *no_local, now, req, g)
                         {
                             return Some(Attempt::Local(g));
                         }
                         Gpu::ALL
                             .into_iter()
-                            .find(|&g| card_open[g.index()] > 0 && self.usable(now, req, g))
+                            .find(|&g| card_open[g.index()] > 0 && usable_fields(cards, *no_local, now, req, g))
                             .map(Attempt::Local)
                     }
                 }
             });
             dead_roots = dead;
-            let Some((root, id, index, attempt, cursor, scanned)) = found else {
+            let Some((id, index, attempt)) = found else {
                 break;
             };
             match attempt {
                 Attempt::Local(g) => card_open[g.index()] -= 1,
                 Attempt::Cloud(_) => cloud_open -= 1,
             }
-            self.waiting.sweep_resume(&root, cursor, scanned);
+            let root = self.requests[&id].root.clone();
             self.waiting.sweep_grant(&root, index);
             self.launch(id, attempt, out);
         }
@@ -3065,19 +3178,16 @@ mod tests {
             let (found, dead) =
                 sweep_q.sweep_select(dead_roots, 0xff, |id| eligible(budget, id).then_some(()));
             dead_roots = dead;
-            let Some((root, sid, si, (), cursor, scanned)) = found else {
+            let Some((sid, si, ())) = found else {
                 break;
             };
             grants.push(sid);
-            sweep_q.sweep_resume(&root, cursor, scanned);
-            sweep_q.sweep_grant(&root, si);
+            sweep_q.sweep_grant(&root_of(&sid), si);
             budget = budget_growth(budget);
         }
         let mut reference = Vec::new();
         let mut budget = initial_budget;
-        while let Some((id, i, ())) =
-            reference_q.select(0xff, |id| eligible(budget, id).then_some(()))
-        {
+        while let Some((id, i, ())) = reference_q.select(0xff, |id| eligible(budget, id).then_some(())) {
             reference.push(id);
             reference_q.grant(&root_of(&id), i);
             budget = budget_growth(budget);
@@ -3202,12 +3312,11 @@ mod tests {
         // leak into wake 2 and hide the still-waiting head.
         q.begin_sweep();
         let (found, _) = q.sweep_select(0, 0xff, |id| (id.get() == 202).then_some(()));
-        let Some((root, sid, si, (), cursor, scanned)) = found else {
+        let Some((sid, si, ())) = found else {
             panic!("202 should be selectable");
         };
         assert_eq!(sid.get(), 202);
-        q.sweep_resume(&root, cursor, scanned);
-        q.sweep_grant(&root, si);
+        q.sweep_grant(&root_of(&sid), si);
         assert_eq!(
             { q.iter().map(|id| id.get()).collect::<Vec<_>>() },
             [101, 102, 201]
@@ -3219,12 +3328,11 @@ mod tests {
         loop {
             let (found, updated_dead) = q.sweep_select(dead, 0xff, |_| Some(()));
             dead = updated_dead;
-            let Some((root, sid, si, (), cursor, scanned)) = found else {
+            let Some((sid, si, ())) = found else {
                 break;
             };
             next.push(sid.get());
-            q.sweep_resume(&root, cursor, scanned);
-            q.sweep_grant(&root, si);
+            q.sweep_grant(&root_of(&sid), si);
         }
         assert_eq!(next, [101, 201, 102]);
         assert!(q.iter().next().is_none());
