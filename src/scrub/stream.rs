@@ -50,10 +50,13 @@ struct Line {
     raw: Bytes,
     edits: Vec<Edit>,
     fragments: Vec<Fragment>,
-    logprobs: Vec<Range<usize>>,
+    /// The token probabilities of each choice in the line.
+    logprobs: Vec<(u64, Range<usize>)>,
 }
 
 struct Fragment {
+    /// The choice that the text belongs to.
+    choice: u64,
     span: Range<usize>,
     json: bool,
     undecided: usize,
@@ -87,7 +90,7 @@ struct Verdict {
 #[derive(Default)]
 struct Event<'a> {
     texts: Vec<Text<'a>>,
-    logprobs: Vec<Range<usize>>,
+    logprobs: Vec<(u64, Range<usize>)>,
     finished: Vec<u64>,
 }
 
@@ -218,7 +221,7 @@ impl Stream {
         }
         let text = String::from_utf8_lossy(&raw).into_owned();
         let channel = self.channel((RAW, String::new()));
-        let fragment = Fragment::new(0..raw.len(), false, text.len());
+        let fragment = Fragment::new(RAW, 0..raw.len(), false, text.len());
         let mut line = Line::plain(raw);
         self.follow_fragment(channel, &mut line, fragment);
         self.enqueue(line);
@@ -279,12 +282,17 @@ impl Stream {
         self.make_room(&event.texts);
         let mut texts = Vec::with_capacity(event.texts.len());
         for text in event.texts {
+            let choice = text.channel.0;
             let channel = self.channel(text.channel);
-            let fragment = Fragment::new(shift(&text.span, base), true, text.value.len());
+            let fragment = Fragment::new(choice, shift(&text.span, base), true, text.value.len());
             self.follow_fragment(channel, &mut line, fragment);
             texts.push((channel, text.value));
         }
-        line.logprobs = event.logprobs.iter().map(|at| shift(at, base)).collect();
+        line.logprobs = event
+            .logprobs
+            .iter()
+            .map(|(choice, at)| (*choice, shift(at, base)))
+            .collect();
         if self.queued > SIBLING_WAIT {
             for at in 0..self.channels.len() {
                 let same_choice = |c: usize| self.channels[c].id.0 == self.channels[at].id.0;
@@ -513,9 +521,16 @@ impl Line {
 
     fn render(self, out: &mut Vec<u8>) {
         let mut edits = self.edits;
-        if self.fragments.iter().any(|f| f.redacted) {
-            edits.retain(|(at, _)| !self.logprobs.iter().any(|l| l.contains(&at.start)));
-            edits.extend(self.logprobs.into_iter().map(|at| (at, "null".to_owned())));
+        let redacted = |choice| {
+            self.fragments
+                .iter()
+                .any(|f| f.redacted && f.choice == choice)
+        };
+        for (choice, logprobs) in self.logprobs {
+            if redacted(choice) {
+                edits.retain(|(at, _)| !logprobs.contains(&at.start));
+                edits.push((logprobs, "null".to_owned()));
+            }
         }
         for fragment in self.fragments.into_iter().filter(|f| f.redacted) {
             let text = if fragment.json {
@@ -530,8 +545,9 @@ impl Line {
 }
 
 impl Fragment {
-    fn new(span: Range<usize>, json: bool, undecided: usize) -> Self {
+    fn new(choice: u64, span: Range<usize>, json: bool, undecided: usize) -> Self {
         Self {
+            choice,
             span,
             json,
             undecided,
@@ -768,7 +784,7 @@ impl<'a> Event<'a> {
                         "finish_reason" if value != "null" => event.finished.push(index),
                         "logprobs" if value != "null" => {
                             let start = offset(json.as_bytes(), value.as_bytes());
-                            event.logprobs.push(start..start + value.len());
+                            event.logprobs.push((index, start..start + value.len()));
                         }
                         "delta" | "message" | "text" => {
                             event.collect(json, value, index, key.into_owned());
@@ -1821,6 +1837,30 @@ mod tests {
         );
         assert!(events[1]["choices"][0]["logprobs"].is_null(), "{text}");
         assert!(events[2]["choices"][0]["logprobs"].is_null(), "{text}");
+    }
+
+    #[test]
+    fn a_redaction_keeps_the_token_probabilities_of_other_choices() {
+        let choice = |index: u64, text: &str| {
+            let logprobs = json!({"content": [{"token": text, "logprob": -0.5}]});
+            json!({"index": index, "delta": {"content": text}, "logprobs": logprobs})
+        };
+        let with = |first: &str, second: &str| {
+            let choices = [choice(0, first), choice(1, second)];
+            Bytes::from(format!("data: {}\n\n", json!({"choices": choices})))
+        };
+        let (head, tail) = GHP.split_at(20);
+        let text = relay(redactor(), [with(head, "clean "), with(tail, "words ")]);
+        let events = payloads(&text);
+        for (event, word) in events.iter().zip(["clean ", "words "]) {
+            assert!(event["choices"][0]["logprobs"].is_null(), "{text}");
+            assert_eq!(
+                event["choices"][1]["logprobs"]["content"][0]["token"], word,
+                "{text}"
+            );
+        }
+        assert_eq!(events.len(), 2);
+        assert!(!text.contains(head), "{text}");
     }
 
     #[test]
