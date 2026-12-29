@@ -40,7 +40,7 @@ const CONTROLS: [&str; 17] = [
     "stream_options",
     "chat_template_kwargs",
 ];
-const TEMPLATE_CONTROLS: [&str; 3] = ["enable_thinking", "reasoning_effort", "thinking"];
+const TEMPLATE_CONTROLS: [&str; 4] = ["enable_thinking", "reasoning_effort", "thinking", "reasoning"];
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BodyError {

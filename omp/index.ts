@@ -3,6 +3,14 @@ import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 
 const daemon = 'http://127.0.0.1:11400';
 const contextWindow = 131_072;
+// The daemon renders `reasoning_effort` itself and strips every other
+// reasoning encoding. Pin the openai format so pi-ai never emits a bare
+// `reasoning` object for ai-deals (the gateway rejects that option), and
+// omit the switch entirely when reasoning is disabled.
+const compat = {
+  thinkingFormat:'openai', supportsReasoningEffort:true, omitReasoningEffort:false,
+  reasoningDisableMode:'omit',
+};
 const maxTokens = 16_384;
 type Manager = ExtensionContext['sessionManager'];
 const sessions = new Map<string, ExtensionContext>();
@@ -106,7 +114,7 @@ export default async function deals(pi: ExtensionAPI) {
       {id:'auto', name:'Smartest eligible model at most $0.02/M output'},
       ...await localAvailable() ? [{id:'local', name:'Local Qwen (5090, 3090)'}] : [],
     ].map(model => ({
-      ...model, input:['text'], contextWindow, maxTokens,
+      ...model, input:['text'], contextWindow, maxTokens, compat,
       reasoning:true, thinking:{mode:'effort', efforts:[Effort.Medium], defaultLevel:Effort.Medium, requiresEffort:true},
       cost:{input:0, output:0, cacheRead:0, cacheWrite:0},
     })),
@@ -132,7 +140,7 @@ export default async function deals(pi: ExtensionAPI) {
       if (owner) headers['x-ai-deals-root'] = rootId(owner);
       const request = {...options, maxHttpAttempts:1, streamFirstEventTimeoutMs:1_200_000};
       const model: Model<'openai-completions'> = {
-        ...selected, api:'openai-completions', baseUrl:`${daemon}/v1`, headers:{...selected.headers, ...headers},
+        ...selected, compat, api:'openai-completions', baseUrl:`${daemon}/v1`, headers:{...selected.headers, ...headers},
       };
       if (selected.id === 'local') {
         return streamSimple(model, context, {...request, apiKey:'local'});
