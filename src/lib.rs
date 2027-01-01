@@ -24,13 +24,18 @@ pub const MART_OUTPUT_MICRO: u64 = 1_000;
 pub const OCTOBER: &str = "deepseek-v4.1-flash-1017";
 pub const LUNA: &str = "gpt-6-luna";
 pub const SURPLUS: &str = "https://api.surplusintelligence.ai";
+pub const MAX_TARGETS: usize = 128;
 
-pub const TARGETS: [&str; 26] = [
+pub const TARGETS: [&str; 37] = [
     "claude-opus-5.6",
     "claude-fable-5.2",
     "claude-sonnet-5.6",
     "claude-opus-5.5",
+    "claude-haiku-5.5",
     "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-helium",
+    "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.1-pro",
     "gemini-3.1-pro-preview",
@@ -49,9 +54,16 @@ pub const TARGETS: [&str; 26] = [
     "gpt-6.1-sol",
     "gpt-6-sol",
     "gpt-6.1-terra",
+    "grok-4.7",
+    "hy4",
     "kimi-k3.2-flash",
     "kimi-k3.1-pro",
     "minimax-m4",
+    "mistral-5-flash",
+    "mistral-5-nano",
+    "muse-ember-1.1",
+    "qwen4-max",
+    "step-5",
 ];
 
 pub fn beats_local(score: f64, local: f64) -> bool {
@@ -102,4 +114,21 @@ pub fn valid(s: &str) -> bool {
         && s.len() <= 160
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+}
+
+const NON_TEXT_TOKENS: [&str; 7] = [
+    "tts", "image", "video", "audio", "voxtral", "whisper", "embed",
+];
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    !n.is_empty() && h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+pub fn valid_text_model(s: &str) -> bool {
+    valid(s)
+        && !NON_TEXT_TOKENS
+            .iter()
+            .any(|token| contains_ascii_ignore_case(s, token))
 }

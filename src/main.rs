@@ -34,6 +34,9 @@ use std::{
 #[cfg(unix)]
 use std::os::unix::{fs::DirBuilderExt, process::CommandExt};
 
+const LOCK_ATTEMPTS: usize = 240;
+const LOCK_POLL_MS: u64 = 250;
+
 const HOT: [&str; 7] = [
     "deepseek-v4.1-flash-1214",
     "glm-5.4",
@@ -149,9 +152,17 @@ impl Scan {
             .chain(TARGETS.iter().map(|m| slug(m)))
             .chain(scan.text.iter().map(|m| slug(m)))
             .collect();
-        let (bench, changed) =
-            benchmark::lookup(http, cache, keys, &mut scan.snapshot.errors).await?;
+        let (bench, changed) = benchmark::lookup(
+            http,
+            cache,
+            keys,
+            &scan.text,
+            false,
+            &mut scan.snapshot.errors,
+        )
+        .await?;
         let local = bench.local_score()?;
+        bench.validate(Utc::now().timestamp_millis())?;
         let bench = Arc::new(bench);
         if let Some(tx) = updates {
             tx.send_replace(Arc::clone(&bench));
@@ -368,12 +379,7 @@ fn desktop_notify(title: &str, body: &str) -> Result<()> {
     Ok(())
 }
 
-async fn scan_once(
-    http: &Client,
-    dir: &Path,
-    notify: bool,
-    updates: Option<&Updates>,
-) -> Result<Snapshot> {
+async fn acquire_lock(dir: &Path) -> Result<fs::File> {
     let lock = tokio::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -382,15 +388,83 @@ async fn scan_once(
         .await?
         .into_std()
         .await;
-    loop {
+    for _ in 0..LOCK_ATTEMPTS {
         match lock.try_lock() {
-            Ok(()) => break,
+            Ok(()) => return Ok(lock),
             Err(fs::TryLockError::WouldBlock) => {
-                tokio::time::sleep(Duration::from_millis(250)).await
+                tokio::time::sleep(Duration::from_millis(LOCK_POLL_MS)).await
             }
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
         }
     }
+    bail!(
+        "timed out waiting for scan.lock after {}s",
+        (LOCK_ATTEMPTS as u64 * LOCK_POLL_MS) / 1000
+    )
+}
+
+async fn reload_benchmarks(dir: &Path, updates: &Updates) -> Result<(usize, usize)> {
+    let dir = dir.to_owned();
+    let scores = tokio::task::spawn_blocking(move || -> Result<benchmark::Benchmarks> {
+        let mut scores: benchmark::Benchmarks = load(&dir, "benchmarks.json")?;
+        benchmark::backfill(&mut scores);
+        scores.validate(Utc::now().timestamp_millis())?;
+        Ok(scores)
+    })
+    .await??;
+    let targets = scores.targets().len();
+    let scored = scores.scored_count();
+    updates.send_replace(Arc::new(scores));
+    Ok((targets, scored))
+}
+
+async fn refresh_once(http: &Client, dir: &Path) -> Result<()> {
+    let lock = acquire_lock(dir).await?;
+    let surplus_text = match markets::fetch(http, "surplus", SI).await {
+        Ok(list) => list.text,
+        Err(e) => {
+            elog!("Warning: surplus catalog refresh failed: {e:#}");
+            BTreeSet::new()
+        }
+    };
+    let dir = dir.to_owned();
+    let (dir, cache) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let cache: benchmark::Benchmarks = load(&dir, "benchmarks.json")?;
+        Ok((dir, cache))
+    })
+    .await??;
+    let keys: BTreeSet<String> = [slug(BASELINE_MODEL), slug(LUNA)]
+        .into_iter()
+        .chain(TARGETS.iter().map(|m| slug(m)))
+        .chain(surplus_text.iter().map(|m| slug(m)))
+        .collect();
+    let mut errors = Vec::new();
+    let (bench, _) = benchmark::lookup(http, cache, keys, &surplus_text, true, &mut errors).await?;
+    bench.validate(Utc::now().timestamp_millis())?;
+    let local = bench.local_score()?;
+    let scored = bench.scored_count();
+    let targets = bench.targets().len();
+    tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        save(&dir, "benchmarks.json", &bench)
+    })
+    .await??;
+    for warning in errors {
+        elog!("Warning: {warning}");
+    }
+    println!(
+        "Refreshed benchmarks: {scored} scored models, {targets} tracked text targets (local baseline AA {local:.2})"
+    );
+    Ok(())
+}
+
+async fn scan_once(
+    http: &Client,
+    dir: &Path,
+    notify: bool,
+    updates: Option<&Updates>,
+) -> Result<Snapshot> {
+    let lock = acquire_lock(dir).await?;
     let dir = dir.to_owned();
     let (dir, previous, cache) = tokio::task::spawn_blocking(move || -> Result<_> {
         let previous = load(&dir, "notified.json")?;
@@ -415,18 +489,52 @@ async fn scan_once(
     .await?
 }
 
-async fn scan_loop(http: Client, dir: PathBuf, updates: Updates) {
+async fn scan_loop(
+    http: Client,
+    dir: PathBuf,
+    updates: Updates,
+    #[cfg(unix)] mut hup: tokio::signal::unix::Signal,
+) {
     let mut ticks = tokio::time::interval(Duration::from_secs(300));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        ticks.tick().await;
-        match scan_once(&http, &dir, true, Some(&updates)).await {
-            Ok(snapshot) => {
-                for warning in snapshot.errors {
-                    elog!("billion-token-router: scan: {warning}");
+        #[cfg(unix)]
+        tokio::select! {
+            _ = ticks.tick() => {
+                match scan_once(&http, &dir, true, Some(&updates)).await {
+                    Ok(snapshot) => {
+                        for warning in snapshot.errors {
+                            elog!("billion-token-router: scan: {warning}");
+                        }
+                    }
+                    Err(e) => elog!("billion-token-router: scan failed: {e:#}"),
                 }
             }
-            Err(e) => elog!("billion-token-router: scan failed: {e:#}"),
+            sig = hup.recv() => {
+                if sig.is_none() {
+                    continue;
+                }
+                match reload_benchmarks(&dir, &updates).await {
+                    Ok((targets, scored)) => {
+                        elog!("billion-token-router: live-reloaded {targets} tracked targets ({scored} scored models)");
+                    }
+                    Err(e) => {
+                        elog!("billion-token-router: live reload rejected (keeping current routing table): {e:#}");
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            ticks.tick().await;
+            match scan_once(&http, &dir, true, Some(&updates)).await {
+                Ok(snapshot) => {
+                    for warning in snapshot.errors {
+                        elog!("billion-token-router: scan: {warning}");
+                    }
+                }
+                Err(e) => elog!("billion-token-router: scan failed: {e:#}"),
+            }
         }
     }
 }
@@ -457,7 +565,9 @@ fn state_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 fn cli() -> clap::Command {
-    let client_actions = ["route", "metrics", "status", "notify", "check", "use"];
+    let client_actions = [
+        "route", "metrics", "status", "notify", "refresh", "check", "use",
+    ];
     clap::Command::new("billion-token-router")
         .about("Scan live deals (AA ≥ 35, at most $0.02/M output) or run the OMP router")
         .arg(arg!(--serve "Serve the router on 127.0.0.1:11400"))
@@ -469,6 +579,7 @@ fn cli() -> clap::Command {
         .arg(arg!(--metrics "Print live router metrics as JSON (spend in microdollars)"))
         .arg(arg!(--status "Show the last scheduled scan"))
         .arg(arg!(--notify "Update the scan snapshot and notify on new or improved deals"))
+        .arg(arg!(--refresh "Refresh benchmark scores and tracked text-only model list"))
         .arg(arg!(--check <SELECTOR> "Verify live eligibility and OMP registration for PROVIDER/MODEL"))
         .arg(arg!(--"use" <SELECTOR> "Start OMP after checking PROVIDER/MODEL"))
         .group(ArgGroup::new("action").arg("serve").args(client_actions))
@@ -507,14 +618,25 @@ fn run() -> Result<()> {
         return tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?
-            .block_on(serve::run(
-                serve::ADDR,
-                args.get_flag("no-local"),
-                redaction,
-                http.clone(),
-                live,
-                scan_loop(http, dir, updates),
-            ));
+            .block_on(async move {
+                #[cfg(unix)]
+                let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+                serve::run(
+                    serve::ADDR,
+                    args.get_flag("no-local"),
+                    redaction,
+                    http.clone(),
+                    live,
+                    scan_loop(
+                        http,
+                        dir,
+                        updates,
+                        #[cfg(unix)]
+                        hup,
+                    ),
+                )
+                .await
+            });
     }
     let metrics = args.get_flag("metrics");
     if metrics || args.get_flag("route") {
@@ -532,6 +654,10 @@ fn run() -> Result<()> {
         ensure!(!snapshot.checked.is_empty(), "no scheduled scan yet");
         snapshot.display();
         return Ok(());
+    }
+    if args.get_flag("refresh") {
+        let http = client().timeout(PAGE_TIMEOUT).build()?;
+        return runtime()?.block_on(refresh_once(&http, &dir));
     }
     let http = client().timeout(PAGE_TIMEOUT).build()?;
     let snapshot = runtime()?.block_on(scan_once(&http, &dir, args.get_flag("notify"), None))?;
@@ -561,6 +687,8 @@ mod tests {
             vec!["--status", "--redact-pii"],
             vec!["--serve", "--metrics"],
             vec!["--route", "--no-local"],
+            vec!["--refresh", "--no-local"],
+            vec!["--refresh", "--serve"],
             vec!["--use", "provider/model", "--notify"],
             vec!["--check"],
         ] {
@@ -573,6 +701,10 @@ mod tests {
                 "accepted invalid flags: {flags:?}"
             );
         }
+        let refresh = cli()
+            .try_get_matches_from(["billion-token-router", "--refresh"])
+            .unwrap();
+        assert!(refresh.get_flag("refresh"));
         let serve = cli()
             .try_get_matches_from(["billion-token-router", "--no-local", "--serve"])
             .unwrap();
@@ -681,5 +813,99 @@ mod tests {
         assert!(catalog_entry(&catalog, "other").is_ok());
         assert!(catalog_entry(&catalog, "missing").is_err());
         assert!(catalog_entry(&json!({}), "x").is_err());
+    }
+
+    #[tokio::test]
+    async fn live_reload_updates_valid_benchmarks_and_preserves_last_good_on_error() {
+        let dir = env::temp_dir().join(format!("btr-reload-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let now = Utc::now().timestamp_millis() as f64 / 1000.0;
+        let initial: benchmark::Benchmarks = serde_json::from_value(json!({
+            "updated": now - 60.0,
+            "scores": {
+                "qwen4-35b-a3b": {
+                    "score": 23.97,
+                    "effort": "Xhigh",
+                    "name": "Qwen4 35B A3B (Xhigh)",
+                    "creator": "Alibaba"
+                },
+                "mistral-5-0-nano": {
+                    "score": 33.52,
+                    "effort": "Max",
+                    "name": "Mistral 5 Nano (Max)",
+                    "creator": "Mistral"
+                }
+            },
+            "targets": ["mistral-5-nano"]
+        }))
+        .unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(Arc::new(initial));
+
+        // 1. Corrupt file must be rejected without disturbing the live snapshot.
+        fs::write(dir.join("benchmarks.json"), b"{not valid json").unwrap();
+        assert!(reload_benchmarks(&dir, &tx).await.is_err());
+        assert!(rx.borrow().targets().contains("mistral-5-nano"));
+
+        // 2. Stale file must be rejected without disturbing the live snapshot.
+        save(
+            &dir,
+            "benchmarks.json",
+            &json!({
+                "updated": now - 9.0 * 86_400.0,
+                "scores": {
+                    "qwen4-35b-a3b": {
+                        "score": 23.97,
+                        "effort": "Xhigh",
+                        "name": "Qwen4 35B A3B (Xhigh)",
+                        "creator": "Alibaba"
+                    }
+                },
+                "targets": []
+            }),
+        )
+        .unwrap();
+        assert!(reload_benchmarks(&dir, &tx).await.is_err());
+        assert!(rx.borrow().targets().contains("mistral-5-nano"));
+
+        // 3. Valid refreshed file with a newly discovered model live-reloads cleanly.
+        save(
+            &dir,
+            "benchmarks.json",
+            &json!({
+                "updated": now - 1.0,
+                "scores": {
+                    "qwen4-35b-a3b": {
+                        "score": 23.97,
+                        "effort": "Xhigh",
+                        "name": "Qwen4 35B A3B (Xhigh)",
+                        "creator": "Alibaba"
+                    },
+                    "mistral-5-0-nano": {
+                        "score": 33.52,
+                        "effort": "Max",
+                        "name": "Mistral 5 Nano (Max)",
+                        "creator": "Mistral"
+                    },
+                    "gemini-4-hydrogen": {
+                        "score": 50.89,
+                        "effort": "Xhigh",
+                        "name": "Gemini 4 Hydrogen (Xhigh)",
+                        "creator": "Google"
+                    }
+                },
+                "targets": ["mistral-5-nano", "gemini-4-hydrogen"]
+            }),
+        )
+        .unwrap();
+        let (targets, scored) = reload_benchmarks(&dir, &tx).await.unwrap();
+        assert_eq!(targets, 2);
+        assert!(scored >= 3);
+        let live = rx.borrow();
+        assert!(live.targets().contains("gemini-4-hydrogen"));
+        assert!(live.targets().contains("mistral-5-nano"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

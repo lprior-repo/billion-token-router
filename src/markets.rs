@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use bigdecimal::BigDecimal;
-use billion_token_router::{FREE_GLM, MART, MART_INPUT_MICRO, MART_OUTPUT_MICRO, valid};
+use billion_token_router::{
+    FREE_GLM, MART, MART_INPUT_MICRO, MART_OUTPUT_MICRO, valid, valid_text_model,
+};
 use billion_token_router::{
     benchmark::{chunks, table},
     net::get,
@@ -111,7 +113,7 @@ fn fresh(ms: i64, now: i64) -> bool {
 }
 fn surplus(data: &Value, out: &mut Listings) -> Result<()> {
     for row in rows(data, "markets")? {
-        let Some(id) = row["model"].as_str().filter(|s| valid(s)) else {
+        let Some(id) = row["model"].as_str().filter(|s| valid_text_model(s)) else {
             continue;
         };
         if !row["media_unit"].is_null() {

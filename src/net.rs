@@ -3,7 +3,15 @@ use axum::body::{Body, to_bytes};
 use bytes::Bytes;
 use futures_util::Stream;
 use serde::{Serialize, de::DeserializeOwned};
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const SCAN_CONCURRENCY: usize = 5;
 pub const PAGE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -64,9 +72,32 @@ pub fn load<T: DeserializeOwned + Default>(dir: &Path, name: &str) -> Result<T> 
 }
 
 pub fn save(dir: &Path, name: &str, value: &impl Serialize) -> Result<()> {
-    let tmp = dir.join(format!("{name}.new"));
-    fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
-    Ok(fs::rename(tmp, dir.join(name))?)
+    let bytes = serde_json::to_vec_pretty(value)?;
+    ensure!(bytes.len() <= MAX_PAGE, "oversized {name}");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let write_and_sync = || -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    };
+    if let Err(err) = write_and_sync() {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, dir.join(name)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    #[cfg(unix)]
+    if let Ok(parent) = fs::File::open(dir) {
+        let _ = parent.sync_all();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -84,5 +115,27 @@ mod tests {
         assert_eq!(capped(chunks(), 4).await.unwrap(), "abcd");
         let error = capped(chunks(), 3).await.unwrap_err();
         assert!(error.into_inner().is::<http_body_util::LengthLimitError>());
+    }
+
+    #[test]
+    fn save_is_atomic_and_rejects_oversized_payload_without_clobbering_existing() {
+        let dir = std::env::temp_dir().join(format!(
+            "btr-net-save-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        save(&dir, "state.json", &serde_json::json!({"ok": true})).unwrap();
+        let before = fs::read_to_string(dir.join("state.json")).unwrap();
+        let huge = "x".repeat(MAX_PAGE + 1);
+        assert!(save(&dir, "state.json", &huge).is_err());
+        assert_eq!(fs::read_to_string(dir.join("state.json")).unwrap(), before);
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("state.json")]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

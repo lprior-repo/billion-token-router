@@ -7,12 +7,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{FLOOR, FREE_GLM, LUNA, OCTOBER};
+use crate::{FLOOR, FREE_GLM, LUNA, MAX_TARGETS, OCTOBER, TARGETS, valid_text_model};
 use ai_deals_core::domain::{BASELINE_MODEL, ModelId, Score as DomainScore};
+use std::cmp::Reverse;
 
 const AA: &str = "https://artificialanalysis.ai";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Score {
     pub score: f64,
     pub effort: String,
@@ -26,6 +27,8 @@ pub struct Benchmarks {
     scores: BTreeMap<String, Option<Score>>,
     #[serde(default)]
     releases: BTreeSet<String>,
+    #[serde(default)]
+    targets: BTreeSet<String>,
 }
 
 fn leaf(model: &str) -> &str {
@@ -61,6 +64,58 @@ fn normalized(author: &str) -> String {
 impl Benchmarks {
     pub(crate) fn recent(&self, now: i64) -> bool {
         (0.0..=7.0 * 86400.0).contains(&(now as f64 / 1000.0 - self.updated))
+    }
+
+    pub fn targets(&self) -> &BTreeSet<String> {
+        &self.targets
+    }
+
+    pub fn scored_count(&self) -> usize {
+        self.scores.values().filter(|s| s.is_some()).count()
+    }
+
+    pub fn validate(&self, now_ms: i64) -> Result<()> {
+        ensure!(self.recent(now_ms), "stale or future benchmarks");
+        let _ = self.local_score()?;
+        ensure!(self.scored_count() > 0, "empty benchmark scores");
+        ensure!(
+            self.targets.len() <= MAX_TARGETS,
+            "tracked target list exceeds {MAX_TARGETS}"
+        );
+        for model in &self.targets {
+            ensure!(
+                valid_text_model(model) && ModelId::try_from(model.as_str()).is_ok(),
+                "invalid tracked model {model}"
+            );
+            ensure!(
+                self.worker_score(model).is_some(),
+                "unscored tracked model {model}"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn refresh_targets(&mut self, surplus_text: &BTreeSet<String>) -> Result<bool> {
+        let local = DomainScore::try_from(self.local_score()?)?;
+        let pool: BTreeSet<&str> = TARGETS
+            .into_iter()
+            .chain(surplus_text.iter().map(String::as_str))
+            .filter(|id| valid_text_model(id))
+            .collect();
+        let mut ranked = wanted_targets(self, local, pool);
+        ranked.sort_by(|(am, ascore), (bm, bscore)| {
+            Reverse(*ascore)
+                .cmp(&Reverse(*bscore))
+                .then_with(|| am.cmp(bm))
+        });
+        ranked.truncate(MAX_TARGETS);
+        let next: BTreeSet<String> = ranked
+            .into_iter()
+            .map(|(model, _)| model.as_str().to_owned())
+            .collect();
+        let changed = next != self.targets;
+        self.targets = next;
+        Ok(changed)
     }
 
     pub fn qualify(&self, model: &str) -> Option<&Score> {
@@ -359,12 +414,37 @@ fn fallback_ok(now: f64, updated: f64) -> bool {
     now - updated < 7.0 * 86_400.0
 }
 
-fn missing_keys(cache: &Benchmarks, wanted: BTreeSet<String>) -> Vec<String> {
-    wanted
-        .into_iter()
-        .filter(|k| !cache.scores.contains_key(k) && cache.releases.contains(k))
-        .take(32)
-        .collect()
+const MAX_SCAN_MISSING: usize = 32;
+const MAX_REFRESH_MISSING: usize = 128;
+
+fn missing_keys(cache: &Benchmarks, wanted: BTreeSet<String>, cap: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(cap.min(wanted.len()));
+    let mut seen = BTreeSet::new();
+    for target in TARGETS {
+        let key = slug(target);
+        if out.len() == cap {
+            return out;
+        }
+        if wanted.contains(&key)
+            && !cache.scores.contains_key(&key)
+            && cache.releases.contains(&key)
+            && seen.insert(key.clone())
+        {
+            out.push(key);
+        }
+    }
+    for key in wanted {
+        if out.len() == cap {
+            break;
+        }
+        if !cache.scores.contains_key(&key)
+            && cache.releases.contains(&key)
+            && seen.insert(key.clone())
+        {
+            out.push(key);
+        }
+    }
+    out
 }
 
 fn merge_scores(
@@ -405,6 +485,7 @@ async fn refresh(http: &Client, now: f64) -> Result<Benchmarks> {
         updated: now,
         scores,
         releases,
+        targets: BTreeSet::new(),
     })
 }
 
@@ -412,13 +493,18 @@ pub async fn lookup(
     http: &Client,
     mut cache: Benchmarks,
     wanted: BTreeSet<String>,
+    surplus_text: &BTreeSet<String>,
+    force: bool,
     errors: &mut Vec<String>,
 ) -> Result<(Benchmarks, bool)> {
     let now = Utc::now().timestamp_millis() as f64 / 1000.0;
     let mut changed = false;
-    if stale(now, cache.updated) {
+    let previous_scores = cache.scores.clone();
+    let previous_targets = cache.targets.clone();
+    if force || stale(now, cache.updated) {
         match refresh(http, now).await {
-            Ok(fresh) => {
+            Ok(mut fresh) => {
+                fresh.targets = previous_targets;
                 cache = fresh;
                 changed = true;
             }
@@ -428,7 +514,12 @@ pub async fn lookup(
             Err(e) => return Err(e.context("no recent benchmark scores")),
         }
     }
-    let missing = missing_keys(&cache, wanted);
+    let cap = if force {
+        MAX_REFRESH_MISSING
+    } else {
+        MAX_SCAN_MISSING
+    };
+    let missing = missing_keys(&cache, wanted, cap);
     let results = stream::iter(&missing)
         .map(|key| async move {
             let page = get(http, &format!("{AA}/models/{key}")).await?;
@@ -441,7 +532,22 @@ pub async fn lookup(
         .await;
     let (merged, failed) = merge_scores(&mut cache, missing, results);
     changed |= merged;
+    // Preserve any previously known non-null score whose individual AA page was
+    // not refreshed (due to cap or transient fetch failure) so a daily refresh
+    // never drops an active model from the live routing table.
+    for (key, prior) in previous_scores {
+        if let Some(score) = prior
+            && !cache.scores.contains_key(&key)
+        {
+            cache.scores.insert(key, Some(score));
+        }
+    }
     changed |= backfill(&mut cache);
+    if (!surplus_text.is_empty() || cache.targets.is_empty())
+        && let Ok(updated_targets) = cache.refresh_targets(surplus_text)
+    {
+        changed |= updated_targets;
+    }
     errors.extend(failed);
     Ok((cache, changed))
 }
@@ -551,12 +657,26 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        assert_eq!(missing_keys(&b, wanted), vec!["released".to_string()]);
+        assert_eq!(
+            missing_keys(&b, wanted, MAX_SCAN_MISSING),
+            vec!["released".to_string()]
+        );
         let many: BTreeSet<String> = (0..40).map(|i| format!("k{i:02}")).collect();
         for k in &many {
             b.releases.insert(k.clone());
         }
-        assert_eq!(missing_keys(&b, many).len(), 32);
+        assert_eq!(missing_keys(&b, many, MAX_SCAN_MISSING).len(), 32);
+
+        // Seed TARGETS slugs must be prioritized ahead of alphabetically earlier non-targets.
+        b.releases.insert(slug("grok-4.7"));
+        let mut with_target: BTreeSet<String> = (0..40).map(|i| format!("a{i:02}")).collect();
+        for k in &with_target {
+            b.releases.insert(k.clone());
+        }
+        with_target.insert(slug("grok-4.7"));
+        let prioritized = missing_keys(&b, with_target, MAX_SCAN_MISSING);
+        assert_eq!(prioritized.len(), 32);
+        assert_eq!(prioritized[0], slug("grok-4.7"));
     }
 
     #[test]
@@ -718,6 +838,114 @@ mod tests {
         ] {
             assert!(b.qualify(id).is_none());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn targets_are_unique_text_only_and_dynamic_refresh_validates_bounds() -> Result<()> {
+        let unique: BTreeSet<&str> = TARGETS.into_iter().collect();
+        assert_eq!(unique.len(), TARGETS.len(), "duplicate model in TARGETS");
+        for model in TARGETS {
+            assert!(
+                valid_text_model(model),
+                "{model} must be a valid text model"
+            );
+        }
+        for added in [
+            "mistral-5-nano",
+            "mistral-5-flash",
+            "gemini-4-hydrogen",
+            "qwen4-max",
+            "muse-ember-1.1",
+            "step-5",
+            "grok-4.7",
+            "claude-haiku-5.5",
+            "hy4",
+            "gemini-helium",
+            "gemini-4-carbon",
+        ] {
+            assert!(TARGETS.contains(&added), "{added} missing from TARGETS");
+        }
+
+        let now_ms = 1_800_000_000_000_i64;
+        let mut b = Benchmarks {
+            updated: now_ms as f64 / 1000.0 - 60.0,
+            ..Benchmarks::default()
+        };
+        b.scores.insert(
+            slug(BASELINE_MODEL),
+            entry(23.97, "Xhigh", "Qwen4 35B A3B (Xhigh)", "Alibaba"),
+        );
+        b.scores.insert(
+            slug("mistral-5-nano"),
+            entry(33.52, "Max", "Mistral 5 Nano (Max)", "Mistral"),
+        );
+        b.scores.insert(
+            slug("new-frontier-1"),
+            entry(42.0, "Max", "New Frontier 1", "Lab"),
+        );
+        b.scores
+            .insert(slug("weak-model"), entry(20.0, "Max", "Weak Model", "Lab"));
+        b.scores.insert(
+            slug("vision-image-pro"),
+            entry(60.0, "Max", "Vision Image Pro", "Lab"),
+        );
+
+        let surplus_text: BTreeSet<String> = [
+            "mistral-5-nano",
+            "new-frontier-1",
+            "weak-model",
+            "vision-image-pro",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        assert!(b.refresh_targets(&surplus_text)?);
+        assert!(!b.refresh_targets(&surplus_text)?);
+        assert!(b.targets().contains("mistral-5-nano"));
+        assert!(b.targets().contains("new-frontier-1"));
+        assert!(!b.targets().contains("weak-model"));
+        assert!(!b.targets().contains("vision-image-pro"));
+        b.validate(now_ms)?;
+
+        // Reject stale, media, unscored, and oversized target sets.
+        assert!(b.validate(now_ms + 8 * 86_400_000).is_err());
+        let mut bad_media = Benchmarks {
+            updated: b.updated,
+            scores: b.scores.clone(),
+            releases: BTreeSet::new(),
+            targets: BTreeSet::from(["vision-image-pro".to_string()]),
+        };
+        assert!(bad_media.validate(now_ms).is_err());
+        bad_media.targets = BTreeSet::from(["unscored-model".to_string()]);
+        assert!(bad_media.validate(now_ms).is_err());
+
+        // Cap dynamic targets strictly at MAX_TARGETS, keeping highest-scoring models.
+        let mut big = Benchmarks {
+            updated: b.updated,
+            ..Benchmarks::default()
+        };
+        big.scores.insert(
+            slug(BASELINE_MODEL),
+            entry(23.97, "Xhigh", "Qwen4 35B A3B (Xhigh)", "Alibaba"),
+        );
+        let mut many_surplus = BTreeSet::new();
+        for i in 0..(MAX_TARGETS + 20) {
+            let name = format!("model-{i:03}");
+            let score = 25.0 + (i as f64) * 0.25;
+            big.scores
+                .insert(slug(&name), entry(score, "Max", &name, "Lab"));
+            many_surplus.insert(name);
+        }
+        assert!(big.refresh_targets(&many_surplus)?);
+        assert_eq!(big.targets().len(), MAX_TARGETS);
+        assert!(
+            big.targets()
+                .contains(&format!("model-{:03}", MAX_TARGETS + 19))
+        );
+        assert!(!big.targets().contains("model-000"));
+        big.validate(now_ms)?;
         Ok(())
     }
 }

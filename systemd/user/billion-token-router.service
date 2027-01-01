@@ -5,6 +5,7 @@ After=network-online.target
 [Service]
 Type=simple
 ExecStart=%h/.local/bin/billion-token-router --serve --no-local
+ExecReload=/usr/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
 # Allow active streams and queued local work to drain on a planned restart.

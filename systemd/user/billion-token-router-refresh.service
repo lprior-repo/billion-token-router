@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily model and benchmark refresh for Billion Token Router
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/billion-token-router --refresh
+ExecStartPost=-/usr/bin/systemctl --user reload billion-token-router.service
+UMask=0077
+NoNewPrivileges=yes

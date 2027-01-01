@@ -68,7 +68,10 @@ else
     fi
     mv -f "$stage/router" "$bin/billion-token-router"
     install -m 644 systemd/user/billion-token-router.service "$units/"
+    install -m 644 systemd/user/billion-token-router-refresh.service "$units/"
+    install -m 644 systemd/user/billion-token-router-refresh.timer "$units/"
     systemctl --user daemon-reload
     systemctl --user enable billion-token-router.service
     systemctl --user restart billion-token-router.service
+    systemctl --user enable --now billion-token-router-refresh.timer
 fi

@@ -59,7 +59,7 @@ Use `make install SOURCE=1` or `.\scripts\install-windows.ps1 -FromSource` to bu
 
 `--serve` scans at startup and every five minutes. New scores trigger a live market refresh immediately. The router still checks market prices every 30 seconds and rejects scores older than seven days. Public price lists used for alerts receive no prompts.
 
-Use `billion-token-router --status` to read the last saved scan, or `billion-token-router --notify` for a manual scan with native desktop alerts. Upgrades remove the old scheduled scan.
+Use `billion-token-router --status` to read the last saved scan, `billion-token-router --notify` for a manual scan with native desktop alerts, or `billion-token-router --refresh` to force a benchmark and text-only model-list refresh. On Linux, `billion-token-router-refresh.timer` runs `--refresh` once a day and sends `SIGHUP` (`systemctl --user reload billion-token-router.service`) to live-reload validated targets and scores without restarting or interrupting active requests. Upgrades remove the old scheduled scan.
 
 ## Use with OMP
 
