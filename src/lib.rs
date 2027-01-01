@@ -25,12 +25,17 @@ pub const OCTOBER: &str = "deepseek-v4.1-flash-1017";
 pub const LUNA: &str = "gpt-6-luna";
 pub const SURPLUS: &str = "https://api.surplusintelligence.ai";
 
-pub const TARGETS: [&str; 21] = [
+pub const TARGETS: [&str; 26] = [
     "claude-opus-5.6",
     "claude-fable-5.2",
     "claude-sonnet-5.6",
     "claude-opus-5.5",
     "gemini-4-neon",
+    "gemini-3.8-flash",
+    "gemini-3.1-pro",
+    "gemini-3.1-pro-preview",
+    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite",
     "deepseek-v4.1-flash",
     LUNA,
     OCTOBER,

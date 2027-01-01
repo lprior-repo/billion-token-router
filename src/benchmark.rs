@@ -184,9 +184,10 @@ fn singularity_to_aa(singularity: f64) -> f64 {
         / 100.0
 }
 
-/// Surplus catalog models with Singularity Index >= 155.0 whose Artificial Analysis
+/// Surplus catalog models (text-only) with Singularity Index >= 155.0 or
+/// approved Gemini 3 Flash/Pro models whose Artificial Analysis
 /// `intelligenceIndex` is null or omitted. Never overrides a live AA score.
-const SURPLUS_ONLY: [(&str, &str, &str, f64); 33] = [
+const SURPLUS_ONLY: [(&str, &str, &str, f64); 36] = [
     ("gpt-6.2-astra", "GPT-6.2 Astra (Max)", "OpenAI", 171.15),
     ("gpt-6-astra", "GPT-6 Astra (Max)", "OpenAI", 167.86),
     ("gemini-4-argon", "Gemini 4 Argon (Max)", "Google", 167.19),
@@ -261,6 +262,12 @@ const SURPLUS_ONLY: [(&str, &str, &str, f64); 33] = [
         155.37,
     ),
     ("gemini-3.1-pro", "Gemini 3.1 Pro (Max)", "Google", 155.32),
+    (
+        "gemini-3.1-pro-preview",
+        "Gemini 3.1 Pro Preview (Max)",
+        "Google",
+        155.32,
+    ),
     ("hy4-flash", "Tencent Hy4 Flash (Max)", "Tencent", 155.31),
     (
         "ling-3.1-flash",
@@ -269,7 +276,19 @@ const SURPLUS_ONLY: [(&str, &str, &str, f64); 33] = [
         155.25,
     ),
     ("grok-4.5", "Grok 4.5 (Max)", "SpaceXAI", 155.13),
+    (
+        "gemini-3-flash-preview",
+        "Gemini 3 Flash Preview (Max)",
+        "Google",
+        155.10,
+    ),
     ("qwen3.7-max", "Qwen3.7 Max (Max)", "Alibaba", 155.07),
+    (
+        "gemini-3.1-flash-lite",
+        "Gemini 3.1 Flash Lite (Max)",
+        "Google",
+        155.00,
+    ),
 ];
 
 const SUCCEEDED: [(&str, &str, &str, &str); 1] = [(
@@ -477,6 +496,25 @@ mod tests {
             assert!(
                 singularity_to_aa(si) > 24.0,
                 "{model} calibrated score must beat local baseline"
+            );
+            for media in ["tts", "image", "video", "audio"] {
+                assert!(!model.contains(media), "{model} must be text-only");
+            }
+        }
+        for model in [
+            "gemini-3-flash-preview",
+            "gemini-3.1-flash-lite",
+            "gemini-3.1-pro",
+            "gemini-3.1-pro-preview",
+            "gemini-3.8-flash",
+        ] {
+            assert!(
+                wanted_targets(&b, local, [model]).len() == 1,
+                "{model} should be eligible after backfill"
+            );
+            assert!(
+                crate::TARGETS.contains(&model),
+                "{model} should be in TARGETS"
             );
         }
         Ok(())
