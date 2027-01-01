@@ -13,7 +13,7 @@ It serves an OpenAI-compatible API on `http://127.0.0.1:11400/v1`. The model `au
 - **Apple silicon, Intel Mac, Windows x64, and Linux x64** are supported. The router hot path uses the same async Rust implementation across platforms.
 - **Surplus AI only.** Your prompts go nowhere else.
 - **5 cents is a target, not a guarantee.** Surplus picks the seller, limited only by a minimum-discount filter. Input tokens are billed at the seller's own price, which isn't capped. Check your real spend in your Surplus account.
-- A model is used only if its max-effort [Artificial Analysis](https://artificialanalysis.ai) score beats the baseline, a local Qwen model.
+- A model is used only if its max-effort [Artificial Analysis](https://artificialanalysis.ai) score clears 25 and beats the local Qwen baseline. Eligible models within $0.05/M output are ranked by highest AA score per output dollar.
 
 ## Requirements
 

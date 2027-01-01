@@ -67,7 +67,7 @@ pub const TARGETS: [&str; 37] = [
 ];
 
 pub fn beats_local(score: f64, local: f64) -> bool {
-    (20.0..=100.0).contains(&score) && local > 0.0 && score > local
+    score > ai_deals_core::domain::MIN_SCORE.get() && score <= 100.0 && local > 0.0 && score > local
 }
 
 #[derive(Serialize)]

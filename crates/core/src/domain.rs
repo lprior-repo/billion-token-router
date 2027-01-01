@@ -213,9 +213,19 @@ impl Exposure {
 #[serde(into = "u16")]
 pub struct Score(u64);
 
+pub const MIN_SCORE: Score = Score(25.0_f64.to_bits());
+
 impl Score {
     pub const fn tenths(self) -> u16 {
         (f64::from_bits(self.0) * 10.0) as u16
+    }
+
+    pub const fn get(self) -> f64 {
+        f64::from_bits(self.0)
+    }
+
+    pub fn qualifies(self, local: Score) -> bool {
+        self > local && self > MIN_SCORE
     }
 }
 
@@ -407,6 +417,15 @@ mod tests {
         assert_eq!(Score::try_from(-0.0), Score::try_from(0.0));
         assert_eq!(Score::try_from(37.67).unwrap().tenths(), 376);
         assert!(Score::try_from(f64::NAN).is_err() && Score::try_from(100.1).is_err());
+        let local = Score::try_from(23.9).unwrap();
+        assert!(!Score::try_from(24.99).unwrap().qualifies(local));
+        assert!(!Score::try_from(25.0).unwrap().qualifies(local));
+        assert!(Score::try_from(25.01).unwrap().qualifies(local));
+        assert!(
+            !Score::try_from(28.0)
+                .unwrap()
+                .qualifies(Score::try_from(28.0).unwrap())
+        );
         assert_eq!(Tps::measured(598.8, 442_331).map(Tps::tenths), Some(5_988));
         assert_eq!(Tps::measured(73.3, 12), None);
         assert_eq!(

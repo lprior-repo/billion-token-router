@@ -1714,7 +1714,7 @@ mod tests {
     }
 
     #[test]
-    fn failover_walks_highest_aa_models_within_five_cent_cap() {
+    fn failover_walks_value_ranked_models_above_aa_floor_within_five_cent_cap() {
         let mk = |id: &str, score: f64, out: u64| {
             Market::new(
                 ModelId::try_from(id).unwrap(),
@@ -1735,10 +1735,12 @@ mod tests {
                 Score::try_from(23.9).unwrap(),
                 vec![
                     mk("over-cap", 60.0, 50_001),
-                    mk("model-d", 24.9, 7_500),
-                    mk("model-c", 27.8, 50_000),
-                    mk("model-a", 36.7, 45_560),
+                    mk("cheap-dumb", 24.9, 100),
+                    mk("at-floor", 25.0, 100),
+                    mk("model-d", 27.8, 50_000),
+                    mk("model-c", 36.7, 45_560),
                     mk("model-b", 33.5, 20_954),
+                    mk("model-a", 26.92, 100),
                 ],
             )),
         );
@@ -2523,8 +2525,8 @@ mod tests {
                 Score::try_from(23.91).unwrap(),
                 vec![
                     market("claude-fable-5.2", 61.62, price),
-                    market("claude-opus-5.5", 55.13, 20_000),
-                    market("gpt-6-luna", 24.38, 500),
+                    market("claude-opus-5.5", 55.13, 48_000),
+                    market("gpt-6-luna", 24.38, 100),
                 ],
             ))
         };

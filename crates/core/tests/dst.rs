@@ -492,8 +492,8 @@ impl World {
         assert!(l.tried.len() + l.throttles < MAX_TRIED);
         let beat = self.beat.as_ref().expect("cloud without books");
         assert!(
-            route.score > beat.local,
-            "cloud model not smarter than local"
+            route.score.qualifies(beat.local),
+            "cloud model not above AA floor and local"
         );
         let market = beat
             .markets()
@@ -543,10 +543,9 @@ impl World {
             let expected = beat
                 .candidates(self.now)
                 .find(|m| Some(&m.model) == cached)
-                .map(|m| m.score)
-                .or_else(|| beat.candidates(self.now).map(|m| m.score).max())
+                .or_else(|| beat.candidates(self.now).next())
                 .expect("fresh market");
-            assert_eq!(route.score, expected, "wrong session market");
+            assert_eq!(route.model, expected.model, "wrong session market");
         }
         assert!(d.max_tokens.get() <= REPLY);
     }

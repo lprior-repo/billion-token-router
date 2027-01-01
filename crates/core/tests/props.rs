@@ -403,23 +403,23 @@ fn rank_le(a: &Seller, b: &Seller) -> bool {
 }
 
 fn hb_le(a: &Market, b: &Market) -> bool {
-    if a.score != b.score {
-        return a.score > b.score;
-    }
-    let ta = a.sellers.first().and_then(|s| s.tps);
-    let tb = b.sellers.first().and_then(|s| s.tps);
-    match (ta, tb) {
-        (Some(x), Some(y)) if x != y => return x > y,
-        (None, Some(_)) => return false,
-        (Some(_), None) => return true,
-        _ => {}
-    }
-    let ca = a.sellers.iter().map(|s| s.output).min();
-    let cb = b.sellers.iter().map(|s| s.output).min();
-    if ca != cb {
-        return ca <= cb;
-    }
-    a.model <= b.model
+    let ra = a.route(None).unwrap();
+    let rb = b.route(None).unwrap();
+    let (sa, ma) = a.reach(&ra);
+    let (sb, mb) = b.reach(&rb);
+    (
+        std::cmp::Reverse(ai_deals_core::book::ValueRank::of(a.score, ra.output)),
+        std::cmp::Reverse(sa),
+        ra.output,
+        ma,
+        &a.model,
+    ) <= (
+        std::cmp::Reverse(ai_deals_core::book::ValueRank::of(b.score, rb.output)),
+        std::cmp::Reverse(sb),
+        rb.output,
+        mb,
+        &b.model,
+    )
 }
 
 proptest! {
@@ -660,7 +660,7 @@ proptest! {
         let at = Millis::new(BASE);
         let beat = Heartbeat::new(at, local, markets);
         for market in beat.markets() {
-            prop_assert!(market.score > local);
+            prop_assert!(market.score.qualifies(local));
             prop_assert!(!market.sellers.is_empty());
         }
         for window in beat.markets().windows(2) {

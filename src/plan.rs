@@ -333,7 +333,7 @@ pub fn render(s: &Status, at: Millis) -> String {
         let reason = if !s.supply_paused.is_empty() || !s.ejected.is_empty() {
             "all eligible models temporarily paused"
         } else {
-            "nothing smarter than local at or below $0.05/M output"
+            "nothing above AA 25 and smarter than local at or below $0.05/M output"
         };
         let _ = writeln!(out, "Cloud: {reason} → {fallback}");
     }
@@ -453,23 +453,21 @@ fn status_distinguishes_paused_models_from_empty_book() -> anyhow::Result<()> {
         ledger: Ledger::default(),
     };
     let empty_text = render(&base, at);
-    assert!(
-        empty_text
-            .contains("Cloud: nothing smarter than local at or below $0.05/M output → no route")
-    );
+    assert!(empty_text.contains(
+        "Cloud: nothing above AA 25 and smarter than local at or below $0.05/M output → no route"
+    ));
 
     let mut paused = base.clone();
     paused.supply_paused = vec![(ModelId::try_from("glm-5.3-flash")?, Millis::new(110_000))];
     let paused_text = render(&paused, at);
     assert!(paused_text.contains("Cloud: all eligible models temporarily paused → no route"));
-    assert!(!paused_text.contains("nothing smarter than local"));
+    assert!(!paused_text.contains("nothing above AA 25"));
 
     let mut local_empty = base;
     local_empty.no_local = false;
-    assert!(
-        render(&local_empty, at)
-            .contains("Cloud: nothing smarter than local at or below $0.05/M output → GPUs")
-    );
+    assert!(render(&local_empty, at).contains(
+        "Cloud: nothing above AA 25 and smarter than local at or below $0.05/M output → GPUs"
+    ));
     let mut local_paused = paused;
     local_paused.no_local = false;
     assert!(

@@ -408,7 +408,7 @@ pub fn wanted_targets<'a>(
                 DomainScore::try_from(s.score).ok()?,
             ))
         })
-        .filter(|(_, s)| *s > local)
+        .filter(|(_, s)| s.qualifies(local))
         .collect()
 }
 
@@ -609,7 +609,11 @@ mod tests {
         );
         let all_backfilled: Vec<&str> = SURPLUS_ONLY.iter().map(|(m, ..)| *m).collect();
         let eligible = wanted_targets(&b, local, all_backfilled.iter().copied());
-        assert_eq!(eligible.len(), SURPLUS_ONLY.len());
+        let expected_eligible = SURPLUS_ONLY
+            .iter()
+            .filter(|(_, _, _, si)| singularity_to_aa(*si) > ai_deals_core::domain::MIN_SCORE.get())
+            .count();
+        assert_eq!(eligible.len(), expected_eligible);
         for (model, _, _, si) in SURPLUS_ONLY {
             assert!(si >= 155.0, "{model} below 155 Singularity Index floor");
             assert!(
@@ -620,9 +624,9 @@ mod tests {
                 assert!(!model.contains(media), "{model} must be text-only");
             }
         }
+        assert!(wanted_targets(&b, local, ["gemini-3.1-flash-lite"]).is_empty());
         for model in [
             "gemini-3-flash-preview",
-            "gemini-3.1-flash-lite",
             "gemini-3.1-pro",
             "gemini-3.1-pro-preview",
             "gemini-3.8-flash",
@@ -789,6 +793,21 @@ mod tests {
             wanted_targets(&b, local, [opus]),
             vec![(ModelId::try_from(opus)?, DomainScore::try_from(44.2)?)],
             "a catalog model outside the pinned list is still a target"
+        );
+        b.scores
+            .insert(slug("too-dumb"), entry(24.99, "Max", "Too Dumb", "Acme"));
+        b.scores
+            .insert(slug("at-floor"), entry(25.0, "Max", "At Floor", "Acme"));
+        b.scores.insert(
+            slug("clears-floor"),
+            entry(25.01, "Max", "Clears Floor", "Acme"),
+        );
+        assert_eq!(
+            wanted_targets(&b, local, ["too-dumb", "at-floor", "clears-floor"]),
+            vec![(
+                ModelId::try_from("clears-floor")?,
+                DomainScore::try_from(25.01)?
+            )]
         );
         Ok(())
     }

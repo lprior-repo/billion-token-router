@@ -286,14 +286,6 @@ impl Market {
         (0..TTL_MS).contains(&now.since(self.book))
     }
 
-    fn top_speed(&self) -> Option<Tps> {
-        self.sellers.first().and_then(|s| s.tps)
-    }
-
-    fn cheapest(&self) -> Option<Micro> {
-        self.sellers.iter().map(|s| s.output).min()
-    }
-
     pub fn reach(&self, route: &Route) -> (Option<Tps>, Micro) {
         self.sellers
             .iter()
@@ -382,6 +374,23 @@ impl Route {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ValueRank(bool, u64, Score);
+
+impl ValueRank {
+    pub fn of(score: Score, price: Micro) -> Self {
+        if price.get() == 0 {
+            Self(true, score.get().to_bits(), score)
+        } else {
+            Self(
+                false,
+                (score.get() / price.get() as f64).abs().to_bits(),
+                score,
+            )
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Heartbeat {
     pub at: Millis,
@@ -393,37 +402,38 @@ pub struct Heartbeat {
 
 impl Heartbeat {
     pub fn new(at: Millis, local: Score, mut markets: Vec<Market>) -> Self {
-        markets.retain(|m| m.score > local && !m.sellers.is_empty());
-        markets.sort_by(|a, b| {
-            (
-                Reverse(a.score),
-                Reverse(a.top_speed()),
-                a.cheapest(),
-                &a.model,
-            )
-                .cmp(&(
-                    Reverse(b.score),
-                    Reverse(b.top_speed()),
-                    b.cheapest(),
-                    &b.model,
-                ))
-        });
-        // Build the reachable plan once per book, not once per request. Stable
-        // sorting keeps the market order for exact ties among reachable sellers.
-        let mut ready: Vec<_> = markets
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| {
-                let route = m.route(None)?;
-                Some((i, Arc::new(route)))
+        markets.retain(|m| m.score.qualifies(local) && !m.sellers.is_empty());
+        let mut pairs: Vec<(Market, Arc<Route>)> = markets
+            .into_iter()
+            .filter_map(|m| {
+                let route = Arc::new(m.route(None)?);
+                Some((m, route))
             })
             .collect();
-        ready.sort_by_cached_key(|(i, route)| {
-            markets.get(*i).map(|m| {
-                let (speed, price) = m.reach(route);
-                (Reverse(m.score), Reverse(speed), price)
-            })
+        pairs.sort_by(|(am, ar), (bm, br)| {
+            let (a_speed, a_min) = am.reach(ar);
+            let (b_speed, b_min) = bm.reach(br);
+            (
+                Reverse(ValueRank::of(am.score, ar.output)),
+                Reverse(a_speed),
+                ar.output,
+                a_min,
+                &am.model,
+            )
+                .cmp(&(
+                    Reverse(ValueRank::of(bm.score, br.output)),
+                    Reverse(b_speed),
+                    br.output,
+                    b_min,
+                    &bm.model,
+                ))
         });
+        let mut markets = Vec::with_capacity(pairs.len());
+        let mut ready = Vec::with_capacity(pairs.len());
+        for (i, (m, route)) in pairs.into_iter().enumerate() {
+            markets.push(m);
+            ready.push((i, route));
+        }
         Self {
             at,
             local,
@@ -750,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn heartbeat_ranks_intelligence_then_speed_then_price() {
+    fn heartbeat_ranks_value_per_dollar_then_speed_and_enforces_aa_floor() {
         let mk = |id: &str, score: f64, tps: f64, out: u64| {
             let speeds: Speeds = [(seller("s"), Tps::measured(tps, 100).unwrap())].into();
             Market::new(
@@ -767,21 +777,26 @@ mod tests {
             NOW,
             Score::try_from(24.0).unwrap(),
             vec![
-                mk("glm-5.4", 37.2, 70.0, 1),
-                mk("dsk", 37.29, 300.0, 9_000),
-                mk("luna", 24.39, 600.0, 1),
-                mk("qwen-cheap", 37.2, 70.0, 0),
+                mk("glm-5.4", 37.2, 70.0, 10_000),
+                mk("dsk", 37.2, 300.0, 10_000),
+                mk("sub-floor-free", 24.99, 600.0, 0),
+                mk("at-floor-free", 25.0, 600.0, 0),
+                mk("qwen-free", 37.2, 70.0, 0),
+                mk("sol-free", 53.8, 1.0, 0),
                 mk("local-ish", 23.9, 900.0, 0),
-                mk("sol", 53.8, 1.0, 10_000),
+                mk("sol-paid", 53.8, 1.0, 20_000),
             ],
         );
         let order: Vec<_> = beat.candidates(NOW).map(|m| m.model.as_str()).collect();
-        assert_eq!(order, ["sol", "dsk", "qwen-cheap", "glm-5.4", "luna"]);
+        assert_eq!(
+            order,
+            ["sol-free", "qwen-free", "dsk", "glm-5.4", "sol-paid"]
+        );
         assert_eq!(beat.candidates(NOW.after(TTL_MS)).count(), 0);
     }
 
     #[test]
-    fn heartbeat_ranks_highest_aa_within_five_cent_cap() {
+    fn heartbeat_ranks_value_within_five_cent_cap_and_rejects_under_25_aa() {
         let mk = |id: &str, score: f64, out: u64| {
             Market::new(
                 ModelId::try_from(id).unwrap(),
@@ -798,11 +813,13 @@ mod tests {
             Score::try_from(23.9).unwrap(),
             vec![
                 mk("too-pricey", 60.0, 50_001),
-                mk("flash-lite", 24.9, 7_500),
+                mk("flash-lite", 24.9, 100),
+                mk("exact-floor", 25.0, 100),
                 mk("inkling", 27.8, 50_000),
                 mk("mistral-flash", 36.7, 45_560),
                 mk("mistral-nano", 33.5, 20_954),
-                mk("local-or-worse", 23.9, 1_000),
+                mk("luna-steal", 26.92, 100),
+                mk("local-or-worse", 23.9, 100),
             ],
         );
         let order: Vec<_> = beat
@@ -812,10 +829,10 @@ mod tests {
         assert_eq!(
             order,
             [
-                ("mistral-flash", 45_560),
+                ("luna-steal", 100),
                 ("mistral-nano", 20_954),
+                ("mistral-flash", 45_560),
                 ("inkling", 50_000),
-                ("flash-lite", 7_500),
             ]
         );
     }
