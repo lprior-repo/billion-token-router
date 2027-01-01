@@ -25,14 +25,18 @@ pub const OCTOBER: &str = "deepseek-v4.1-flash-1017";
 pub const LUNA: &str = "gpt-6-luna";
 pub const SURPLUS: &str = "https://api.surplusintelligence.ai";
 
-pub const TARGETS: [&str; 15] = [
+pub const TARGETS: [&str; 21] = [
+    "claude-opus-5.6",
     "claude-fable-5.2",
+    "claude-sonnet-5.6",
     "claude-opus-5.5",
+    "gemini-4-neon",
     "deepseek-v4.1-flash",
     LUNA,
     OCTOBER,
     "deepseek-v4.1-flash-1214",
     "glm-5.4",
+    "glm-5.3-flash",
     "gpt-6.3-astra",
     "gpt-6.2-astra",
     "gpt-6-astra",
@@ -40,7 +44,9 @@ pub const TARGETS: [&str; 15] = [
     "gpt-6.1-sol",
     "gpt-6-sol",
     "gpt-6.1-terra",
+    "kimi-k3.2-flash",
     "kimi-k3.1-pro",
+    "minimax-m4",
 ];
 
 pub fn beats_local(score: f64, local: f64) -> bool {

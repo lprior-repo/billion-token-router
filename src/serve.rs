@@ -264,7 +264,7 @@ impl Ledger {
                     charged,
                     limit,
                 } => elog!(
-                    "billion-token-router: OVERCHARGE {model} via {seller:?}: charged {} > limit {} micro-dollars; rotating model",
+                    "billion-token-router: OVERCHARGE {model} via {seller:?}: charged {} > limit {} micro-dollars; keeping model",
                     charged.get(),
                     limit.get()
                 ),

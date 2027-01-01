@@ -796,7 +796,8 @@ fn non_stream_json_committed_with_spend() {
         assert_u64(&st, "/ledger/cloud", 1);
         assert_u64(&st, "/ledger/spend", 5);
         assert_u64(&st, "/ledger/overcharges", 1);
-        assert!(st["plan"].as_array().unwrap().is_empty());
+        assert_eq!(st["ejected"], serde_json::json!([]));
+        assert_eq!(st["plan"].as_array().unwrap().len(), 1);
         assert_eq!(glm.load(Ordering::SeqCst), 1);
         Ok(())
     };

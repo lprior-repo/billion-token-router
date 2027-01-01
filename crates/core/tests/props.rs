@@ -791,7 +791,7 @@ proptest! {
                         }
                     }
                     Effect::Overcharge { model, charged, limit, .. } => {
-                        prop_assert!(status.ejected.iter().any(|(m, _)| *m == model));
+                        prop_assert!(!status.ejected.iter().any(|(m, _)| *m == model));
                         prop_assert!(charged > limit);
                     }
                     Effect::Reject { .. } => {}

@@ -99,6 +99,7 @@ impl Upstream for Case {
             }
             Self::LocalConnect | Self::LocalError(..) => {
                 let body = if outbound.url.contains("127.0.0.1:") {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
                     let Self::LocalError(status, hint) = *self else {
                         return Err(Cause::Connect);
                     };
@@ -404,6 +405,15 @@ async fn retry_after_belongs_to_the_returned_failure() -> Result<()> {
         ),
         Case::LocalConnect,
     ] {
+        let at = now();
+        let expiring_sol = Market::new(
+            ModelId::try_from("gpt-6.2-sol")?,
+            Score::try_from(53.8)?,
+            at.after(-(ai_deals_core::book::TTL_MS - 200)),
+            &[offer("s1", 200_000, 4_000, 20_000, 400)],
+            &Speeds::new(),
+            at,
+        )?;
         let (router, background, _) = app(
             PathBuf::new(),
             reqwest::Client::new(),
@@ -412,7 +422,7 @@ async fn retry_after_belongs_to_the_returned_failure() -> Result<()> {
                 poll: Duration::from_secs(3600),
                 ..Tuning::default()
             },
-            Some(books(vec![sol_market()])),
+            Some(books(vec![expiring_sol])),
         )?;
         let reply = tokio::select! {
             () = background => bail!("router background stopped"),
@@ -424,6 +434,7 @@ async fn retry_after_belongs_to_the_returned_failure() -> Result<()> {
         super::assert_u64(&status, "/ledger/cloud", 1);
         super::assert_u64(&status, "/ledger/overcharges", 1);
         super::assert_u64(&status, "/rate_limit/responses_429", 1);
+        assert_eq!(status["ejected"], serde_json::json!([]));
         assert!(
             status["rate_limit"]["cooldown_ms"]
                 .as_u64()

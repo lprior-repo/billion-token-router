@@ -330,10 +330,12 @@ pub fn render(s: &Status, at: Millis) -> String {
     }
     if s.plan.is_empty() {
         let fallback = if s.no_local { "no route" } else { "GPUs" };
-        let _ = writeln!(
-            out,
-            "Cloud: nothing smarter than local at or below $0.02/M output → {fallback}"
-        );
+        let reason = if !s.supply_paused.is_empty() || !s.ejected.is_empty() {
+            "all eligible models temporarily paused"
+        } else {
+            "nothing smarter than local at or below $0.02/M output"
+        };
+        let _ = writeln!(out, "Cloud: {reason} → {fallback}");
     }
     for (i, r) in s.plan.iter().enumerate() {
         let sellers: Vec<&str> = r.ids().map(SellerId::as_str).collect();
@@ -422,6 +424,57 @@ fn adapter_preserves_seller_and_token_case() -> anyhow::Result<()> {
     assert_eq!(seller(&h).as_ref().map(SellerId::as_str), Some("FastCo"));
     h.insert(header::AUTHORIZATION, "BEARER local".parse()?);
     assert_eq!(bearer(&h), None);
+    Ok(())
+}
+
+#[test]
+fn status_distinguishes_paused_models_from_empty_book() -> anyhow::Result<()> {
+    use ai_deals_core::{
+        core::{Card, Ledger},
+        domain::ModelId,
+    };
+    use std::collections::VecDeque;
+    let at = Millis::new(100_000);
+    let base = Status {
+        books_at: Some(Millis::new(90_000)),
+        local: Some("23.9".to_owned()),
+        no_local: true,
+        plan: Vec::new(),
+        cards: [Card::default(); 2],
+        waiting: 0,
+        waiting_roots: 0,
+        cloud_busy: 0,
+        cloud_limit: 500,
+        inflight: 0,
+        sessions: 0,
+        supply_paused: Vec::new(),
+        ejected: Vec::new(),
+        recent_failures: VecDeque::new(),
+        ledger: Ledger::default(),
+    };
+    let empty_text = render(&base, at);
+    assert!(
+        empty_text
+            .contains("Cloud: nothing smarter than local at or below $0.02/M output → no route")
+    );
+
+    let mut paused = base.clone();
+    paused.supply_paused = vec![(ModelId::try_from("glm-5.3-flash")?, Millis::new(110_000))];
+    let paused_text = render(&paused, at);
+    assert!(paused_text.contains("Cloud: all eligible models temporarily paused → no route"));
+    assert!(!paused_text.contains("nothing smarter than local"));
+
+    let mut local_empty = base;
+    local_empty.no_local = false;
+    assert!(
+        render(&local_empty, at)
+            .contains("Cloud: nothing smarter than local at or below $0.02/M output → GPUs")
+    );
+    let mut local_paused = paused;
+    local_paused.no_local = false;
+    assert!(
+        render(&local_paused, at).contains("Cloud: all eligible models temporarily paused → GPUs")
+    );
     Ok(())
 }
 

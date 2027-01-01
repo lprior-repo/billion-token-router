@@ -39,6 +39,8 @@ pub fn slug(model: &str) -> String {
         "deepseek-v4.1-flash" => "deepseek-v4-1-flash-0910".into(),
         "mistral-5-flash" => "mistral-5-0-flash".into(),
         "mistral-5-nano" => "mistral-5-0-nano".into(),
+        "mistral-large-4-0" => "mistral-large-4".into(),
+        "beam-1.0-501b-a23b" => "reflection-beam".into(),
         "qwen-3-8-27b" => "qwen3-8-27b".into(),
         "ergo-1.0" => "amazon-ergo".into(),
         "hy4" => "tencent-hy4".into(),
@@ -169,12 +171,105 @@ fn scores(page: &str, only: Option<&str>) -> Result<BTreeMap<String, Option<Scor
     Ok(out)
 }
 
-const SURPLUS_TO_AA: f64 = 3.2;
-const SURPLUS_ONLY: [(&str, &str, &str, f64); 4] = [
-    ("claude-opus-5", "Claude Opus 5 (Max)", "Anthropic", 44.2),
-    ("gpt-6-sol", "GPT-6 Sol (Max)", "OpenAI", 44.1),
-    ("muse-spark-1.3", "Muse Spark 1.3 (Max)", "Meta", 36.6),
-    ("muse-ember", "Muse Ember (Max)", "Meta", 36.1),
+/// Linear calibration from Surplus Singularity Index (as of 2026-12-23) to
+/// Artificial Analysis Intelligence Index, fitted across models published on both.
+/// Maps SI 155.00 to ~24.92 (above the local Qwen4 35B A3B baseline of ~23.97).
+const SINGULARITY_SLOPE: f64 = 2.0624;
+const SINGULARITY_INTERCEPT: f64 = -294.7478;
+
+fn singularity_to_aa(singularity: f64) -> f64 {
+    ((SINGULARITY_SLOPE * singularity + SINGULARITY_INTERCEPT) * 100.0)
+        .round()
+        .clamp(0.0, 10_000.0)
+        / 100.0
+}
+
+/// Surplus catalog models with Singularity Index >= 155.0 whose Artificial Analysis
+/// `intelligenceIndex` is null or omitted. Never overrides a live AA score.
+const SURPLUS_ONLY: [(&str, &str, &str, f64); 33] = [
+    ("gpt-6.2-astra", "GPT-6.2 Astra (Max)", "OpenAI", 171.15),
+    ("gpt-6-astra", "GPT-6 Astra (Max)", "OpenAI", 167.86),
+    ("gemini-4-argon", "Gemini 4 Argon (Max)", "Google", 167.19),
+    ("gpt-6.1-sol", "GPT-6.1 Sol (Max)", "OpenAI", 166.62),
+    (
+        "claude-fable-5.1",
+        "Claude Fable 5.1 (Max)",
+        "Anthropic",
+        166.05,
+    ),
+    ("gpt-6-sol", "GPT-6 Sol (Max)", "OpenAI", 163.54),
+    ("claude-opus-5", "Claude Opus 5 (Max)", "Anthropic", 163.41),
+    (
+        "claude-fable-5",
+        "Claude Fable 5 (Max)",
+        "Anthropic",
+        162.72,
+    ),
+    ("gpt-5.6-sol", "GPT-5.6 Sol (Max)", "OpenAI", 162.39),
+    ("gpt-5.5", "GPT-5.5 (Max)", "OpenAI", 160.12),
+    (
+        "claude-opus-4.8",
+        "Claude Opus 4.8 (Max)",
+        "Anthropic",
+        159.28,
+    ),
+    ("gpt-5.6-terra", "GPT-5.6 Terra (Max)", "OpenAI", 159.01),
+    ("muse-spark-1.3", "Muse Spark 1.3 (Max)", "Meta", 158.78),
+    (
+        "gemini-3.8-flash",
+        "Gemini 3.8 Flash (Max)",
+        "Google",
+        158.66,
+    ),
+    ("muse-ember", "Muse Ember (Max)", "Meta", 158.66),
+    ("grok-4.6", "Grok 4.6 (Max)", "SpaceXAI", 158.61),
+    ("ember-1", "Ember-1 (Max)", "Fireworks", 157.96),
+    ("kimi-k3", "Kimi K3 (Max)", "Kimi", 157.93),
+    (
+        "qwen3.8-max-0902",
+        "Qwen3.8 Max 0902 (Max)",
+        "Alibaba",
+        157.88,
+    ),
+    ("glm-5.3", "GLM-5.3 (Max)", "Z.ai", 157.66),
+    ("gpt-5.4", "GPT-5.4 (Max)", "OpenAI", 157.53),
+    (
+        "claude-sonnet-5",
+        "Claude Sonnet 5 (Max)",
+        "Anthropic",
+        156.97,
+    ),
+    ("mimo-v2.6-flash", "MiMo-V2.6-Flash (Max)", "Xiaomi", 156.47),
+    (
+        "claude-opus-4.7",
+        "Claude Opus 4.7 (Max)",
+        "Anthropic",
+        156.05,
+    ),
+    ("gpt-5.6-luna", "GPT-5.6 Luna (Max)", "OpenAI", 155.97),
+    ("muse-spark-1.2", "Muse Spark 1.2 (Max)", "Meta", 155.69),
+    (
+        "deepseek-v4-flash-0731",
+        "DeepSeek V4 Flash 0731 (Max)",
+        "DeepSeek",
+        155.40,
+    ),
+    (
+        "deepseek-v4-pro-0813",
+        "DeepSeek V4 Pro 0813 (Max)",
+        "DeepSeek",
+        155.37,
+    ),
+    ("gemini-3.1-pro", "Gemini 3.1 Pro (Max)", "Google", 155.32),
+    ("hy4-flash", "Tencent Hy4 Flash (Max)", "Tencent", 155.31),
+    (
+        "ling-3.1-flash",
+        "Ling 3.1 Flash (Max)",
+        "InclusionAI",
+        155.25,
+    ),
+    ("grok-4.5", "Grok 4.5 (Max)", "SpaceXAI", 155.13),
+    ("qwen3.7-max", "Qwen3.7 Max (Max)", "Alibaba", 155.07),
 ];
 
 const SUCCEEDED: [(&str, &str, &str, &str); 1] = [(
@@ -184,7 +279,7 @@ const SUCCEEDED: [(&str, &str, &str, &str); 1] = [(
     "deepseek-v4.1-flash-1017",
 )];
 
-fn backfill(cache: &mut Benchmarks) -> bool {
+pub fn backfill(cache: &mut Benchmarks) -> bool {
     let mut changed = false;
     for (model, name, creator, successor) in SUCCEEDED {
         let Some((score, effort)) = cache
@@ -204,11 +299,11 @@ fn backfill(cache: &mut Benchmarks) -> bool {
             changed = true;
         }
     }
-    for (model, name, creator, surplus) in SURPLUS_ONLY {
+    for (model, name, creator, singularity) in SURPLUS_ONLY {
         let slot = cache.scores.entry(slug(model)).or_default();
         if slot.is_none() {
             *slot = Some(Score {
-                score: surplus - SURPLUS_TO_AA,
+                score: singularity_to_aa(singularity),
                 name: name.into(),
                 creator: creator.into(),
                 effort: "Max".into(),
@@ -227,12 +322,7 @@ pub fn wanted_targets<'a>(
     candidates
         .into_iter()
         .filter_map(|id| {
-            let s = scores.worker_score(id).filter(|b| {
-                b.effort
-                    .split(',')
-                    .next()
-                    .is_some_and(|e| e.trim().eq_ignore_ascii_case("max"))
-            })?;
+            let s = scores.worker_score(id)?;
             Some((
                 ModelId::try_from(id).ok()?,
                 DomainScore::try_from(s.score).ok()?,
@@ -367,7 +457,7 @@ mod tests {
             vec![
                 (
                     ModelId::try_from("claude-opus-5")?,
-                    DomainScore::try_from(41.0)?
+                    DomainScore::try_from(singularity_to_aa(163.41))?
                 ),
                 (
                     ModelId::try_from("gpt-6-sol")?,
@@ -375,10 +465,20 @@ mod tests {
                 ),
                 (
                     ModelId::try_from("muse-ember")?,
-                    DomainScore::try_from(36.1 - SURPLUS_TO_AA)?
+                    DomainScore::try_from(singularity_to_aa(158.66))?
                 ),
             ]
         );
+        let all_backfilled: Vec<&str> = SURPLUS_ONLY.iter().map(|(m, ..)| *m).collect();
+        let eligible = wanted_targets(&b, local, all_backfilled.iter().copied());
+        assert_eq!(eligible.len(), SURPLUS_ONLY.len());
+        for (model, _, _, si) in SURPLUS_ONLY {
+            assert!(si >= 155.0, "{model} below 155 Singularity Index floor");
+            assert!(
+                singularity_to_aa(si) > 24.0,
+                "{model} calibrated score must beat local baseline"
+            );
+        }
         Ok(())
     }
 
@@ -440,24 +540,44 @@ mod tests {
     }
 
     #[test]
-    fn annotated_max_effort_is_eligible_for_flagship_models() -> Result<()> {
+    fn best_measured_effort_is_eligible_for_all_flagships() -> Result<()> {
         let mut b = Benchmarks::default();
         let local = DomainScore::try_from(24.0)?;
-        for (id, score) in [("claude-fable-5.2", 61.6), ("claude-opus-5.5", 55.1)] {
-            b.scores.insert(
-                slug(id),
-                entry(score, "Max, Default Fallback", id, "Anthropic"),
-            );
+        for (id, score, effort, creator) in [
+            (
+                "claude-opus-5.6",
+                65.2,
+                "Max, Default Fallback",
+                "Anthropic",
+            ),
+            (
+                "claude-fable-5.2",
+                61.6,
+                "Max, Default Fallback",
+                "Anthropic",
+            ),
+            (
+                "claude-opus-5.5",
+                55.1,
+                "Max, Default Fallback",
+                "Anthropic",
+            ),
+            ("gemini-4-neon", 59.4, "Xhigh", "Google"),
+            ("gemini-4-carbon", 55.3, "High", "Google"),
+            ("qwen4-max", 39.4, "default", "Alibaba"),
+        ] {
+            b.scores.insert(slug(id), entry(score, effort, id, creator));
             assert!(
-                wanted_targets(&b, local, crate::TARGETS)
-                    .contains(&(ModelId::try_from(id)?, DomainScore::try_from(score)?))
+                wanted_targets(&b, local, [id])
+                    .contains(&(ModelId::try_from(id)?, DomainScore::try_from(score)?)),
+                "{id} ({effort}) should be eligible"
             );
         }
         Ok(())
     }
 
     #[test]
-    fn wanted_targets_need_max_effort_above_local() -> Result<()> {
+    fn wanted_targets_enforce_identity_guards_and_beat_local() -> Result<()> {
         let mut b = Benchmarks::default();
         b.scores
             .insert(slug("glm-5.4"), entry(37.2, "MAX", "GLM-5.4", "zhipu"));
@@ -478,10 +598,16 @@ mod tests {
         let targets = wanted_targets(&b, local, crate::TARGETS);
         assert_eq!(
             targets,
-            vec![(ModelId::try_from("glm-5.4")?, DomainScore::try_from(37.2)?)],
-            "LUNA worker name rule and default effort must filter"
+            vec![
+                (
+                    ModelId::try_from("deepseek-v4.1-flash-1214")?,
+                    DomainScore::try_from(40.0)?
+                ),
+                (ModelId::try_from("glm-5.4")?, DomainScore::try_from(37.2)?),
+            ],
+            "LUNA worker name rule must filter while default/max efforts above local stay eligible"
         );
-        let equal = DomainScore::try_from(37.2)?;
+        let equal = DomainScore::try_from(40.0)?;
         assert!(wanted_targets(&b, equal, crate::TARGETS).is_empty());
         let opus = "claude-opus-5";
         b.scores.insert(

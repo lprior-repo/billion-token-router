@@ -153,7 +153,7 @@ impl Seller {
             .iter()
             .filter_map(|&(discount, price)| (discount >= floor).then_some(price))
             .max()
-            .map_or(self.input, |price| price)
+            .unwrap_or(self.input)
     }
 
     fn required_floor(&self) -> Option<Floor> {

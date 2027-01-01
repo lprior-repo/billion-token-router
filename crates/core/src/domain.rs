@@ -65,10 +65,17 @@ macro_rules! name {
             }
         }
 
+        impl std::str::FromStr for $t {
+            type Err = Invalid;
+            fn from_str(s: &str) -> Result<Self, Invalid> {
+                valid_name(s).then(|| Self(s.into())).ok_or(Invalid::Name)
+            }
+        }
+
         impl TryFrom<&str> for $t {
             type Error = Invalid;
             fn try_from(s: &str) -> Result<Self, Invalid> {
-                valid_name(s).then(|| Self(s.into())).ok_or(Invalid::Name)
+                s.parse()
             }
         }
 

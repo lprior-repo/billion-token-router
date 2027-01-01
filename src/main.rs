@@ -500,7 +500,8 @@ fn run() -> Result<()> {
             scrub::Policy::Secrets
         };
         scrub::init_logs(redaction)?;
-        let scores = load(&dir, "benchmarks.json")?;
+        let mut scores = load(&dir, "benchmarks.json")?;
+        benchmark::backfill(&mut scores);
         let (updates, live) = tokio::sync::watch::channel(Arc::new(scores));
         let http = client().build()?;
         return tokio::runtime::Builder::new_multi_thread()

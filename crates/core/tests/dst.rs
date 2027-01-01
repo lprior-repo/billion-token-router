@@ -624,7 +624,7 @@ impl World {
                 self.stats.rejected[slot] += 1;
             }
             Effect::Overcharge {
-                model,
+                model: _,
                 seller: _,
                 charged,
                 limit,
@@ -632,8 +632,6 @@ impl World {
                 assert!(charged > limit);
                 self.stats.overcharges += 1;
                 self.pristine = false;
-                self.fined
-                    .insert(model.clone(), self.now.after(EJECT_MAX_MS));
             }
         }
     }

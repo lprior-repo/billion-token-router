@@ -218,7 +218,8 @@ fn cloud_choice_fields<'a>(
         && req.accepts(model)
         && !req.models.contains(model)
         && !is_ejected_fields(ejected, model, now)
-        && let Some((market, route)) = routes_fields(now, beat, supply).find(|(m, _)| m.model == *model)
+        && let Some((market, route)) =
+            routes_fields(now, beat, supply).find(|(m, _)| m.model == *model)
     {
         let preferred = seller.as_ref().filter(|s| route.ids().next() != Some(*s));
         return Some(Choice::Cloud(route, preferred.map(|s| (market, s))));
@@ -733,7 +734,7 @@ impl Core {
             Input::Failed { id, cause, seller } => {
                 self.failed(now, id, cause, seller, false, out);
             }
-            Input::Billed { id, seller, usage } => self.billed(now, id, seller, usage, out),
+            Input::Billed { id, seller, usage } => self.billed(id, seller, usage, out),
             Input::Committed { id, seller } => self.committed(id, seller),
             Input::Finished { id, usage } => self.finished(now, id, usage, out),
             Input::Cancelled { id } => self.cancelled(now, id, out),
@@ -1000,12 +1001,10 @@ impl Core {
         }
         let mut dead_roots = 0usize;
         while cloud_open > 0 || card_open.iter().any(|&o| o > 0) {
-            let free = card_open
-                .iter()
-                .enumerate()
-                .fold(if cloud_open > 0 { CLOUD } else { 0 }, |mask, (i, &open)| {
-                    mask | (u8::from(open > 0) << (i + 1))
-                });
+            let free = card_open.iter().enumerate().fold(
+                if cloud_open > 0 { CLOUD } else { 0 },
+                |mask, (i, &open)| mask | (u8::from(open > 0) << (i + 1)),
+            );
             // Split the borrow: `waiting` goes out mutably while the choice
             // closure reads the other fields through the field-based helpers.
             let Self {
@@ -1027,10 +1026,9 @@ impl Core {
                 let req = requests.get(&id)?;
                 req.phase.eligible(now)?;
                 match &req.lane {
-                    Lane::Pinned(g) => {
-                        (card_open[g.index()] > 0 && available_fields(cards, *no_local, now, req, *g))
-                            .then_some(Attempt::Local(*g))
-                    }
+                    Lane::Pinned(g) => (card_open[g.index()] > 0
+                        && available_fields(cards, *no_local, now, req, *g))
+                    .then_some(Attempt::Local(*g)),
                     _ => {
                         // Mirrors `next_attempt`'s cloud branch exactly: if a
                         // cloud route exists under the capacity conditions,
@@ -1039,9 +1037,14 @@ impl Core {
                         // the local scan.
                         if now >= *paused_until
                             && *cloud_busy < cap.unwrap_or(MAX_CLOUD)
-                            && let Some(choice) = cloud_choice_fields(now, req, sessions, ejected, beat, supply)
+                            && let Some(choice) =
+                                cloud_choice_fields(now, req, sessions, ejected, beat, supply)
                         {
-                            return if *gated { None } else { Some(choice.dispatch()) };
+                            return if *gated {
+                                None
+                            } else {
+                                Some(choice.dispatch())
+                            };
                         }
                         let cached = req.session.as_ref().and_then(|id| sessions.0.peek(id));
                         if let Some(g) = cached.and_then(|a| a.fallback_gpu)
@@ -1052,7 +1055,10 @@ impl Core {
                         }
                         Gpu::ALL
                             .into_iter()
-                            .find(|&g| card_open[g.index()] > 0 && usable_fields(cards, *no_local, now, req, g))
+                            .find(|&g| {
+                                card_open[g.index()] > 0
+                                    && usable_fields(cards, *no_local, now, req, g)
+                            })
                             .map(Attempt::Local)
                     }
                 }
@@ -1214,7 +1220,6 @@ impl Core {
 
     fn billed(
         &mut self,
-        now: Millis,
         id: RequestId,
         seller: Option<SellerId>,
         usage: Usage,
@@ -1226,7 +1231,7 @@ impl Core {
         };
         let route = Arc::clone(route);
         let seller = seller.filter(|s| route.serves(s));
-        self.audit(now, &route, seller, usage, out);
+        self.audit(&route, seller, usage, out);
     }
 
     fn forgive(&mut self, beat: &Heartbeat) {
@@ -1239,21 +1244,6 @@ impl Core {
                 self.ejected.remove(&market.model);
             }
         }
-    }
-
-    fn fine(&mut self, now: Millis, model: &ModelId) {
-        if !self.ejected.contains_key(model) && self.ejected.len() >= MAX_PENALTIES {
-            let soonest = self
-                .ejected
-                .iter()
-                .min_by_key(|(_, until)| **until)
-                .map(|(m, _)| m.clone());
-            if let Some(m) = soonest {
-                self.ejected.remove(&m);
-            }
-        }
-        self.ejected.insert(model.clone(), now.after(EJECT_MAX_MS));
-        self.arm(now.after(EJECT_MAX_MS));
     }
 
     fn committed(&mut self, id: RequestId, seller: Option<SellerId>) {
@@ -1325,25 +1315,16 @@ impl Core {
                 },
                 Some(u),
             ) => {
-                self.audit(now, &route, seller, u, out);
+                self.audit(&route, seller, u, out);
             }
-            (Phase::Trying(Attempt::Cloud(route)), Some(u)) => {
-                self.audit(now, &route, None, u, out)
-            }
+            (Phase::Trying(Attempt::Cloud(route)), Some(u)) => self.audit(&route, None, u, out),
             _ => (),
         }
         self.release(gpu);
         self.wake(now, out);
     }
 
-    fn audit(
-        &mut self,
-        now: Millis,
-        route: &Route,
-        seller: Option<SellerId>,
-        u: Usage,
-        out: &mut Vec<Effect>,
-    ) {
+    fn audit(&mut self, route: &Route, seller: Option<SellerId>, u: Usage, out: &mut Vec<Effect>) {
         let Some(charged) = u.charged else {
             return;
         };
@@ -1354,7 +1335,6 @@ impl Core {
             return;
         }
         self.ledger.overcharges = self.ledger.overcharges.saturating_add(1);
-        self.fine(now, &route.model);
         out.push(Effect::Overcharge {
             model: route.model.clone(),
             seller,
@@ -1936,7 +1916,7 @@ mod tests {
     }
 
     #[test]
-    fn overcharges_rotate_the_model_without_banning_its_sellers() {
+    fn overcharges_are_recorded_without_ejecting_the_model() {
         let mut c = Core::default();
         let kimi = ModelId::try_from("kimi-k3").unwrap();
         run(
@@ -1968,6 +1948,9 @@ mod tests {
             },
         );
         assert_eq!(target(&out), ["over:kimi-k3"]);
+        assert_eq!(c.ledger.overcharges, 1);
+        assert!(!c.is_ejected(&kimi, T0));
+        assert!(c.status(T0).ejected.is_empty());
         run(
             &mut c,
             T0,
@@ -1975,10 +1958,6 @@ mod tests {
                 id: RequestId::new(3),
                 seller: SellerId::try_from("s2").ok(),
             },
-        );
-        assert!(
-            c.is_ejected(&kimi, T0.after(EJECT_MAX_MS - 1)),
-            "a later success must not clear a fine"
         );
         let next = run(&mut c, T0, arrive(2, "a", Lane::Auto));
         let Effect::Dispatch {
@@ -1992,7 +1971,7 @@ mod tests {
         else {
             panic!("expected a cloud dispatch, got {next:?}")
         };
-        assert_eq!(r.model.as_str(), "glm-5.4");
+        assert_eq!(r.model.as_str(), "kimi-k3");
         assert_eq!(
             r.ids().map(SellerId::as_str).collect::<Vec<_>>(),
             ["s1", "s2"]
@@ -2020,7 +1999,7 @@ mod tests {
             )
             .is_empty()
         );
-        assert!(!c.is_ejected(&kimi, T0.after(EJECT_MAX_MS)));
+        assert_eq!(c.ledger.overcharges, 1);
     }
 
     #[test]
@@ -2119,22 +2098,6 @@ mod tests {
     }
 
     #[test]
-    fn overcharge_table_is_bounded_and_expires() {
-        let mut c = Core::default();
-        for i in 0..=MAX_PENALTIES {
-            c.fine(
-                T0.after(i as i64),
-                &ModelId::try_from(format!("m{i}")).unwrap(),
-            );
-        }
-        c.check().unwrap();
-        assert!(!c.is_ejected(&ModelId::try_from("m0").unwrap(), T0));
-        let m = ModelId::try_from("m1").unwrap();
-        assert!(c.is_ejected(&m, T0.after(EJECT_MAX_MS)));
-        assert!(!c.is_ejected(&m, T0.after(EJECT_MAX_MS + 1)));
-    }
-
-    #[test]
     fn an_uncommitted_reply_is_still_audited() {
         let mut c = Core::default();
         run(&mut c, T0, Input::Books(beat(&[("glm-5.4", 37.2)])));
@@ -2183,6 +2146,16 @@ mod tests {
             },
         );
         assert_eq!(target(&out), ["over:kimi-k3"]);
+        let out = run(
+            &mut c,
+            T0,
+            Input::Failed {
+                id: RequestId::new(1),
+                cause: Cause::Stream,
+                seller: None,
+            },
+        );
+        assert_eq!(target(&out), ["1:kimi-k3"]);
         let out = run(
             &mut c,
             T0,
@@ -2266,7 +2239,7 @@ mod tests {
     }
 
     #[test]
-    fn over_cap_rotates_until_a_new_book() {
+    fn over_cap_is_audited_without_ejecting() {
         let mut c = Core::default();
         let glm = ModelId::try_from("glm-5.4").unwrap();
         run(&mut c, T0, Input::Books(beat(&[("glm-5.4", 37.2)])));
@@ -2295,13 +2268,9 @@ mod tests {
         };
         assert!(charge(&mut c, 1, 20_000).is_empty());
         assert_eq!(target(&charge(&mut c, 2, 20_001)), ["over:glm-5.4"]);
-        assert!(c.is_ejected(&glm, T0));
-        run(&mut c, T0, Input::Books(beat(&[("glm-5.4", 37.2)])));
-        assert!(c.is_ejected(&glm, T0));
-        let mut relisted = beat(&[("glm-5.4", 37.2)]);
-        relisted.at = T0.after(1);
-        run(&mut c, T0.after(1), Input::Books(relisted));
-        assert!(!c.is_ejected(&glm, T0.after(1)));
+        assert!(!c.is_ejected(&glm, T0));
+        assert!(c.status(T0).ejected.is_empty());
+        assert_eq!(c.ledger.overcharges, 1);
     }
 
     #[test]
@@ -3187,7 +3156,9 @@ mod tests {
         }
         let mut reference = Vec::new();
         let mut budget = initial_budget;
-        while let Some((id, i, ())) = reference_q.select(0xff, |id| eligible(budget, id).then_some(())) {
+        while let Some((id, i, ())) =
+            reference_q.select(0xff, |id| eligible(budget, id).then_some(()))
+        {
             reference.push(id);
             reference_q.grant(&root_of(&id), i);
             budget = budget_growth(budget);
