@@ -62,6 +62,7 @@ else
             systemctl --user disable --now "$unit"
             rm -f "$units/$unit"
         fi
+        systemctl --user reset-failed "$unit" 2>/dev/null || true
     done
     if [ -d "$state/ai-deals" ] && [ ! -e "$state/billion-token-router" ]; then
         mv "$state/ai-deals" "$state/billion-token-router"

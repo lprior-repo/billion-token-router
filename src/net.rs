@@ -59,7 +59,17 @@ pub async fn get(http: &reqwest::Client, url: &str) -> Result<Bytes> {
     Ok(tokio::time::timeout(PAGE_TIMEOUT, capped(response.bytes_stream(), MAX_PAGE)).await??)
 }
 
+fn valid_state_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
 pub fn load<T: DeserializeOwned + Default>(dir: &Path, name: &str) -> Result<T> {
+    ensure!(valid_state_name(name), "invalid state file name {name:?}");
     let path = dir.join(name);
     if !path.try_exists()? {
         return Ok(T::default());
@@ -72,15 +82,20 @@ pub fn load<T: DeserializeOwned + Default>(dir: &Path, name: &str) -> Result<T> 
 }
 
 pub fn save(dir: &Path, name: &str, value: &impl Serialize) -> Result<()> {
+    ensure!(valid_state_name(name), "invalid state file name {name:?}");
     let bytes = serde_json::to_vec_pretty(value)?;
     ensure!(bytes.len() <= MAX_PAGE, "oversized {name}");
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
     let write_and_sync = || -> Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)?;
+        let mut open = fs::OpenOptions::new();
+        open.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open.mode(0o600);
+        }
+        let mut file = open.open(&tmp)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         Ok(())
@@ -136,6 +151,20 @@ mod tests {
             .map(|e| e.file_name())
             .collect();
         assert_eq!(leftovers, vec![std::ffi::OsString::from("state.json")]);
+        for bad in ["", ".", "..", "../escape.json", "a/b.json", "a\\b.json"] {
+            assert!(save(&dir, bad, &serde_json::json!({})).is_err());
+            assert!(load::<serde_json::Value>(&dir, bad).is_err());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join("state.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

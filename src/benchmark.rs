@@ -12,6 +12,7 @@ use ai_deals_core::domain::{BASELINE_MODEL, ModelId, Score as DomainScore};
 use std::cmp::Reverse;
 
 const AA: &str = "https://artificialanalysis.ai";
+pub const MAX_SCORES: usize = 4_096;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Score {
@@ -76,8 +77,12 @@ impl Benchmarks {
 
     pub fn validate(&self, now_ms: i64) -> Result<()> {
         ensure!(self.recent(now_ms), "stale or future benchmarks");
-        let _ = self.local_score()?;
+        let local = DomainScore::try_from(self.local_score()?)?;
         ensure!(self.scored_count() > 0, "empty benchmark scores");
+        ensure!(
+            self.scores.len() <= MAX_SCORES,
+            "benchmark score table exceeds {MAX_SCORES}"
+        );
         ensure!(
             self.targets.len() <= MAX_TARGETS,
             "tracked target list exceeds {MAX_TARGETS}"
@@ -87,10 +92,11 @@ impl Benchmarks {
                 valid_text_model(model) && ModelId::try_from(model.as_str()).is_ok(),
                 "invalid tracked model {model}"
             );
-            ensure!(
-                self.worker_score(model).is_some(),
-                "unscored tracked model {model}"
-            );
+            let score = self
+                .worker_score(model)
+                .with_context(|| format!("unscored tracked model {model}"))?;
+            let parsed = DomainScore::try_from(score.score)?;
+            ensure!(parsed > local, "tracked model {model} does not beat local");
         }
         Ok(())
     }
@@ -519,6 +525,7 @@ pub async fn lookup(
     } else {
         MAX_SCAN_MISSING
     };
+    let wanted_keys = wanted.clone();
     let missing = missing_keys(&cache, wanted, cap);
     let results = stream::iter(&missing)
         .map(|key| async move {
@@ -534,20 +541,26 @@ pub async fn lookup(
     changed |= merged;
     // Preserve any previously known non-null score whose individual AA page was
     // not refreshed (due to cap or transient fetch failure) so a daily refresh
-    // never drops an active model from the live routing table.
+    // never drops an active model from the live routing table, while bounding
+    // retention to still-wanted or currently released slugs.
     for (key, prior) in previous_scores {
         if let Some(score) = prior
             && !cache.scores.contains_key(&key)
+            && (wanted_keys.contains(&key) || cache.releases.contains(&key))
         {
             cache.scores.insert(key, Some(score));
         }
     }
     changed |= backfill(&mut cache);
-    if (!surplus_text.is_empty() || cache.targets.is_empty())
-        && let Ok(updated_targets) = cache.refresh_targets(surplus_text)
-    {
-        changed |= updated_targets;
-    }
+    // Always reconcile tracked targets against current scores so any model
+    // whose score dropped to None or <= local is pruned cleanly even when the
+    // Surplus catalog fetch failed transiently.
+    let extra_targets = if surplus_text.is_empty() {
+        cache.targets.clone()
+    } else {
+        surplus_text.clone()
+    };
+    changed |= cache.refresh_targets(&extra_targets)?;
     errors.extend(failed);
     Ok((cache, changed))
 }
@@ -920,6 +933,23 @@ mod tests {
         assert!(bad_media.validate(now_ms).is_err());
         bad_media.targets = BTreeSet::from(["unscored-model".to_string()]);
         assert!(bad_media.validate(now_ms).is_err());
+        bad_media.targets = BTreeSet::from(["weak-model".to_string()]);
+        assert!(bad_media.validate(now_ms).is_err());
+
+        // Reconciling targets when a previously tracked model loses its score or
+        // drops below local must prune it cleanly so validation succeeds.
+        let mut dropped = Benchmarks {
+            updated: b.updated,
+            scores: b.scores.clone(),
+            releases: BTreeSet::new(),
+            targets: BTreeSet::from(["new-frontier-1".to_string(), "mistral-5-nano".to_string()]),
+        };
+        dropped.scores.insert(slug("new-frontier-1"), None);
+        let prior = dropped.targets.clone();
+        assert!(dropped.refresh_targets(&prior)?);
+        assert!(!dropped.targets().contains("new-frontier-1"));
+        assert!(dropped.targets().contains("mistral-5-nano"));
+        dropped.validate(now_ms)?;
 
         // Cap dynamic targets strictly at MAX_TARGETS, keeping highest-scoring models.
         let mut big = Benchmarks {

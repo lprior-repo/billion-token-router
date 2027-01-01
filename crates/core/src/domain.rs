@@ -332,6 +332,15 @@ impl Gpu {
     }
 }
 
+const _: () = {
+    assert!(Gpu::Rtx5090.slots() > 0);
+    assert!(Gpu::Rtx3090.slots() > 0);
+    assert!(Gpu::Rtx5090.index() != Gpu::Rtx3090.index());
+    assert!(Gpu::Rtx5090.index() < Gpu::ALL.len());
+    assert!(Gpu::Rtx3090.index() < Gpu::ALL.len());
+    assert!(Gpu::TOTAL_SLOTS == Gpu::Rtx5090.slots() as usize + Gpu::Rtx3090.slots() as usize);
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -436,17 +436,22 @@ async fn refresh_once(http: &Client, dir: &Path) -> Result<()> {
     let keys: BTreeSet<String> = [slug(BASELINE_MODEL), slug(LUNA)]
         .into_iter()
         .chain(TARGETS.iter().map(|m| slug(m)))
+        .chain(cache.targets().iter().map(|m| slug(m)))
         .chain(surplus_text.iter().map(|m| slug(m)))
         .collect();
     let mut errors = Vec::new();
-    let (bench, _) = benchmark::lookup(http, cache, keys, &surplus_text, true, &mut errors).await?;
+    let (bench, changed) =
+        benchmark::lookup(http, cache, keys, &surplus_text, true, &mut errors).await?;
     bench.validate(Utc::now().timestamp_millis())?;
     let local = bench.local_score()?;
     let scored = bench.scored_count();
     let targets = bench.targets().len();
     tokio::task::spawn_blocking(move || {
         let _lock = lock;
-        save(&dir, "benchmarks.json", &bench)
+        if changed {
+            save(&dir, "benchmarks.json", &bench)?;
+        }
+        Ok::<(), anyhow::Error>(())
     })
     .await??;
     for warning in errors {
@@ -489,12 +494,22 @@ async fn scan_once(
     .await?
 }
 
+#[cfg(unix)]
+async fn next_hup(hup: &mut Option<tokio::signal::unix::Signal>) -> Option<()> {
+    match hup.as_mut() {
+        Some(signal) => signal.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn scan_loop(
     http: Client,
     dir: PathBuf,
     updates: Updates,
-    #[cfg(unix)] mut hup: tokio::signal::unix::Signal,
+    #[cfg(unix)] hup: tokio::signal::unix::Signal,
 ) {
+    #[cfg(unix)]
+    let mut hup = Some(hup);
     let mut ticks = tokio::time::interval(Duration::from_secs(300));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -510,8 +525,9 @@ async fn scan_loop(
                     Err(e) => elog!("billion-token-router: scan failed: {e:#}"),
                 }
             }
-            sig = hup.recv() => {
+            sig = next_hup(&mut hup) => {
                 if sig.is_none() {
+                    hup = None;
                     continue;
                 }
                 match reload_benchmarks(&dir, &updates).await {
@@ -842,6 +858,10 @@ mod tests {
         }))
         .unwrap();
         let (tx, rx) = tokio::sync::watch::channel(Arc::new(initial));
+
+        // 0. Missing file must be rejected without disturbing the live snapshot.
+        assert!(reload_benchmarks(&dir, &tx).await.is_err());
+        assert!(rx.borrow().targets().contains("mistral-5-nano"));
 
         // 1. Corrupt file must be rejected without disturbing the live snapshot.
         fs::write(dir.join("benchmarks.json"), b"{not valid json").unwrap();

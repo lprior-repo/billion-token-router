@@ -50,7 +50,10 @@ fn parse_catalog(json: &[u8]) -> Result<Catalog> {
             .filter_map(|r| r["best_output_per_1m"].as_u64())
             .min();
         if let Some(price) = best {
-            out.prices.insert(id.to_owned(), price);
+            out.prices
+                .entry(id.to_owned())
+                .and_modify(|existing| *existing = (*existing).min(price))
+                .or_insert(price);
             if price <= CAP.get() {
                 out.affordable.insert(id.to_owned());
             }
@@ -87,6 +90,18 @@ fn select_candidates<'a>(scores: &'a Benchmarks, catalog: &'a Catalog) -> BTreeS
         }
     }
     out
+}
+
+fn prioritize_wanted(wanted: &mut Vec<(ModelId, Score)>, catalog: &Catalog) {
+    wanted.sort_by(|(am, ascore), (bm, bscore)| {
+        let a_affordable = catalog.affordable.contains(am.as_str());
+        let b_affordable = catalog.affordable.contains(bm.as_str());
+        b_affordable
+            .cmp(&a_affordable)
+            .then_with(|| Reverse(*ascore).cmp(&Reverse(*bscore)))
+            .then_with(|| am.cmp(bm))
+    });
+    wanted.truncate(MAX_TARGETS);
 }
 
 #[derive(Default)]
@@ -187,12 +202,7 @@ pub(crate) async fn with_scores(
     };
     let models = select_candidates(scores, &catalog);
     let mut wanted = wanted_targets(scores, local, models.iter().copied());
-    wanted.sort_by(|(am, ascore), (bm, bscore)| {
-        Reverse(*ascore)
-            .cmp(&Reverse(*bscore))
-            .then_with(|| am.cmp(bm))
-    });
-    wanted.truncate(MAX_TARGETS);
+    prioritize_wanted(&mut wanted, &catalog);
     let models = wanted.iter().map(|(m, _)| m.as_str()).collect();
     cache.refresh(http, at, base, &models).await;
     let empty = Arc::new(Speeds::new());
@@ -310,5 +320,31 @@ mod tests {
         let fallback = select_candidates(&scores, &empty_catalog);
         assert!(fallback.contains("claude-opus-5.6"));
         assert!(fallback.contains("dynamic-expensive"));
+    }
+
+    #[test]
+    fn duplicate_catalog_rows_keep_lowest_price_and_affordable_outranks_watch_only() {
+        let page = serde_json::json!({"markets":[
+            {"model":"dup-model","media_unit":null,"best_output_per_1m":15_000},
+            {"model":"dup-model","media_unit":null,"best_output_per_1m":5_000_000}
+        ]});
+        let cat = parse_catalog(page.to_string().as_bytes()).unwrap();
+        assert_eq!(cat.prices.get("dup-model"), Some(&15_000));
+        assert!(cat.affordable.contains("dup-model"));
+
+        let mut wanted = Vec::new();
+        for i in 0..(MAX_TARGETS + 5) {
+            wanted.push((
+                ModelId::try_from(format!("watch-{i:03}")).unwrap(),
+                Score::try_from(80.0 - (i as f64) * 0.1).unwrap(),
+            ));
+        }
+        wanted.push((
+            ModelId::try_from("dup-model").unwrap(),
+            Score::try_from(25.0).unwrap(),
+        ));
+        prioritize_wanted(&mut wanted, &cat);
+        assert_eq!(wanted.len(), MAX_TARGETS);
+        assert_eq!(wanted[0].0.as_str(), "dup-model");
     }
 }

@@ -21,7 +21,7 @@ fn name() -> impl Strategy<Value = String> {
 }
 
 fn rid() -> impl Strategy<Value = RequestId> {
-    prop_oneof![0..8u64, any::<u64>()].prop_map(RequestId::new)
+    prop_oneof![0..(Gpu::TOTAL_SLOTS as u64 + 4), any::<u64>()].prop_map(RequestId::new)
 }
 
 fn tokens(admissible: u32) -> impl Strategy<Value = Tokens> {
