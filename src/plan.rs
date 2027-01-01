@@ -357,7 +357,7 @@ pub fn render(s: &Status, at: Millis) -> String {
             } else {
                 String::new()
             };
-            let _ = writeln!(out, "{}: {}/{} busy{down}", g.name(), c.busy, Gpu::SLOTS);
+            let _ = writeln!(out, "{}: {}/{} busy{down}", g.name(), c.busy, g.slots());
         }
     }
     let _ = writeln!(

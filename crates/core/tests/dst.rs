@@ -449,7 +449,11 @@ impl World {
             self.busy,
             "slot accounting diverged"
         );
-        assert!(self.busy.iter().all(|&b| b <= Gpu::SLOTS));
+        assert!(
+            Gpu::ALL
+                .into_iter()
+                .all(|g| self.busy[g.index()] <= g.slots())
+        );
         let status = self.core.status(self.now);
         assert_eq!(status.inflight, self.live.len());
         assert_eq!(
@@ -472,7 +476,7 @@ impl World {
     fn usable(&self, l: &Live, g: Gpu) -> bool {
         l.gpus & g.bit() == 0
             && self.down[g.index()] <= self.now
-            && self.busy[g.index()] < Gpu::SLOTS
+            && self.busy[g.index()] < g.slots()
     }
 
     fn check_cloud(&self, l: &Live, d: &Dispatch, route: &ai_deals_core::book::Route) {
@@ -1226,7 +1230,7 @@ fn admission_burst(seed: u64) -> Stats {
     let mut core = Core::default();
     let mut stats = Stats::default();
     let mut effects = Vec::new();
-    let slots = usize::from(Gpu::SLOTS) * Gpu::ALL.len();
+    let slots = Gpu::TOTAL_SLOTS;
     for i in 0..MAX_WAITING + slots + 1 {
         let id = RequestId::new(i as u64);
         let lane = if i < slots || rng.chance(50) {

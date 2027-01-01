@@ -308,7 +308,13 @@ pub enum Gpu {
 
 impl Gpu {
     pub const ALL: [Gpu; 2] = [Gpu::Rtx5090, Gpu::Rtx3090];
-    pub const SLOTS: u8 = 4;
+    pub const TOTAL_SLOTS: usize = Self::Rtx5090.slots() as usize + Self::Rtx3090.slots() as usize;
+    pub const fn slots(self) -> u8 {
+        match self {
+            Self::Rtx5090 => 16,
+            Self::Rtx3090 => 4,
+        }
+    }
     pub const fn index(self) -> usize {
         match self {
             Self::Rtx5090 => 0,
@@ -329,6 +335,13 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_slot_capacities_match_hardware() {
+        assert_eq!(Gpu::Rtx5090.slots(), 16);
+        assert_eq!(Gpu::Rtx3090.slots(), 4);
+        assert_eq!(Gpu::TOTAL_SLOTS, 20);
+    }
 
     #[test]
     fn names_reject_anything_that_could_reshape_a_url_or_header() {

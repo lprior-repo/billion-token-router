@@ -18,7 +18,7 @@ pub const MAX_WAITING: usize = 10_000;
 pub const MAX_CLOUD: usize = 500;
 /// Hard upper bound a runtime benchmark cap may never exceed.
 pub const MAX_CLOUD_CEILING: usize = 10_000;
-pub const MAX_INFLIGHT: usize = MAX_WAITING + MAX_CLOUD + 2 * Gpu::SLOTS as usize;
+pub const MAX_INFLIGHT: usize = MAX_WAITING + MAX_CLOUD + Gpu::TOTAL_SLOTS;
 pub const MAX_SESSIONS: usize = MAX_INFLIGHT;
 pub const MAX_TRIED: usize = 16;
 const MAX_THROTTLE_RETRIES: u8 = 5;
@@ -141,7 +141,7 @@ fn usable_fields(cards: &[Card; 2], no_local: bool, now: Millis, req: &Request, 
 }
 
 fn available_fields(cards: &[Card; 2], no_local: bool, now: Millis, req: &Request, g: Gpu) -> bool {
-    cards[g.index()].busy < Gpu::SLOTS && usable_fields(cards, no_local, now, req, g)
+    cards[g.index()].busy < g.slots() && usable_fields(cards, no_local, now, req, g)
 }
 
 fn is_ejected_fields(ejected: &BTreeMap<ModelId, Millis>, model: &ModelId, now: Millis) -> bool {
@@ -927,7 +927,7 @@ impl Core {
     }
 
     fn available(&self, now: Millis, req: &Request, g: Gpu) -> bool {
-        self.cards[g.index()].busy < Gpu::SLOTS && self.usable(now, req, g)
+        self.cards[g.index()].busy < g.slots() && self.usable(now, req, g)
     }
 
     fn could_wait(&self, now: Millis, req: &Request) -> bool {
@@ -992,8 +992,8 @@ impl Core {
         if !self.no_local {
             for (g, open) in Gpu::ALL.into_iter().zip(card_open.iter_mut()) {
                 let c = &self.cards[g.index()];
-                *open = if c.busy < Gpu::SLOTS && c.down_until <= now {
-                    Gpu::SLOTS - c.busy
+                *open = if c.busy < g.slots() && c.down_until <= now {
+                    g.slots() - c.busy
                 } else {
                     0
                 };
@@ -1405,7 +1405,7 @@ impl Core {
                 .filter(|r| r.phase.gpu() == Some(g))
                 .count();
             let busy = self.cards[g.index()].busy;
-            if usize::from(busy) != holders || busy > Gpu::SLOTS {
+            if usize::from(busy) != holders || busy > g.slots() {
                 return Err(Violation::Slots(g.name(), busy, holders));
             }
         }
@@ -1829,20 +1829,26 @@ mod tests {
     fn local_sessions_queue_behind_all_slots_and_keep_their_gpu() {
         let mut c = Core::default();
         let mut sent = Vec::new();
-        for i in 0..10 {
+        let s5090 = u64::from(Gpu::Rtx5090.slots());
+        let total = Gpu::TOTAL_SLOTS as u64;
+        for i in 0..total + 2 {
             sent.extend(target(&run(
                 &mut c,
                 T0,
                 arrive(i, &format!("s{i}"), Lane::Local),
             )));
         }
-        assert_eq!(sent.len(), 8);
-        assert_eq!(c.cards().map(|k| k.busy), [4, 4]);
+        assert_eq!(sent.len(), Gpu::TOTAL_SLOTS);
+        assert_eq!(
+            c.cards().map(|k| k.busy),
+            [Gpu::Rtx5090.slots(), Gpu::Rtx3090.slots()]
+        );
+        let on_3090 = s5090 + 1;
         run(
             &mut c,
             T0,
             Input::Committed {
-                id: RequestId::new(5),
+                id: RequestId::new(on_3090),
                 seller: None,
             },
         );
@@ -1850,20 +1856,20 @@ mod tests {
             &mut c,
             T0,
             Input::Finished {
-                id: RequestId::new(5),
+                id: RequestId::new(on_3090),
                 usage: None,
             },
         );
-        assert_eq!(target(&woke), ["8:RTX 3090"]);
+        assert_eq!(target(&woke), [format!("{total}:RTX 3090")]);
         assert_eq!(
             target(&run(
                 &mut c,
                 T0,
                 Input::Cancelled {
-                    id: RequestId::new(8)
+                    id: RequestId::new(total)
                 }
             )),
-            ["9:RTX 3090"]
+            [format!("{}:RTX 3090", total + 1)]
         );
         assert!(
             run(
@@ -1879,13 +1885,17 @@ mod tests {
             &mut c,
             T0,
             Input::Finished {
-                id: RequestId::new(9),
+                id: RequestId::new(total + 1),
                 usage: None,
             },
         );
         assert_eq!(
-            target(&run(&mut c, T0, arrive(20, "s5", Lane::Local))),
-            ["20:RTX 3090"]
+            target(&run(
+                &mut c,
+                T0,
+                arrive(100, &format!("s{on_3090}"), Lane::Local)
+            )),
+            ["100:RTX 3090"]
         );
         let late = run(&mut c, T0.after(WAIT_LIMIT_MS), Input::Tick);
         assert!(late.is_empty());
@@ -1894,11 +1904,12 @@ mod tests {
     #[test]
     fn waiters_time_out_and_the_queue_is_bounded() {
         let mut c = Core::default();
-        for i in 0..8 {
+        let total = Gpu::TOTAL_SLOTS as u64;
+        for i in 0..total {
             run(&mut c, T0, arrive(i, "x", Lane::Local));
         }
         let mut refused = 0;
-        for i in 8..(8 + MAX_WAITING as u64 + 3) {
+        for i in total..(total + MAX_WAITING as u64 + 3) {
             let mut out = Vec::new();
             c.step(T0, arrive(i, "x", Lane::Local), &mut out);
             refused += out.len();
@@ -2303,7 +2314,7 @@ mod tests {
     #[test]
     fn auto_recovers_from_local_without_losing_cloud_or_gpu_affinity() {
         let mut c = Core::default();
-        for i in 1..=4 {
+        for i in 1..=u64::from(Gpu::Rtx5090.slots()) {
             run(&mut c, T0, arrive(i, "", Lane::Local));
         }
         let flash = ("deepseek-v4.1-flash-1017", 31.22);
@@ -2318,10 +2329,10 @@ mod tests {
             run(&mut c, T0, Input::Committed { id, seller: None });
             run(&mut c, T0, Input::Finished { id, usage: None });
         };
-        turn(5, &[], "RTX 3090");
-        turn(6, &[flash], flash.0);
-        turn(7, &[], "RTX 3090");
-        turn(8, &[flash, fable], flash.0);
+        turn(105, &[], "RTX 3090");
+        turn(106, &[flash], flash.0);
+        turn(107, &[], "RTX 3090");
+        turn(108, &[flash, fable], flash.0);
         run(
             &mut c,
             T0,
@@ -2331,15 +2342,16 @@ mod tests {
         );
         run(&mut c, T0, Input::Books(beat(&[])));
         assert_eq!(
-            target(&run(&mut c, T0, arrive(9, "cache", Lane::Auto))),
-            ["9:RTX 3090"]
+            target(&run(&mut c, T0, arrive(109, "cache", Lane::Auto))),
+            ["109:RTX 3090"]
         );
     }
 
     #[test]
     fn full_fallback_spills_to_the_free_card_but_explicit_pins_wait() {
         let mut c = Core::default();
-        for id in 1..=4 {
+        let s5090 = u64::from(Gpu::Rtx5090.slots());
+        for id in 1..=s5090 {
             run(&mut c, T0, arrive(id, "warm", Lane::Auto));
         }
         run(
@@ -2351,10 +2363,17 @@ mod tests {
             },
         );
         assert_eq!(
-            target(&run(&mut c, T0, arrive(5, "warm", Lane::Auto))),
-            ["5:RTX 3090"]
+            target(&run(&mut c, T0, arrive(s5090 + 1, "warm", Lane::Auto))),
+            [format!("{}:RTX 3090", s5090 + 1)]
         );
-        assert!(run(&mut c, T0, arrive(6, "pin", Lane::Pinned(Gpu::Rtx5090))).is_empty());
+        assert!(
+            run(
+                &mut c,
+                T0,
+                arrive(s5090 + 2, "pin", Lane::Pinned(Gpu::Rtx5090))
+            )
+            .is_empty()
+        );
         assert_eq!(
             target(&run(
                 &mut c,
@@ -2363,7 +2382,7 @@ mod tests {
                     id: RequestId::new(2)
                 }
             )),
-            ["6:RTX 5090"]
+            [format!("{}:RTX 5090", s5090 + 2)]
         );
     }
 
@@ -2586,8 +2605,11 @@ mod tests {
             c.step(T0, input, &mut out);
         }
         assert_eq!(c.waiting.roots(), 15);
-        assert_eq!(c.cards.map(|g| g.busy), [4, 4]);
-        assert_eq!(out.len(), 8);
+        assert_eq!(
+            c.cards.map(|g| g.busy),
+            [Gpu::Rtx5090.slots(), Gpu::Rtx3090.slots()]
+        );
+        assert_eq!(out.len(), Gpu::TOTAL_SLOTS);
         c.check().unwrap();
         for effect in out.drain(..) {
             let Effect::Dispatch { id, .. } = effect else {
@@ -2598,7 +2620,7 @@ mod tests {
         let mut done = 0;
         while let Some(id) = live.pop_front() {
             c.step(T0, Input::Finished { id, usage: None }, &mut out);
-            if done < 10_000 - 8 {
+            if done < 10_000 - Gpu::TOTAL_SLOTS as u64 {
                 let [Effect::Dispatch { id, .. }] = out.as_slice() else {
                     panic!("idle slot")
                 };
@@ -2759,25 +2781,27 @@ mod tests {
     fn pinned_waiters_do_not_request_cloud_rate_capacity() {
         let mut c = Core::paced(false);
         run(&mut c, T0, Input::Books(beat(&[("best", 55.0)])));
-        for id in 1..=5 {
+        let s5090 = u64::from(Gpu::Rtx5090.slots());
+        for id in 1..=s5090 + 1 {
             run(&mut c, T0, arrive(id, "a", Lane::Pinned(Gpu::Rtx5090)));
         }
         assert_eq!(c.status(T0).waiting, 1);
         assert!(!c.can_grant_cloud(T0));
-        run(&mut c, T0, arrive(6, "a", Lane::Auto));
+        run(&mut c, T0, arrive(s5090 + 2, "a", Lane::Auto));
         assert!(c.can_grant_cloud(T0));
         let mut out = Vec::new();
         assert!(c.grant_cloud(T0, &mut out));
-        assert_eq!(target(&out), ["6:best"]);
+        assert_eq!(target(&out), [format!("{}:best", s5090 + 2)]);
         assert!(!c.can_grant_cloud(T0));
         assert_eq!(c.check(), Ok(()));
     }
 
     #[test]
     fn local_wake_never_beats_the_wait_deadline() {
+        let s5090 = u64::from(Gpu::Rtx5090.slots());
         for age in [WAIT_LIMIT_MS - 1, WAIT_LIMIT_MS] {
             let mut c = Core::paced(false);
-            for id in 1..=5 {
+            for id in 1..=s5090 + 1 {
                 run(&mut c, T0, arrive(id, "a", Lane::Pinned(Gpu::Rtx5090)));
             }
             let now = T0.after(age);
@@ -2789,10 +2813,13 @@ mod tests {
                 },
             );
             if age < WAIT_LIMIT_MS {
-                assert_eq!(target(&wake), ["5:RTX 5090"]);
+                assert_eq!(target(&wake), [format!("{}:RTX 5090", s5090 + 1)]);
             } else {
                 assert!(wake.is_empty());
-                assert_eq!(target(&run(&mut c, now, Input::Tick)), ["5:Waited"]);
+                assert_eq!(
+                    target(&run(&mut c, now, Input::Tick)),
+                    [format!("{}:Waited", s5090 + 1)]
+                );
             }
         }
     }
@@ -2833,14 +2860,18 @@ mod tests {
         for no_local in [false, true] {
             let mut c = Core::paced(no_local);
             run(&mut c, T0, Input::Books(beat(&[("best", 55.0)])));
-            for id in 1..=9 {
+            for id in 1..=Gpu::TOTAL_SLOTS as u64 + 1 {
                 run(&mut c, T0, arrive(id, "a", Lane::Auto));
             }
             let mut out = Vec::new();
             c.pause_cloud(T0, 5000, &mut out);
             assert_eq!(
                 c.cards().map(|card| card.busy),
-                if no_local { [0, 0] } else { [4, 4] }
+                if no_local {
+                    [0, 0]
+                } else {
+                    [Gpu::Rtx5090.slots(), Gpu::Rtx3090.slots()]
+                }
             );
             assert!(!c.can_grant_cloud(T0.after(4999)));
             assert!(c.can_grant_cloud(T0.after(5000)));
@@ -2883,11 +2914,14 @@ mod tests {
     fn saturated_cloud_spills_then_refills_from_the_queue() {
         let mut c = Core::default();
         run(&mut c, T0, Input::Books(beat(&[("best", 55.0)])));
-        for i in 0..MAX_CLOUD as u64 + 9 {
+        for i in 0..MAX_CLOUD as u64 + Gpu::TOTAL_SLOTS as u64 + 1 {
             run(&mut c, T0, arrive(i, "", Lane::Auto));
         }
         assert_eq!(c.cloud_busy, MAX_CLOUD);
-        assert_eq!(c.cards.map(|g| g.busy), [4, 4]);
+        assert_eq!(
+            c.cards.map(|g| g.busy),
+            [Gpu::Rtx5090.slots(), Gpu::Rtx3090.slots()]
+        );
         assert_eq!(c.waiting.len(), 1);
         let woke = run(
             &mut c,
@@ -2896,29 +2930,43 @@ mod tests {
                 id: RequestId::new(0),
             },
         );
-        assert_eq!(target(&woke), [format!("{}:best", MAX_CLOUD + 8)]);
+        assert_eq!(
+            target(&woke),
+            [format!("{}:best", MAX_CLOUD + Gpu::TOTAL_SLOTS)]
+        );
         assert_eq!(c.cloud_busy, MAX_CLOUD);
     }
 
     #[test]
     fn pinned_chats_share_the_same_slots_and_do_not_block_the_other_card() {
         let mut c = Core::default();
-        for id in 1..=4 {
+        let s5090 = u64::from(Gpu::Rtx5090.slots());
+        let s3090 = u64::from(Gpu::Rtx3090.slots());
+        for id in 1..=s5090 {
             run(&mut c, T0, arrive(id, "a", Lane::Pinned(Gpu::Rtx5090)));
-            run(&mut c, T0, arrive(id + 4, "b", Lane::Pinned(Gpu::Rtx3090)));
         }
-        assert_eq!(c.cards().map(|g| g.busy), [4, 4]);
-        assert!(run(&mut c, T0, arrive(9, "c", Lane::Pinned(Gpu::Rtx5090))).is_empty());
-        assert!(run(&mut c, T0, arrive(10, "d", Lane::Auto)).is_empty());
+        for id in 1..=s3090 {
+            run(
+                &mut c,
+                T0,
+                arrive(100 + id, "b", Lane::Pinned(Gpu::Rtx3090)),
+            );
+        }
+        assert_eq!(
+            c.cards().map(|g| g.busy),
+            [Gpu::Rtx5090.slots(), Gpu::Rtx3090.slots()]
+        );
+        assert!(run(&mut c, T0, arrive(200, "c", Lane::Pinned(Gpu::Rtx5090))).is_empty());
+        assert!(run(&mut c, T0, arrive(201, "d", Lane::Auto)).is_empty());
         assert_eq!(
             target(&run(
                 &mut c,
                 T0,
                 Input::Cancelled {
-                    id: RequestId::new(5)
+                    id: RequestId::new(101)
                 }
             )),
-            ["10:RTX 3090"]
+            ["201:RTX 3090"]
         );
         assert_eq!(
             target(&run(
@@ -2928,15 +2976,18 @@ mod tests {
                     id: RequestId::new(1)
                 }
             )),
-            ["9:RTX 5090"]
+            ["200:RTX 5090"]
         );
-        assert_eq!(c.cards().map(|g| g.busy), [4, 4]);
+        assert_eq!(
+            c.cards().map(|g| g.busy),
+            [Gpu::Rtx5090.slots(), Gpu::Rtx3090.slots()]
+        );
     }
 
     fn broken(corrupt: impl FnOnce(&mut Core)) -> Result<(), Violation> {
         let mut c = Core::default();
         run(&mut c, T0, Input::Books(beat(&[("glm-5.4", 37.2)])));
-        for i in 0..9 {
+        for i in 0..=Gpu::TOTAL_SLOTS as u64 {
             run(&mut c, T0, arrive(i, &format!("x{i}"), Lane::Local));
         }
         run(&mut c, T0, arrive(100, "c", Lane::Auto));
@@ -2954,6 +3005,7 @@ mod tests {
 
     #[test]
     fn check_reports_each_broken_invariant() {
+        let waiter = RequestId::new(Gpu::TOTAL_SLOTS as u64);
         assert_eq!(broken(|_| ()), Ok(()));
         assert!(matches!(
             broken(|c| c.cards[0].busy -= 1),
@@ -2969,7 +3021,7 @@ mod tests {
         );
         assert_eq!(
             broken(|c| {
-                c.waiting.cancel(&None, RequestId::new(8));
+                c.waiting.cancel(&None, waiter);
                 c.waiting.push(&None, 0b111, RequestId::new(0));
             }),
             Err(Violation::Queue)
@@ -2985,7 +3037,7 @@ mod tests {
         );
         assert_eq!(
             broken(|c| {
-                let w = c.requests[&RequestId::new(8)].clone();
+                let w = c.requests[&waiter].clone();
                 for i in 0..MAX_WAITING as u64 {
                     let id = RequestId::new(5_000 + i);
                     c.requests.insert(id, w.clone());
@@ -3018,14 +3070,15 @@ mod tests {
     #[test]
     fn a_freed_card_skips_waiters_it_cannot_serve_and_keeps_arrival_order() {
         let mut c = Core::default();
-        for i in 0..8 {
+        let s5090 = u64::from(Gpu::Rtx5090.slots());
+        for i in 0..Gpu::TOTAL_SLOTS as u64 {
             run(&mut c, T0, arrive(i, &format!("busy{i}"), Lane::Local));
         }
         for (id, lane) in [
-            (10, Lane::Pinned(Gpu::Rtx3090)),
-            (11, Lane::Local),
-            (12, Lane::Pinned(Gpu::Rtx5090)),
-            (13, Lane::Pinned(Gpu::Rtx3090)),
+            (100, Lane::Pinned(Gpu::Rtx3090)),
+            (101, Lane::Local),
+            (102, Lane::Pinned(Gpu::Rtx5090)),
+            (103, Lane::Pinned(Gpu::Rtx3090)),
         ] {
             assert!(run(&mut c, T0, arrive(id, "w", lane)).is_empty());
         }
@@ -3039,11 +3092,14 @@ mod tests {
                 },
             ))
         };
-        assert_eq!(finish(&mut c, 0), [(11, Attempt::Local(Gpu::Rtx5090))]);
-        assert_eq!(finish(&mut c, 1), [(12, Attempt::Local(Gpu::Rtx5090))]);
+        assert_eq!(finish(&mut c, 0), [(101, Attempt::Local(Gpu::Rtx5090))]);
+        assert_eq!(finish(&mut c, 1), [(102, Attempt::Local(Gpu::Rtx5090))]);
         assert_eq!(finish(&mut c, 2), []);
-        assert_eq!(finish(&mut c, 4), [(10, Attempt::Local(Gpu::Rtx3090))]);
-        assert_eq!(finish(&mut c, 5), [(13, Attempt::Local(Gpu::Rtx3090))]);
+        assert_eq!(finish(&mut c, s5090), [(100, Attempt::Local(Gpu::Rtx3090))]);
+        assert_eq!(
+            finish(&mut c, s5090 + 1),
+            [(103, Attempt::Local(Gpu::Rtx3090))]
+        );
         assert_eq!(c.waiting.len(), 0);
     }
 
@@ -3051,7 +3107,8 @@ mod tests {
     fn the_alarm_names_the_next_moment_a_tick_matters() {
         let mut c = Core::default();
         assert_eq!(c.alarm(), None);
-        for i in 0..9 {
+        let waiter = Gpu::TOTAL_SLOTS as u64;
+        for i in 0..=waiter {
             run(&mut c, T0, arrive(i, &format!("s{i}"), Lane::Local));
         }
         assert_eq!(c.alarm(), Some(T0.after(WAIT_LIMIT_MS)));
@@ -3071,7 +3128,7 @@ mod tests {
         assert_eq!(c.alarm(), Some(back), "an early tick keeps the deadline");
         assert_eq!(
             dispatched(&run(&mut c, back, Input::Tick)),
-            [(8, Attempt::Local(Gpu::Rtx5090))]
+            [(waiter, Attempt::Local(Gpu::Rtx5090))]
         );
         // Request 0 already failed on the 5090, so only its wait limit is left.
         assert_eq!(c.alarm(), Some(failed_at.after(WAIT_LIMIT_MS)));

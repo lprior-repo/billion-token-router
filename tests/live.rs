@@ -223,9 +223,12 @@ async fn local_chat(client: &Client, base: &str, gpu: &str) -> Result<()> {
 }
 
 async fn gpu_wave(client: &Client, base: &str) -> Result<()> {
-    let mut pending = ["5090", "3090"]
+    use ai_deals_core::domain::Gpu;
+    let s5090 = u64::from(Gpu::Rtx5090.slots());
+    let s3090 = u64::from(Gpu::Rtx3090.slots());
+    let mut pending = [("5090", s5090 + 1), ("3090", s3090 + 1)]
         .into_iter()
-        .flat_map(|gpu| (0..5).map(move |_| local_chat(client, base, gpu)))
+        .flat_map(|(gpu, count)| (0..count).map(move |_| local_chat(client, base, gpu)))
         .collect::<FuturesUnordered<_>>();
     let mut sample = interval(Duration::from_millis(10));
     let mut saturated = false;
@@ -237,8 +240,8 @@ async fn gpu_wave(client: &Client, base: &str) -> Result<()> {
                 let state = status(client,base).await?;
                 let a = count(&state,"/cards/0/busy")?;
                 let b = count(&state,"/cards/1/busy")?;
-                ensure!(a <= 4 && b <= 4, "oversubscribed: {a}/{b}");
-                saturated |= a == 4 && b == 4 && count(&state,"/waiting")? == 2;
+                ensure!(a <= s5090 && b <= s3090, "oversubscribed: {a}/{b}");
+                saturated |= a == s5090 && b == s3090 && count(&state,"/waiting")? == 2;
             }
         }
     }
@@ -247,7 +250,11 @@ async fn gpu_wave(client: &Client, base: &str) -> Result<()> {
         "did not observe both cards saturated with two queued"
     );
     eprintln!(
-        "pins: 5/5 per GPU answered 32; busy=4+4 waiting=2 elapsed={:?}",
+        "pins: {}/{}; {}/{} answered 32; busy={s5090}+{s3090} waiting=2 elapsed={:?}",
+        s5090 + 1,
+        s5090 + 1,
+        s3090 + 1,
+        s3090 + 1,
         start.elapsed()
     );
     for body in [CHAT.to_owned(), CHAT.replace("\"auto\"", "\"local\"")] {
@@ -337,8 +344,9 @@ async fn live_gpu_pins_and_local_off() -> Result<()> {
             let s = status(&http, &base).await?;
             ensure!(s["no_local"] == no_local, "incorrect mode");
             let local = count(&s, "/ledger/local")?;
+            let expected_local = ai_deals_core::domain::Gpu::TOTAL_SLOTS as u64 + 4;
             ensure!(
-                local == if no_local { 0 } else { 12 },
+                local == if no_local { 0 } else { expected_local },
                 "unexpected local sends: {local}"
             );
             for field in [

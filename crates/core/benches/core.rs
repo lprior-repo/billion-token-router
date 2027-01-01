@@ -312,7 +312,7 @@ fn core_benches(c: &mut Criterion) {
                 || {
                     let mut core = Core::default();
                     let mut out = Vec::with_capacity(n as usize + 4);
-                    for i in 0..ai_deals_core::domain::Gpu::SLOTS {
+                    for i in 0..ai_deals_core::domain::Gpu::Rtx5090.slots() {
                         core.step(
                             NOW,
                             arrival(
@@ -351,7 +351,7 @@ fn core_benches(c: &mut Criterion) {
                     let mut core = Core::default().with_cloud_cap(10_000);
                     let mut out = Vec::with_capacity(n as usize + 64);
                     core.step(NOW, Input::Books(beat.clone()), &mut out);
-                    for i in 0..ai_deals_core::domain::Gpu::SLOTS {
+                    for i in 0..ai_deals_core::domain::Gpu::Rtx3090.slots() {
                         core.step(
                             NOW,
                             arrival(
@@ -360,6 +360,8 @@ fn core_benches(c: &mut Criterion) {
                             ),
                             &mut out,
                         );
+                    }
+                    for i in 0..ai_deals_core::domain::Gpu::Rtx5090.slots() {
                         core.step(
                             NOW,
                             arrival(
@@ -430,8 +432,10 @@ fn core_benches(c: &mut Criterion) {
     let blocked = || {
         let mut core = Core::default();
         let mut out = Vec::with_capacity(64);
-        (0..8).for_each(|i| core.step(NOW, arrival(i, Lane::Local), &mut out));
-        (8..10_008).for_each(|i| core.step(NOW, arrival(i, Lane::Pinned(Gpu::Rtx3090)), &mut out));
+        let total = Gpu::TOTAL_SLOTS as u64;
+        (0..total).for_each(|i| core.step(NOW, arrival(i, Lane::Local), &mut out));
+        (total..total + 10_000)
+            .for_each(|i| core.step(NOW, arrival(i, Lane::Pinned(Gpu::Rtx3090)), &mut out));
         (core, out)
     };
     g.bench_function("wake_with_10k_blocked_waiters", |b| {

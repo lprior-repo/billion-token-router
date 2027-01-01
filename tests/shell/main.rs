@@ -490,7 +490,7 @@ fn gpu_pins_share_the_router_and_session_end_releases_affinity() {
 }
 
 #[test]
-fn nine_concurrent_queue_for_slots() {
+fn local_requests_queue_behind_all_gpu_slots() {
     let fixture = fixture(
         "queue",
         (11403, 11000, 11001, 18446),
@@ -502,9 +502,10 @@ fn nine_concurrent_queue_for_slots() {
     );
     let router = fixture.router;
     let gpu_hits = fixture.gpu_hits.clone();
+    let total_slots = ai_deals_core::domain::Gpu::TOTAL_SLOTS;
     let case = async move {
         let mut tasks = Vec::new();
-        for _ in 0..9 {
+        for _ in 0..=total_slots {
             tasks.push(tokio::spawn(async move {
                 let body = chat_body("local", true);
                 send_request(
@@ -521,14 +522,24 @@ fn nine_concurrent_queue_for_slots() {
         tokio::time::sleep(Duration::from_secs(3)).await;
         let st = status_json_by(router).await;
         assert_u64(&st, "/waiting", 1);
-        assert_u64(&st, "/ledger/local", 8);
+        assert_u64(&st, "/ledger/local", total_slots as u64);
+        assert_u64(
+            &st,
+            "/cards/0/busy",
+            u64::from(ai_deals_core::domain::Gpu::Rtx5090.slots()),
+        );
+        assert_u64(
+            &st,
+            "/cards/1/busy",
+            u64::from(ai_deals_core::domain::Gpu::Rtx3090.slots()),
+        );
         for task in tasks {
             task.await.unwrap();
         }
         let st = status_json_by(router).await;
         assert_u64(&st, "/waiting", 0);
-        assert_u64(&st, "/ledger/local", 9);
-        assert_eq!(gpu_hits.load(Ordering::SeqCst), 9);
+        assert_u64(&st, "/ledger/local", (total_slots + 1) as u64);
+        assert_eq!(gpu_hits.load(Ordering::SeqCst), total_slots + 1);
         Ok(())
     };
     run_case(fixture, case);
