@@ -1,6 +1,6 @@
 # Billion Token Router
 
-A **2-cent** router for [Surplus AI](https://www.surplusintelligence.ai). It targets sellers asking at most **$0.02 per 1M output tokens**.
+A **5-cent** router for [Surplus AI](https://www.surplusintelligence.ai). It targets sellers asking at most **$0.05 per 1M output tokens**.
 
 > [!WARNING]
 > **This router is untrusted.** The sellers behind Surplus AI are third parties you don't know.
@@ -12,7 +12,7 @@ It serves an OpenAI-compatible API on `http://127.0.0.1:11400/v1`. The model `au
 
 - **Apple silicon, Intel Mac, Windows x64, and Linux x64** are supported. The router hot path uses the same async Rust implementation across platforms.
 - **Surplus AI only.** Your prompts go nowhere else.
-- **2 cents is a target, not a guarantee.** Surplus picks the seller, limited only by a minimum-discount filter. Input tokens are billed at the seller's own price, which isn't capped. Check your real spend in your Surplus account.
+- **5 cents is a target, not a guarantee.** Surplus picks the seller, limited only by a minimum-discount filter. Input tokens are billed at the seller's own price, which isn't capped. Check your real spend in your Surplus account.
 - A model is used only if its max-effort [Artificial Analysis](https://artificialanalysis.ai) score beats the baseline, a local Qwen model.
 
 ## Requirements

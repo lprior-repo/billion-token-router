@@ -1714,6 +1714,54 @@ mod tests {
     }
 
     #[test]
+    fn failover_walks_highest_aa_models_within_five_cent_cap() {
+        let mk = |id: &str, score: f64, out: u64| {
+            Market::new(
+                ModelId::try_from(id).unwrap(),
+                Score::try_from(score).unwrap(),
+                T0,
+                &[offer("s1", out)],
+                &Speeds::new(),
+                T0,
+            )
+            .unwrap()
+        };
+        let mut c = Core::default();
+        run(
+            &mut c,
+            T0,
+            Input::Books(Heartbeat::new(
+                T0,
+                Score::try_from(23.9).unwrap(),
+                vec![
+                    mk("over-cap", 60.0, 50_001),
+                    mk("model-d", 24.9, 7_500),
+                    mk("model-c", 27.8, 50_000),
+                    mk("model-a", 36.7, 45_560),
+                    mk("model-b", 33.5, 20_954),
+                ],
+            )),
+        );
+        let fail = || Input::Failed {
+            id: RequestId::new(1),
+            seller: Some(SellerId::try_from("s1").unwrap()),
+            cause: Cause::Status(503),
+        };
+        assert_eq!(
+            target(&run(&mut c, T0, arrive(1, "s", Lane::Auto))),
+            ["1:model-a"]
+        );
+        assert_eq!(target(&run(&mut c, T0, fail())), ["1:model-a"]);
+        assert_eq!(target(&run(&mut c, T0, fail())), ["1:model-b"]);
+        assert_eq!(target(&run(&mut c, T0, fail())), ["1:model-b"]);
+        assert_eq!(target(&run(&mut c, T0, fail())), ["1:model-c"]);
+        assert_eq!(target(&run(&mut c, T0, fail())), ["1:model-c"]);
+        assert_eq!(target(&run(&mut c, T0, fail())), ["1:model-d"]);
+        assert_eq!(target(&run(&mut c, T0, fail())), ["1:model-d"]);
+        assert_eq!(target(&run(&mut c, T0, fail())), ["1:RTX 5090"]);
+    }
+
+    #[test]
     fn a_pinned_model_is_never_substituted() {
         let pinned = |id: u64, session: &str, model: &str| {
             let Input::Arrive(mut arrival) = arrive(id, session, Lane::Auto) else {
@@ -1948,7 +1996,7 @@ mod tests {
         let usage = Usage {
             prompt: Tokens::new(1_000_000),
             completion: Tokens::new(1_000_000),
-            charged: Some(Spend::new(20_101)),
+            charged: Some(Spend::new(50_101)),
         };
         let out = run(
             &mut c,
@@ -2068,7 +2116,7 @@ mod tests {
             ModelId::try_from("best").unwrap(),
             Score::try_from(55.0).unwrap(),
             now,
-            &[offer("s1", 20_000), offer("s2", 20_001)],
+            &[offer("s1", 50_000), offer("s2", 50_001)],
             &Speeds::new(),
             now,
         )
@@ -2277,8 +2325,8 @@ mod tests {
                 },
             )
         };
-        assert!(charge(&mut c, 1, 20_000).is_empty());
-        assert_eq!(target(&charge(&mut c, 2, 20_001)), ["over:glm-5.4"]);
+        assert!(charge(&mut c, 1, 50_000).is_empty());
+        assert_eq!(target(&charge(&mut c, 2, 50_001)), ["over:glm-5.4"]);
         assert!(!c.is_ejected(&glm, T0));
         assert!(c.status(T0).ejected.is_empty());
         assert_eq!(c.ledger.overcharges, 1);
@@ -2480,7 +2528,7 @@ mod tests {
                 ],
             ))
         };
-        run(&mut c, T0, price_book(20_000));
+        run(&mut c, T0, price_book(50_000));
         assert_eq!(
             target(&run(&mut c, T0, arrive(1, "a", Lane::Auto))),
             ["1:claude-fable-5.2"]
@@ -2501,7 +2549,7 @@ mod tests {
                 usage: None,
             },
         );
-        run(&mut c, T0, price_book(20_001));
+        run(&mut c, T0, price_book(50_001));
         assert_eq!(
             target(&run(&mut c, T0, arrive(2, "a", Lane::Auto))),
             ["2:claude-opus-5.5"]

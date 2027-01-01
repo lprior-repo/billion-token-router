@@ -533,7 +533,7 @@ mod tests {
         let mut dead = offer("c", 0, 0);
         dead.healthy = false;
         let m = market(
-            &[offer("a", 0, 20_000), offer("b", 0, 20_001), dead],
+            &[offer("a", 0, 50_000), offer("b", 0, 50_001), dead],
             &Speeds::new(),
         );
         assert_eq!(
@@ -556,14 +556,14 @@ mod tests {
     fn a_single_micro_over_cap_requires_a_stricter_gate_or_another_route() {
         for (risk, expected) in [(8_500, 92), (12_000, 89), (20_000, 81), (20_001, 80)] {
             let m = market(
-                &[offer("ih", 2_000, 10_000), offer("ih", risk, 20_001)],
+                &[offer("ih", 2_000, 10_000), offer("ih", risk, 50_001)],
                 &Speeds::new(),
             );
             let r = m.route(None).unwrap();
             assert_eq!((r.floor.get(), r.output), (expected, Micro::new(10_000)));
         }
         let m = market(
-            &[offer("ih", 12_000, 20_000), offer("ih", 11_000, 20_001)],
+            &[offer("ih", 12_000, 50_000), offer("ih", 11_000, 50_001)],
             &Speeds::new(),
         );
         assert!(m.route(None).is_none());
@@ -778,5 +778,45 @@ mod tests {
         let order: Vec<_> = beat.candidates(NOW).map(|m| m.model.as_str()).collect();
         assert_eq!(order, ["sol", "dsk", "qwen-cheap", "glm-5.4", "luna"]);
         assert_eq!(beat.candidates(NOW.after(TTL_MS)).count(), 0);
+    }
+
+    #[test]
+    fn heartbeat_ranks_highest_aa_within_five_cent_cap() {
+        let mk = |id: &str, score: f64, out: u64| {
+            Market::new(
+                ModelId::try_from(id).unwrap(),
+                Score::try_from(score).unwrap(),
+                NOW,
+                &[offer("s", 1_000, out)],
+                &Speeds::new(),
+                NOW,
+            )
+            .unwrap()
+        };
+        let beat = Heartbeat::new(
+            NOW,
+            Score::try_from(23.9).unwrap(),
+            vec![
+                mk("too-pricey", 60.0, 50_001),
+                mk("flash-lite", 24.9, 7_500),
+                mk("inkling", 27.8, 50_000),
+                mk("mistral-flash", 36.7, 45_560),
+                mk("mistral-nano", 33.5, 20_954),
+                mk("local-or-worse", 23.9, 1_000),
+            ],
+        );
+        let order: Vec<_> = beat
+            .routes(NOW)
+            .map(|(m, r)| (m.model.as_str(), r.output.get()))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("mistral-flash", 45_560),
+                ("mistral-nano", 20_954),
+                ("inkling", 50_000),
+                ("flash-lite", 7_500),
+            ]
+        );
     }
 }

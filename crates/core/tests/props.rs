@@ -35,7 +35,7 @@ fn seller_id() -> impl Strategy<Value = SellerId> {
 fn price() -> impl Strategy<Value = Option<Number>> {
     prop_oneof![
         Just(None),
-        (0..20_000u64).prop_map(|n| Some(Number::from(n))),
+        (0..CAP.get()).prop_map(|n| Some(Number::from(n))),
         any::<u64>().prop_map(|n| Some(Number::from(n))),
         (0.0f64..999_999.0f64).prop_map(|f| Some(Number::from_f64(f).unwrap())),
     ]
