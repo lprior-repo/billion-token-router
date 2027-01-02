@@ -14,6 +14,7 @@ mod recovery;
 pub mod retry;
 mod telemetry;
 mod tiers;
+mod trace;
 use crate::benchmark::Benchmarks;
 use crate::heartbeat::{self, SpeedCache, now};
 use crate::plan::{self, Tuning};
@@ -211,6 +212,7 @@ struct Hub<U> {
     limits: Limits,
     ledger: Mutex<Ledger>,
     diagnostics: telemetry::Diagnostics,
+    traces: trace::Traces,
     upstream: U,
     http: reqwest::Client,
     next: AtomicU64,
@@ -661,6 +663,7 @@ impl<U> Drop for Relay<U> {
         // The client left mid-relay: bill what the tail shows, if anything.
         if self.exchange.open() {
             let id = self.lease.id;
+            self.lease.hub.traces.stream_end(id, false);
             let usage = self.exchange.finish();
             unresolved(id, self.surplus, usage.as_ref());
             if usage.is_some() {
@@ -687,6 +690,7 @@ impl<U: Upstream> Relay<U> {
 
     async fn settle(&mut self, completed: bool) -> anyhow::Result<()> {
         let id = self.lease.id;
+        self.lease.hub.traces.stream_end(id, completed);
         let usage = self.exchange.finish();
         unresolved(id, self.surplus, usage.as_ref());
         self.lease.hub.apply(Input::Finished { id, usage });
@@ -1205,11 +1209,11 @@ async fn execute<U: Upstream>(
     let (tx, mut rx) = mpsc::channel(1);
     let mut arrival = plan::arrival(id, headers, body, len);
     arrival.blocked_venues = plan::blocked_venues(headers, &shell.tuning);
-    if pin.is_none()
+    let incompatible = pin.is_none()
         && arrival.blocked_venues & Venue::UnusedMarket.bit() == 0
         && arrival.lane != Lane::Local
-        && !body.unused_compatible()
-    {
+        && !body.unused_compatible();
+    if incompatible {
         arrival.blocked_venues |= Venue::UnusedMarket.bit();
     }
     arrival.independent_credits = plan::independent_credits(headers, &shell.tuning);
@@ -1217,6 +1221,13 @@ async fn execute<U: Upstream>(
         arrival.lane = Lane::Pinned(gpu);
         arrival.only = None;
     }
+    shell.hub.traces.admit(
+        id,
+        arrival.lane,
+        body.stream,
+        arrival.blocked_venues,
+        incompatible,
+    );
     let local_request = matches!(arrival.lane, Lane::Local | Lane::Pinned(_));
     let context = arrival.context;
     if !local_request {
@@ -1277,7 +1288,15 @@ async fn execute<U: Upstream>(
                 "billion-token-router: route exceeds the request tier's output cap",
             );
         }
-        match attempt(&lease, body, &dispatch, headers, &shell.tuning).await {
+        let started = Instant::now();
+        let outcome = attempt(&lease, body, &dispatch, headers, &shell.tuning).await;
+        let elapsed = started.elapsed();
+        shell.hub.traces.attempt(id, &dispatch, elapsed, &outcome);
+        shell
+            .hub
+            .diagnostics
+            .attempt(&dispatch.attempt, &outcome, elapsed);
+        match outcome {
             Outcome::Revoked => {
                 shell.hub.with(|l| {
                     l.core.revoke_cloud(shell.hub.at(), id, &mut l.effects);
@@ -1468,6 +1487,7 @@ fn new_hub_with_broker<U>(
         epoch: now(),
         boot: Instant::now(),
         diagnostics: telemetry::Diagnostics::default(),
+        traces: trace::Traces::default(),
         ledger: Mutex::new(Ledger {
             core,
             feedback,
@@ -1684,6 +1704,7 @@ fn build_redacted_app<U: Upstream>(
         .route("/status.json", get(cloud::status_json::<U>))
         .route("/metrics", get(telemetry::metrics::<U>))
         .route("/logs", get(telemetry::logs::<U>))
+        .route("/diagnostics/requests/{pid}/{id}", get(trace::request::<U>))
         .route("/internal/ready", get(ready::<U>))
         .layer(DefaultBodyLimit::max(ai_deals_core::wire::MAX_BODY))
         .with_state(shell);

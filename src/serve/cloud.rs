@@ -10,8 +10,18 @@ use axum::{
     response::Response,
 };
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
+use prometheus_client::{
+    encoding::EncodeLabelSet,
+    metrics::{
+        counter::{ConstCounter, Counter},
+        family::Family,
+        gauge::{ConstGauge, Gauge},
+    },
+    registry::Registry,
+};
 use serde::Serialize;
 use std::fmt::Write as _;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 use tokio::{sync::Notify, time::Instant};
 
@@ -229,6 +239,92 @@ async fn durable_status<U>(hub: &Hub<U>) -> DurableStatus {
     match hub.broker.as_ref() {
         None => DurableStatus::Standalone,
         Some(broker) => durable_summary(broker).await,
+    }
+}
+
+pub(super) async fn register_metrics<U>(
+    registry: &mut Registry,
+    hub: &Hub<U>,
+    snapshot: &Snapshot,
+) {
+    let durable = durable_status(hub).await;
+    register_durable_metrics(registry, durable);
+    register_venue_metrics(registry, snapshot);
+}
+
+fn register_durable_metrics(registry: &mut Registry, status: DurableStatus) {
+    let configured = i64::from(!matches!(&status, DurableStatus::Standalone));
+    let ready = i64::from(matches!(&status, DurableStatus::Ready(_)));
+    registry.register(
+        "durable_configured",
+        "Whether a durable broker is configured",
+        ConstGauge::new(configured),
+    );
+    registry.register(
+        "durable_ready",
+        "Whether the durable broker summary is ready",
+        ConstGauge::new(ready),
+    );
+    let DurableStatus::Ready(counters) = status else {
+        return;
+    };
+    for (name, help, value) in [
+        (
+            "durable_attempts",
+            "Durable attempts started",
+            counters.attempts,
+        ),
+        (
+            "durable_completed",
+            "Durable attempts completed",
+            counters.completed,
+        ),
+        ("durable_failed", "Durable attempts failed", counters.failed),
+        (
+            "durable_unknown",
+            "Failed durable attempts with unknown outcomes",
+            counters.unknown,
+        ),
+        (
+            "durable_observed_microdollars",
+            "Observed durable usage in microdollars",
+            counters.cost_micro,
+        ),
+    ] {
+        registry.register(name, help, ConstCounter::new(value));
+    }
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct VenueLabels {
+    venue: &'static str,
+}
+
+fn register_venue_metrics(registry: &mut Registry, snapshot: &Snapshot) {
+    let cooldown = Family::<VenueLabels, Gauge<u64, AtomicU64>>::default();
+    let starts = Family::<VenueLabels, Gauge<f64, AtomicU64>>::default();
+    let responses = Family::<VenueLabels, Counter>::default();
+    let cooldowns = Family::<VenueLabels, Counter>::default();
+    registry.register(
+        "venue_cooldown_milliseconds",
+        "Remaining venue cooldown",
+        cooldown.clone(),
+    );
+    registry.register(
+        "venue_starts_per_second",
+        "Current venue start rate limit",
+        starts.clone(),
+    );
+    registry.register("venue_429", "Venue rate limit responses", responses.clone());
+    registry.register("venue_cooldowns", "Venue cooldowns", cooldowns.clone());
+    for (venue, metrics) in &snapshot.venue_rate_limits {
+        let labels = VenueLabels { venue };
+        cooldown.get_or_create(&labels).set(metrics.cooldown_ms);
+        starts.get_or_create(&labels).set(metrics.starts_per_second);
+        responses
+            .get_or_create(&labels)
+            .inc_by(metrics.responses_429);
+        cooldowns.get_or_create(&labels).inc_by(metrics.cooldowns);
     }
 }
 

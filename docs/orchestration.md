@@ -340,6 +340,57 @@ paths, credentials, or generation/session identifiers. Unknown outcomes can stil
 observed usage and contribute to the cost total. Pruned history and missing
 usage mean the durable summary is not a complete financial ledger in any case.
 
+### Request diagnostics
+
+Unused integration scope is `/api/v1/marketplace` plus per-model
+`/api/v1/marketplace/{model}` discovery, with `/v1/chat/completions` for
+downstream inference. The router's `/v1/models` is its own tier catalog, not an
+Unused passthrough. `/v1/messages`, `count_tokens` and `/v1/responses` are not
+proxied.
+
+After a chat response, copy its numeric `x-ai-deals-worker-pid` and
+`x-ai-deals-request-id` headers into these lookups:
+
+```sh
+curl http://127.0.0.1:11400/diagnostics/requests/$WORKER_PID/$REQUEST_ID
+curl http://127.0.0.1:11400/metrics
+```
+
+Each worker retains 1024 recent request IDs locally. A 404 means the ID is
+unknown, was evicted, or belongs to another worker generation. The lookup is
+metadata-only: no prompt, API key or session is returned, and it does not
+capture traffic. `committed` describes the dispatch, not successful completion
+of the final downstream stream; check `response_status` and `stream_completed`
+separately. Unknown (`uncertain`) outcomes are not automatically retried.
+
+### OpenMetrics and Prometheus
+
+`/metrics` serves OpenMetrics. For Prometheus on the same host or network
+namespace, a minimal scrape job is:
+
+```yaml
+scrape_configs:
+  - job_name: billion-token-router
+    static_configs:
+      - targets: ["127.0.0.1:11400"]
+```
+
+Useful queries:
+
+```promql
+sum by (venue, outcome) (rate(ai_deals_dispatches_total[5m]))
+histogram_quantile(0.95, sum by (venue, le) (rate(ai_deals_dispatch_seconds_bucket[5m])))
+ai_deals_venue_cooldown_milliseconds
+ai_deals_durable_configured != ai_deals_durable_ready
+increase(ai_deals_durable_unknown_total[1h])
+```
+
+Dispatch outcomes are `committed`, `failed`, `revoked`, `uncertain` and
+`durable_error`. Venue labels are only `local`, `unused_market` and `surplus`;
+metrics contain no raw model, seller, request or session IDs. The durable
+comparison exposes a configured broker that is not ready, while the final
+query counts newly unknown durable attempts.
+
 ## Verification boundaries
 
 The ordinary `serve::run` path consumes `BTR_WORKER_SOCKET` and

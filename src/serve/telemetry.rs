@@ -11,8 +11,13 @@ use axum::{
 };
 use parking_lot::Mutex;
 use prometheus_client::{
-    encoding::text::encode,
-    metrics::{counter::ConstCounter, gauge::ConstGauge, histogram::Histogram},
+    encoding::{EncodeLabelSet, text::encode},
+    metrics::{
+        counter::{ConstCounter, Counter},
+        family::Family,
+        gauge::ConstGauge,
+        histogram::Histogram,
+    },
     registry::Registry,
 };
 use serde::Serialize;
@@ -20,6 +25,41 @@ use std::{collections::VecDeque, sync::atomic::Ordering};
 use tokio::time::Instant;
 
 const HISTORY: usize = 512;
+const VENUES: [&str; 3] = ["local", "surplus", "unused_market"];
+const OUTCOMES: [&str; 5] = [
+    "committed",
+    "failed",
+    "uncertain",
+    "revoked",
+    "durable_error",
+];
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct DispatchLabels {
+    venue: &'static str,
+    outcome: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct VenueLabels {
+    venue: &'static str,
+}
+
+type DispatchSeconds = Family<VenueLabels, Histogram, fn() -> Histogram>;
+
+fn venue(attempt: &Attempt) -> &'static str {
+    match attempt {
+        Attempt::Cloud(route) => route.venue.as_str(),
+        Attempt::Local(_) => "local",
+    }
+}
+
+fn duration_histogram() -> Histogram {
+    Histogram::new([
+        0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.005, 0.01, 0.1, 0.5, 1., 5.,
+        10., 30., 60., 120., 300., 600.,
+    ])
+}
 
 #[derive(Serialize)]
 struct Entry {
@@ -41,6 +81,7 @@ pub(super) enum Direction {
 #[serde(tag = "event", rename_all = "snake_case")]
 enum Event {
     AttemptFailed {
+        venue: &'static str,
         model: Option<ModelId>,
         gpu: Option<Gpu>,
         cause: Cause,
@@ -70,16 +111,26 @@ struct History {
 pub(super) struct Diagnostics {
     history: Mutex<History>,
     latency: Histogram,
+    dispatches: Family<DispatchLabels, Counter>,
+    dispatch_seconds: DispatchSeconds,
 }
 
 impl Default for Diagnostics {
     fn default() -> Self {
+        let dispatches = Family::default();
+        let dispatch_seconds =
+            Family::new_with_constructor(duration_histogram as fn() -> Histogram);
+        for venue in VENUES {
+            drop(dispatch_seconds.get_or_create(&VenueLabels { venue }));
+            for outcome in OUTCOMES {
+                drop(dispatches.get_or_create(&DispatchLabels { venue, outcome }));
+            }
+        }
         Self {
             history: Mutex::default(),
-            latency: Histogram::new([
-                0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.005, 0.01, 0.1, 0.5,
-                1., 5., 10., 30., 60., 120., 300., 600.,
-            ]),
+            latency: duration_histogram(),
+            dispatches,
+            dispatch_seconds,
         }
     }
 }
@@ -124,6 +175,28 @@ impl Diagnostics {
         }
     }
 
+    pub(super) fn attempt(
+        &self,
+        attempt: &Attempt,
+        outcome: &super::Outcome,
+        elapsed: std::time::Duration,
+    ) {
+        let venue = venue(attempt);
+        let outcome = match outcome {
+            super::Outcome::Committed(_) => "committed",
+            super::Outcome::Failed(..) => "failed",
+            super::Outcome::Uncertain(..) => "uncertain",
+            super::Outcome::Revoked => "revoked",
+            super::Outcome::Durable(_) => "durable_error",
+        };
+        self.dispatches
+            .get_or_create(&DispatchLabels { venue, outcome })
+            .inc();
+        self.dispatch_seconds
+            .get_or_create(&VenueLabels { venue })
+            .observe(elapsed.as_secs_f64());
+    }
+
     pub(super) fn stream_failed(&self, id: RequestId, direction: Direction) {
         self.record(id, Event::StreamFailed { direction });
     }
@@ -142,6 +215,7 @@ impl<U> Hub<U> {
         self.diagnostics.record(
             id,
             Event::AttemptFailed {
+                venue: venue(attempt),
                 model,
                 gpu,
                 cause,
@@ -182,6 +256,10 @@ pub(super) async fn chat<U: Upstream>(
     let mut response = super::chat(&shell, id, pin, headers, body).await;
     pending.responded = true;
     let elapsed = started.elapsed();
+    shell
+        .hub
+        .traces
+        .response(id, response.status().as_u16(), elapsed);
     diagnostics.latency.observe(elapsed.as_secs_f64());
     diagnostics.record(
         id,
@@ -190,9 +268,9 @@ pub(super) async fn chat<U: Upstream>(
             elapsed_ms: elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
         },
     );
-    response
-        .headers_mut()
-        .insert("x-ai-deals-request-id", id.get().into());
+    let headers = response.headers_mut();
+    headers.insert("x-ai-deals-request-id", id.get().into());
+    headers.insert("x-ai-deals-worker-pid", std::process::id().into());
     response
 }
 
@@ -212,6 +290,17 @@ pub(super) async fn metrics<U: Upstream>(State(shell): State<Shell<U>>) -> Respo
         "Chat latency to response headers including queueing",
         diag.latency.clone(),
     );
+    registry.register(
+        "dispatches",
+        "Dispatch attempts by venue and outcome",
+        diag.dispatches.clone(),
+    );
+    registry.register(
+        "dispatch_seconds",
+        "Dispatch attempt duration by venue",
+        diag.dispatch_seconds.clone(),
+    );
+    super::cloud::register_metrics(&mut registry, &shell.hub, &snapshot).await;
     let mut text = String::new();
     if encode(&mut text, &registry).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -347,4 +436,54 @@ fn gauges(registry: &mut Registry, snapshot: &super::cloud::Snapshot, draining: 
         "Remaining shared cloud cooldown",
         ConstGauge::new(rate.cooldown_ms),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_families(diagnostics: &Diagnostics) -> String {
+        let mut registry = Registry::with_prefix("ai_deals");
+        registry.register(
+            "dispatches",
+            "Dispatch attempts by venue and outcome",
+            diagnostics.dispatches.clone(),
+        );
+        registry.register(
+            "dispatch_seconds",
+            "Dispatch attempt duration by venue",
+            diagnostics.dispatch_seconds.clone(),
+        );
+        let mut text = String::new();
+        encode(&mut text, &registry).expect("dispatch metrics should encode");
+        text
+    }
+
+    #[test]
+    fn dispatch_families_keep_fixed_cardinality() {
+        let text = encode_families(&Diagnostics::default());
+        assert_eq!(text.matches("ai_deals_dispatches_total{").count(), 15);
+        assert_eq!(text.matches("ai_deals_dispatch_seconds_count{").count(), 3);
+        for venue in VENUES {
+            for outcome in OUTCOMES {
+                let labels = format!("venue=\"{venue}\",outcome=\"{outcome}\"");
+                assert!(text.contains(&labels), "missing {labels}");
+            }
+        }
+    }
+
+    #[test]
+    fn local_revoked_attempt_uses_preinitialized_series() {
+        let diagnostics = Diagnostics::default();
+        diagnostics.attempt(
+            &Attempt::Local(Gpu::Rtx5090),
+            &super::super::Outcome::Revoked,
+            std::time::Duration::from_millis(1),
+        );
+        let text = encode_families(&diagnostics);
+        assert_eq!(text.matches("ai_deals_dispatches_total{").count(), 15);
+        assert_eq!(text.matches("ai_deals_dispatch_seconds_count{").count(), 3);
+        assert!(text.contains("ai_deals_dispatches_total{venue=\"local\",outcome=\"revoked\"} 1"));
+        assert!(text.contains("ai_deals_dispatch_seconds_count{venue=\"local\"} 1"));
+    }
 }

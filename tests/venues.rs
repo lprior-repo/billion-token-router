@@ -298,7 +298,7 @@ async fn run_venues_with_main(
     result.unwrap();
 }
 
-async fn streaming_reply(router: Router) -> (Vec<u8>, Option<String>) {
+async fn streaming_reply(router: Router) -> (Vec<u8>, Option<String>, Value) {
     let body = json!({"model":"auto","messages":[{"role":"user","content":format!("hi {SURPLUS} {UNUSED}")}],"max_tokens":50,"stream":true,
         "provider":["unexpected"],"provider_order":["unexpected"],"si_route":{"objective":"speed"}});
     let request = Request::post("/v1/chat/completions")
@@ -306,8 +306,9 @@ async fn streaming_reply(router: Router) -> (Vec<u8>, Option<String>) {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
-    let response = router.oneshot(request).await.unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers().clone();
     assert_eq!(
         response.headers()[header::CONTENT_TYPE],
         "text/event-stream"
@@ -332,7 +333,9 @@ async fn streaming_reply(router: Router) -> (Vec<u8>, Option<String>) {
             None => break,
         }
     }
-    (received, error)
+    let trace = diagnostic(router, &headers).await;
+    assert_eq!(trace["response_status"], 200);
+    (received, error, trace)
 }
 
 #[tokio::test]
@@ -349,7 +352,9 @@ async fn committed_sse_eof_is_unknown_and_never_replayed() {
         true,
     );
     run_venues(si, um, async |router, client, _broker| {
-        let (received, error) = streaming_reply(router).await;
+        let (received, error, trace) = streaming_reply(router).await;
+        assert_eq!(trace["stream_completed"], false);
+        assert_eq!(trace["attempts"][0]["outcome"], "committed");
         let text = String::from_utf8(received).unwrap();
         assert!(text.contains(VISIBLE), "{text}");
         assert!(error.is_some(), "premature EOF must fail the response body");
@@ -377,7 +382,9 @@ async fn explicit_sse_error_tail_is_an_unknown_failure_without_replay() {
         false,
     );
     run_venues(si, um, async |router, client, _broker| {
-        let (received, error) = streaming_reply(router).await;
+        let (received, error, trace) = streaming_reply(router).await;
+        assert_eq!(trace["stream_completed"], false);
+        assert_eq!(trace["attempts"][0]["outcome"], "committed");
         let text = String::from_utf8(received).unwrap();
         assert!(text.contains("visible before error"), "{text}");
         assert!(text.contains("upstream failed"), "{text}");
@@ -413,7 +420,10 @@ async fn precommit_sse_price_limit_retries_with_supply_cooldown() {
         false,
     );
     run_venues(si, um, async |router, client, _broker| {
-        let (received, error) = streaming_reply(router.clone()).await;
+        let (received, error, trace) = streaming_reply(router.clone()).await;
+        assert_eq!(trace["stream_completed"], true);
+        assert_eq!(trace["attempts"][0]["error_class"], "supply_unavailable");
+        assert_eq!(trace["attempts"][1]["venue"], "surplus");
         let text = String::from_utf8(received).unwrap();
         assert!(text.contains("surplus streamed"), "{text}");
         assert_eq!(error, None);
@@ -505,7 +515,7 @@ async fn turn(
     expected: StatusCode,
     route: &str,
     session: Option<&str>,
-) {
+) -> HeaderMap {
     let body = json!({"model":model,"messages":[{"role":"user","content":format!("hi {SURPLUS} {UNUSED}")}],"max_tokens":50,
         "provider":["unexpected"],"provider_order":["unexpected"],"si_route":{"objective":"speed"}});
     let request = Request::post("/v1/chat/completions")
@@ -537,6 +547,117 @@ async fn turn(
             "account rejected **redacted** **redacted**"
         );
     }
+    parts.headers
+}
+
+fn numeric_header(headers: &HeaderMap, name: &'static str) -> u64 {
+    let value = headers
+        .get(name)
+        .unwrap_or_else(|| panic!("missing {name}"))
+        .to_str()
+        .unwrap();
+    assert!(!value.is_empty(), "empty {name}");
+    assert!(
+        value.bytes().all(|byte| byte.is_ascii_digit()),
+        "non-numeric {name}: {value}"
+    );
+    value.parse().unwrap()
+}
+
+async fn diagnostic(router: Router, headers: &HeaderMap) -> Value {
+    let worker_pid = numeric_header(headers, "x-ai-deals-worker-pid");
+    let request_id = numeric_header(headers, "x-ai-deals-request-id");
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get(format!("/diagnostics/requests/{worker_pid}/{request_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let trace: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(trace["worker_pid"], json!(worker_pid));
+    assert_eq!(trace["request_id"], json!(request_id));
+    for path in [
+        format!("/diagnostics/requests/{}/{request_id}", worker_pid + 1),
+        format!("/diagnostics/requests/{worker_pid}/{}", request_id + 1),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    trace
+}
+
+async fn metrics(router: Router) -> String {
+    let response = router
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    String::from_utf8(body.to_vec()).unwrap()
+}
+
+fn metric_value(metrics: &str, name: &str, expected: &[(&str, &str)]) -> Option<f64> {
+    metrics.lines().find_map(|line| {
+        let rest = line.strip_prefix(name)?;
+        let (labels, value) = if let Some(rest) = rest.strip_prefix('{') {
+            rest.split_once("} ")?
+        } else {
+            ("", rest.strip_prefix(' ')?)
+        };
+        let actual = if labels.is_empty() {
+            Vec::new()
+        } else {
+            labels.split(',').collect::<Vec<_>>()
+        };
+        let expected = expected
+            .iter()
+            .map(|(key, value)| format!("{key}=\"{value}\""))
+            .collect::<Vec<_>>();
+        if actual.len() != expected.len()
+            || !expected
+                .iter()
+                .all(|label| actual.contains(&label.as_str()))
+        {
+            return None;
+        }
+        value.trim().parse().ok()
+    })
+}
+
+fn has_dispatch(metrics: &str, outcome: &str, venue: &str) -> bool {
+    metric_value(
+        metrics,
+        "ai_deals_dispatches_total",
+        &[("outcome", outcome), ("venue", venue)],
+    ) == Some(1.0)
+}
+
+fn assert_metric(metrics: &str, name: &str, labels: &[(&str, &str)], expected: f64) {
+    assert_eq!(
+        metric_value(metrics, name, labels),
+        Some(expected),
+        "unexpected metric {name}"
+    );
+}
+
+fn assert_type_once(metrics: &str, family: &str) {
+    let prefix = format!("# TYPE {family} ");
+    let count = metrics
+        .lines()
+        .filter(|line| line.starts_with(&prefix))
+        .count();
+    assert_eq!(count, 1, "unexpected TYPE count for {family}");
 }
 
 const A: &str = "surplus/glm-5.4@a";
@@ -864,12 +985,17 @@ async fn incompatible_request_stays_on_surplus_with_field_unchanged() {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .unwrap();
-        let response = router.oneshot(request).await.unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers()["x-ai-deals-route"],
             format!("surplus/{MODEL}@s1")
         );
+        let headers = response.headers().clone();
+        drop(response);
+        let trace = diagnostic(router, &headers).await;
+        assert_eq!(trace["response_status"], json!(200));
+        assert_eq!(trace["unused_incompatible"], json!(true));
     })
     .await;
     let calls = calls.lock();
@@ -880,7 +1006,96 @@ async fn incompatible_request_stays_on_surplus_with_field_unchanged() {
 
 #[tokio::test]
 async fn unused_payment_failure_retries_same_model_on_surplus() {
-    let calls = exercise(UNUSED, true, StatusCode::PAYMENT_REQUIRED, StatusCode::OK).await;
+    let calls = Calls::default();
+    let si = market(surplus(MODEL, 1000), false, StatusCode::OK, calls.clone());
+    let um = market(
+        unused(MODEL),
+        true,
+        StatusCode::PAYMENT_REQUIRED,
+        calls.clone(),
+    );
+    run_venues(si, um, async |router, _client, _broker| {
+        let headers = turn(
+            router.clone(),
+            UNUSED,
+            "only/glm-5.4",
+            StatusCode::OK,
+            "surplus/glm-5.4@s1",
+            None,
+        )
+        .await;
+        let upstream_session = calls.lock()[0].headers["x-session-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let trace = diagnostic(router.clone(), &headers).await;
+        assert_eq!(trace["response_status"], json!(200));
+        assert_eq!(trace["unused_incompatible"], json!(false));
+        let attempts = trace["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 2, "unexpected attempt count");
+        assert_eq!(attempts[0]["venue"], json!("unused_market"));
+        assert_eq!(attempts[0]["outcome"], json!("failed"));
+        assert_eq!(attempts[1]["venue"], json!("surplus"));
+        assert_eq!(attempts[1]["outcome"], json!("committed"));
+        let metrics = metrics(router).await;
+        assert!(
+            has_dispatch(&metrics, "failed", "unused_market"),
+            "missing failed unused_market dispatch"
+        );
+        assert!(
+            has_dispatch(&metrics, "committed", "surplus"),
+            "missing committed surplus dispatch"
+        );
+        for venue in ["unused_market", "surplus"] {
+            assert_metric(
+                &metrics,
+                "ai_deals_dispatch_seconds_count",
+                &[("venue", venue)],
+                1.0,
+            );
+            assert!(
+                metric_value(
+                    &metrics,
+                    "ai_deals_venue_cooldown_milliseconds",
+                    &[("venue", venue)],
+                )
+                .is_some(),
+                "missing venue cooldown metric"
+            );
+        }
+        assert_metric(&metrics, "ai_deals_durable_ready", &[], 1.0);
+        assert_metric(&metrics, "ai_deals_durable_completed_total", &[], 1.0);
+        assert_metric(&metrics, "ai_deals_durable_failed_total", &[], 1.0);
+        for family in [
+            "ai_deals_dispatches",
+            "ai_deals_dispatch_seconds",
+            "ai_deals_durable_ready",
+            "ai_deals_durable_completed",
+            "ai_deals_durable_failed",
+            "ai_deals_venue_cooldown_milliseconds",
+        ] {
+            assert_type_once(&metrics, family);
+        }
+        let message = format!("hi {SURPLUS} {UNUSED}");
+        let serialized = trace.to_string();
+        for sensitive in [
+            SURPLUS,
+            UNUSED,
+            "untrusted-id",
+            "private-root",
+            upstream_session.as_str(),
+            message.as_str(),
+            "hi **redacted** **redacted**",
+        ] {
+            assert!(
+                !serialized.contains(sensitive),
+                "diagnostic redaction failed"
+            );
+            assert!(!metrics.contains(sensitive), "metrics redaction failed");
+        }
+    })
+    .await;
+    let calls = calls.lock();
     assert_eq!(calls.len(), 2);
     verify(&calls[0], true, UNUSED);
     verify(&calls[1], false, SURPLUS);
