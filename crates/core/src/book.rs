@@ -763,6 +763,10 @@ pub struct Heartbeat {
     #[serde(skip)]
     ready: Vec<(usize, Arc<Route>)>,
     #[serde(skip)]
+    pub(crate) quality_filtered: u8,
+    #[serde(skip)]
+    pub(crate) price_filtered: u8,
+    #[serde(skip)]
     policy: RoutingPolicy,
     #[serde(skip)]
     policy_revision: u64,
@@ -806,12 +810,23 @@ impl Heartbeat {
             maximum_output_price: policy.maximum_output_price.min(cap),
             ..policy
         };
-        markets.retain(|m| m.score.qualifies(local) && !m.sellers.is_empty());
+        let mut quality_filtered = 0;
+        let mut price_filtered = 0;
+        markets.retain(|m| {
+            if !m.score.qualifies(local) {
+                quality_filtered |= m.venue.bit();
+                return false;
+            }
+            !m.sellers.is_empty()
+        });
         let mut pairs: Vec<(Market, Arc<Route>)> = markets
             .into_iter()
             .filter_map(|m| {
-                let route = Arc::new(m.route_with_policy(None, &policy)?);
-                Some((m, route))
+                let Some(route) = m.route_with_policy(None, &policy) else {
+                    price_filtered |= m.venue.bit();
+                    return None;
+                };
+                Some((m, Arc::new(route)))
             })
             .collect();
         pairs.sort_by(|(am, ar), (bm, br)| {
@@ -849,6 +864,8 @@ impl Heartbeat {
             local,
             markets,
             ready,
+            quality_filtered,
+            price_filtered,
             policy,
             policy_revision,
             main: None,

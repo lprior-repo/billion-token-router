@@ -7,6 +7,7 @@ mod cloud;
 #[path = "credentials.rs"]
 mod credentials;
 mod drain;
+mod flow;
 #[cfg(test)]
 mod grants;
 mod ingress;
@@ -199,6 +200,7 @@ fn unreadable() -> Bytes {
 
 struct Ledger {
     core: Core,
+    flow: flow::Flow,
     feedback: [cloud::Feedback; Venue::ALL.len()],
     demand: Arc<Notify>,
     rearm: Arc<Notify>,
@@ -273,6 +275,9 @@ impl<U> Hub<U> {
 
 impl Ledger {
     fn step(&mut self, at: Millis, input: Input) {
+        if matches!(input, Input::Arrive(_)) {
+            self.flow.record(at, false);
+        }
         self.core.step(at, input, &mut self.effects);
         self.flush();
     }
@@ -468,6 +473,7 @@ async fn attempt<U: Upstream>(
     dispatch: &Dispatch,
     headers: &HeaderMap,
     tuning: &Tuning,
+    queued: &mut Option<Instant>,
 ) -> Outcome {
     let hub = &lease.hub;
     let id = lease.id;
@@ -486,6 +492,10 @@ async fn attempt<U: Upstream>(
     let cloud = venue.is_some();
     if venue.is_some_and(|venue| !hub.allow_start(id, venue)) {
         return Outcome::Revoked;
+    }
+    if let Some(start) = queued.take() {
+        let delay = start.elapsed();
+        hub.with(|l| l.flow.dispatched(delay));
     }
     // One deadline covers everything until the reply proves itself.
     let first = lease
@@ -593,6 +603,11 @@ async fn attempt<U: Upstream>(
                     ..
                 }) = &mut step
             {
+                if *cause == Cause::Status(429)
+                    && let Some(kind) = cloud::limit_kind(detail)
+                {
+                    hub.with(|l| l.feedback[venue.index()].record_limit(kind));
+                }
                 if payment_required {
                     if detail.trim_ascii().is_empty() {
                         *detail = plan::error_json(
@@ -663,8 +678,9 @@ impl<U> Drop for Relay<U> {
         // The client left mid-relay: bill what the tail shows, if anything.
         if self.exchange.open() {
             let id = self.lease.id;
-            self.lease.hub.traces.stream_end(id, false);
             let usage = self.exchange.finish();
+            self.lease.hub.traces.usage(id, usage);
+            self.lease.hub.traces.stream_end(id, false);
             unresolved(id, self.surplus, usage.as_ref());
             if usage.is_some() {
                 self.lease.hub.apply(Input::Finished { id, usage });
@@ -690,13 +706,20 @@ impl<U: Upstream> Relay<U> {
 
     async fn settle(&mut self, completed: bool) -> anyhow::Result<()> {
         let id = self.lease.id;
-        self.lease.hub.traces.stream_end(id, completed);
         let usage = self.exchange.finish();
+        self.lease.hub.traces.usage(id, usage);
+        self.lease.hub.traces.stream_end(id, completed);
         unresolved(id, self.surplus, usage.as_ref());
         self.lease.hub.apply(Input::Finished { id, usage });
         let settlement = settle_permit(self.permit.take(), completed, usage).await;
         let checkpoint = self.lease.hub.checkpoint().await;
-        settlement.and(checkpoint)
+        settlement.and(checkpoint)?;
+        if completed {
+            self.lease
+                .hub
+                .with(|l| l.flow.record(self.lease.hub.at(), true));
+        }
+        Ok(())
     }
 
     async fn next(&mut self) -> Option<io::Result<Bytes>> {
@@ -946,7 +969,8 @@ async fn respond<U: Upstream>(
         matches!(&dispatch.attempt, Attempt::Cloud(route) if route.venue == Venue::Surplus);
     lease.hub.with(|l| {
         if let Attempt::Cloud(route) = &dispatch.attempt {
-            l.feedback[route.venue.index()].committed();
+            let backlogged = l.core.venue_backlogged(lease.hub.at(), route.venue);
+            l.feedback[route.venue.index()].committed(backlogged);
         }
         l.step(lease.hub.at(), Input::Committed { id, seller });
     });
@@ -969,6 +993,7 @@ async fn respond<U: Upstream>(
         .await
     } else {
         let usage = up.exchange.finish();
+        lease.hub.traces.usage(id, usage);
         unresolved(id, surplus, usage.as_ref());
         lease.hub.apply(Input::Finished { id, usage });
         let settlement = settle_permit(up.permit, true, usage).await;
@@ -979,6 +1004,7 @@ async fn respond<U: Upstream>(
         match redactor.body(up.head.clone(), ()).await {
             Ok((scrubbed, ())) => {
                 redacted = scrubbed.is_some();
+                lease.hub.with(|l| l.flow.record(lease.hub.at(), true));
                 Body::from(scrubbed.unwrap_or(up.head))
             }
             Err(_) => return unscrubbed(),
@@ -1207,7 +1233,7 @@ async fn execute<U: Upstream>(
 ) -> Response {
     let id = lease.id;
     let (tx, mut rx) = mpsc::channel(1);
-    let context = plan::context(headers, len);
+    let (context, estimate) = plan::request_context(headers, body, len);
     let mut arrival = plan::arrival_with_context(id, headers, body, context.tokens);
     arrival.blocked_venues = plan::blocked_venues(headers, &shell.tuning);
     let incompatible = pin.is_none()
@@ -1229,10 +1255,12 @@ async fn execute<U: Upstream>(
         arrival.blocked_venues,
         incompatible,
     );
+    shell.hub.traces.context(id, headers, context, estimate);
     let local_request = matches!(arrival.lane, Lane::Local | Lane::Pinned(_));
     if !local_request {
         let _ = tokio::time::timeout(plan::recv_wait(), shell.hub.ready.cancelled()).await;
     }
+    let mut queued = Some(Instant::now());
     shell.hub.with(|l| {
         l.inbox.insert(id, tx);
         l.step(shell.hub.at(), Input::Arrive(arrival));
@@ -1281,6 +1309,17 @@ async fn execute<U: Upstream>(
                     .hub
                     .traces
                     .refusal(id, refusal, context.tokens, context.source);
+                if refusal == Refusal::Context {
+                    let mut r = plan::refusal(refusal, context.tokens);
+                    r.body["error"]["detail"] = serde_json::json!({
+                        "context_source": context.source,
+                        "context_tokens": context.tokens.get(),
+                        "context_estimate": estimate.get(),
+                        "context_limit": plan::CONTEXT_LIMIT,
+                        "remaining_context": ai_deals_core::core::remaining_context(context.tokens.get()),
+                    });
+                    return (r.status, axum::Json(r.body)).into_response();
+                }
                 return refused(refusal, context.tokens);
             }
             continue;
@@ -1293,7 +1332,7 @@ async fn execute<U: Upstream>(
             );
         }
         let started = Instant::now();
-        let outcome = attempt(&lease, body, &dispatch, headers, &shell.tuning).await;
+        let outcome = attempt(&lease, body, &dispatch, headers, &shell.tuning, &mut queued).await;
         let elapsed = started.elapsed();
         shell.hub.traces.attempt(id, &dispatch, elapsed, &outcome);
         shell
@@ -1363,10 +1402,20 @@ async fn ready<U: Upstream>(State(shell): State<Shell<U>>) -> StatusCode {
 }
 
 async fn models<U: Upstream>(State(shell): State<Shell<U>>) -> Response {
-    let mut data = vec![serde_json::json!({"id":"auto","object":"model","owned_by":"ai-deals"})];
+    let model = |id: &str| {
+        serde_json::json!({
+            "id": id,
+            "object": "model",
+            "owned_by": "ai-deals",
+            "context_window": ai_deals_core::core::WINDOW,
+            "max_input_tokens": plan::CONTEXT_LIMIT,
+            "max_output_tokens": ai_deals_core::core::REPLY,
+        })
+    };
+    let mut data = vec![model("auto")];
     if !shell.tuning.no_local {
-        data.push(serde_json::json!({"id":"economy","object":"model","owned_by":"ai-deals"}));
-        data.push(serde_json::json!({"id":"local","object":"model","owned_by":"ai-deals"}));
+        data.push(model("economy"));
+        data.push(model("local"));
     }
     axum::Json(serde_json::json!({"object":"list","data":data})).into_response()
 }
@@ -1494,6 +1543,7 @@ fn new_hub_with_broker<U>(
         traces: trace::Traces::new(broker.as_ref().map(crate::durable::Client::history_client)),
         ledger: Mutex::new(Ledger {
             core,
+            flow: flow::Flow::default(),
             feedback,
             demand: Arc::new(Notify::new()),
             rearm: Arc::new(Notify::new()),

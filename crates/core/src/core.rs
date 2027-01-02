@@ -1,4 +1,5 @@
 pub mod pacing;
+pub mod pressure;
 mod queue;
 pub mod recovery;
 use crate::{
@@ -31,16 +32,13 @@ pub const WAIT_LIMIT_MS: i64 = 600_000;
 const RECENT_FAILURES: usize = 8;
 pub const EJECT_MAX_MS: i64 = 600_000;
 pub const GPU_DOWN_MS: i64 = 30_000;
-pub const WINDOW: u32 = 131_072;
-pub const REPLY: u32 = 16_384;
-pub const TEMPLATE_MARGIN: u32 = 4_096;
-pub const MIN_ROOM: u32 = 1_024;
+mod admission;
+
+pub use admission::remaining_context;
+pub use admission::{CONTEXT_LIMIT, MIN_ROOM, REPLY, TEMPLATE_MARGIN, WINDOW};
 
 pub fn reply_budget(context: Tokens, requested: Tokens) -> Option<Tokens> {
-    let room = WINDOW
-        .saturating_sub(context.get())
-        .saturating_sub(TEMPLATE_MARGIN);
-    (room >= MIN_ROOM).then(|| Tokens::new(room.min(REPLY).min(requested.get().max(1))))
+    admission::reply_budget(context.get(), requested.get()).map(Tokens::new)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -441,6 +439,7 @@ struct Request {
     throttles: [u8; Venue::ALL.len()],
     retry_after: Option<SellerId>,
     gpus: u8,
+    probe_wave: Option<Arc<()>>,
     phase: Phase,
 }
 
@@ -566,7 +565,7 @@ pub struct Core {
     recent_failures: VecDeque<CloudFault>,
     cards: [Card; 2],
     waiting: Queue,
-    pending: Option<RequestId>,
+    pending: [Option<RequestId>; Venue::ALL.len()],
     cloud_busy: usize,
     requests: BTreeMap<RequestId, Request>,
     sessions: Sessions,
@@ -590,11 +589,9 @@ pub enum Violation {
 }
 
 #[derive(Debug, Default)]
-enum Recovery {
-    #[default]
-    Normal,
-    Probe,
-    Pending(RequestId, Millis),
+struct Recovery {
+    wave: Option<Arc<()>>,
+    pending: Option<(RequestId, Millis)>,
 }
 
 enum Admission {
@@ -649,10 +646,33 @@ impl Core {
         self.cloud_cap.unwrap_or(MAX_CLOUD)
     }
 
+    fn pending_count(&self) -> usize {
+        self.pending.iter().flatten().count()
+    }
+
+    fn pending_mask(&self) -> u8 {
+        Venue::ALL
+            .into_iter()
+            .filter(|v| self.pending[v.index()].is_some())
+            .fold(0, |mask, v| mask | v.bit())
+    }
+
+    fn has_waiting(&self) -> bool {
+        self.waiting.len() > self.pending_count()
+    }
+
+    pub fn venue_backlogged(&self, now: Millis, venue: Venue) -> bool {
+        self.has_waiting()
+            && self
+                .waiting
+                .select(CLOUD, |id| self.cloud_candidate(now, id, venue.bit()))
+                .is_some()
+    }
+
     pub fn needs_permit(&self) -> bool {
         self.gated
-            && self.pending.is_none()
-            && self.waiting.len() != 0
+            && self.pending.contains(&None)
+            && self.has_waiting()
             && self.cloud_busy < self.cloud_cap()
     }
 
@@ -727,9 +747,7 @@ impl Core {
         let until = now.after(retry_ms.clamp(1_000, pacing::MAX_PAUSE_MS) as i64);
         self.arm(until);
         let recovery = &mut self.cloud.recovery[route.venue.index()];
-        if matches!(recovery, Recovery::Normal) {
-            *recovery = Recovery::Probe;
-        }
+        recovery.wave = Some(Arc::new(()));
         let model = &(route.venue, route.model.clone());
         let pause = &mut self.cloud.pacing[route.venue.index()];
         if self.cloud.supply.len() >= MAX_PENALTIES && !self.cloud.supply.contains_key(model) {
@@ -757,7 +775,7 @@ impl Core {
     }
 
     fn probing(&self, now: Millis) -> u8 {
-        Venue::ALL.into_iter().filter(|v| matches!(self.cloud.recovery[v.index()], Recovery::Pending(id, until)
+        Venue::ALL.into_iter().filter(|v| matches!(self.cloud.recovery[v.index()].pending, Some((id, until))
             if now < until && self.requests.get(&id).is_some_and(|r| matches!(&r.phase, Phase::Trying(Attempt::Cloud(route)) if route.venue == *v))))
             .fold(0, |mask, v| mask | v.bit())
     }
@@ -785,7 +803,9 @@ impl Core {
         self.ready_to_grant(now)
             && self
                 .waiting
-                .select(CLOUD, |id| self.cloud_candidate(now, id, u8::MAX))
+                .select(CLOUD, |id| {
+                    self.cloud_candidate(now, id, !self.pending_mask())
+                })
                 .is_some()
     }
 
@@ -799,7 +819,8 @@ impl Core {
         ready_venues: u8,
         out: &mut Vec<Effect>,
     ) -> bool {
-        if !self.ready_to_grant(now) {
+        let ready_venues = ready_venues & !self.pending_mask();
+        if ready_venues == 0 || !self.ready_to_grant(now) {
             return false;
         }
         let Some((id, _, (since, choice))) = self
@@ -815,7 +836,7 @@ impl Core {
         let Some(req) = self.requests.get_mut(&id) else {
             return false;
         };
-        self.pending = Some(id);
+        self.pending[route.venue.index()] = Some(id);
         req.cloud_book = book;
         req.phase = Phase::Granted {
             ready_venues,
@@ -878,12 +899,13 @@ impl Core {
             return false;
         };
         self.waiting.start(&req.root, id);
-        self.pending = None;
+        self.pending[venue.index()] = None;
         req.phase = Phase::Trying(attempt);
         let recovery = &mut self.cloud.recovery[venue.index()];
-        if !matches!(recovery, Recovery::Normal) {
+        req.probe_wave.clone_from(&recovery.wave);
+        if req.probe_wave.is_some() {
             let until = now.after(2_000);
-            *recovery = Recovery::Pending(id, until);
+            recovery.pending = Some((id, until));
             self.arm(until);
         }
         self.ledger.cloud = self.ledger.cloud.saturating_add(1);
@@ -894,11 +916,14 @@ impl Core {
         let Some(req) = self.requests.get_mut(&id) else {
             return;
         };
-        let Phase::Granted { since, .. } = req.phase else {
+        let Phase::Granted {
+            since, ref route, ..
+        } = req.phase
+        else {
             return;
         };
         self.cloud_busy -= 1;
-        self.pending = None;
+        self.pending[route.venue.index()] = None;
         req.phase = Phase::Waiting { since, ready: true };
         let expired = now.since(since) >= WAIT_LIMIT_MS;
         if expired
@@ -1011,6 +1036,7 @@ impl Core {
                     throttles: [0; Venue::ALL.len()],
                     retry_after: None,
                     gpus: 0,
+                    probe_wave: None,
                     phase: Phase::Waiting {
                         since: now,
                         ready: true,
@@ -1294,10 +1320,11 @@ impl Core {
             .flat_map(|b| b.markets())
             .map(|m| m.book.after(TTL_MS));
         // Permits stop waiting on an unproven start when this passes.
-        let probe = self.cloud.recovery.iter().filter_map(|r| match r {
-            Recovery::Pending(_, until) => Some(*until),
-            _ => None,
-        });
+        let probe = self
+            .cloud
+            .recovery
+            .iter()
+            .filter_map(|r| r.pending.map(|(_, until)| until));
         waits
             .chain(cards)
             .chain(bans)
@@ -1461,9 +1488,11 @@ impl Core {
             return;
         };
         if let Attempt::Cloud(route) = attempt
-            && matches!(self.cloud.recovery[route.venue.index()], Recovery::Pending(probe, _) if id == probe)
+            && let Some(probe) = req.probe_wave.take()
+            && let Some(wave) = &self.cloud.recovery[route.venue.index()].wave
+            && Arc::ptr_eq(&probe, wave)
         {
-            self.cloud.recovery[route.venue.index()] = Recovery::Normal;
+            self.cloud.recovery[route.venue.index()] = Recovery::default();
         }
         let seller = match attempt {
             Attempt::Cloud(route) => seller.filter(|s| route.serves(s)),
@@ -1586,8 +1615,8 @@ impl Core {
         if matches!(req.phase, Phase::Waiting { .. } | Phase::Granted { .. }) {
             self.waiting.cancel(&req.root, id);
         }
-        if self.pending == Some(id) {
-            self.pending = None;
+        if let Phase::Granted { ref route, .. } = req.phase {
+            self.pending[route.venue.index()] = None;
         }
         if !matches!(req.phase, Phase::Waiting { .. }) {
             self.release(req.phase.gpu());
@@ -1649,10 +1678,10 @@ impl Core {
         let listed = self.waiting.iter().all(|id| {
             self.requests.get(id).is_some_and(|r| {
                 matches!(r.phase, Phase::Waiting { .. })
-                    || (self.pending == Some(*id) && matches!(r.phase, Phase::Granted { .. }))
+                    || matches!(&r.phase, Phase::Granted { route, .. } if self.pending[route.venue.index()] == Some(*id))
             })
         });
-        if queued + usize::from(self.pending.is_some()) != self.waiting.len() || !listed {
+        if queued + self.pending_count() != self.waiting.len() || !listed {
             return Err(Violation::Queue);
         }
         let local: usize = self.cards.iter().map(|c| usize::from(c.busy)).sum();
@@ -1690,6 +1719,7 @@ impl Core {
             throttles: [0; Venue::ALL.len()],
             retry_after: None,
             gpus: 0,
+            probe_wave: None,
             phase: Phase::Waiting {
                 since: now,
                 ready: true,
@@ -1749,10 +1779,7 @@ impl Core {
             local: self.cloud.beat.as_ref().map(|b| b.local.to_string()),
             books_at: self.cloud.beat.as_ref().map(|b| b.at),
             cards: self.cards,
-            waiting: self
-                .waiting
-                .len()
-                .saturating_sub(usize::from(self.pending.is_some())),
+            waiting: self.waiting.len().saturating_sub(self.pending_count()),
             waiting_roots: self.waiting.roots(),
             cloud_busy: self.cloud_busy,
             cloud_limit: self.cloud_cap(),
@@ -1983,6 +2010,103 @@ mod tests {
                 },
             );
             assert_eq!(routed(&out).venue, Venue::UnusedMarket);
+        }
+    }
+
+    #[test]
+    fn pressure_matches_permit_masks_and_does_not_consume_grants() {
+        let mut core = Core::paced(true);
+        run(&mut core, T0, Input::Books(dual()));
+        for id in 1..=3 {
+            run(&mut core, T0.after(id as i64), arrive(id, "s", Lane::Auto));
+        }
+        let now = T0.after(10);
+        let paused = core.pressure(now, 0);
+        assert_eq!(paused.reasons["venue_pacing"], 3);
+        assert_eq!((paused.p50_ms, paused.p95_ms, paused.oldest_ms), (8, 9, 9));
+        assert_eq!(core.pressure(now, u8::MAX).eligible_idle_slots, 2);
+        let mut out = Vec::new();
+        assert!(core.grant_cloud_ready(now, Venue::Surplus.bit(), &mut out));
+        let pressure = core.pressure(now, Venue::Surplus.bit());
+        assert_eq!(pressure.reasons["pending_grant"], 2);
+        assert_eq!(pressure.pending_grants, 1);
+        assert_eq!(pressure.eligible_idle_slots, 0);
+        let available = core.pressure(now, u8::MAX);
+        assert_eq!(available.reasons["dispatch_ready"], 2);
+        assert_eq!(available.eligible_idle_slots, 1);
+        assert!(core.start_cloud(now, RequestId::new(1)));
+        core.check().unwrap();
+    }
+
+    #[test]
+    fn stalled_grant_does_not_reserve_the_other_venue() {
+        for cancel in [false, true] {
+            let mut core = Core::paced(true);
+            run(&mut core, T0, Input::Books(dual()));
+            for id in 1..=3 {
+                run(&mut core, T0, arrive(id, "s", Lane::Auto));
+            }
+            let first = RequestId::new(1);
+            let second = RequestId::new(2);
+            let mut out = Vec::new();
+            assert!(core.grant_cloud_ready(T0, Venue::UnusedMarket.bit(), &mut out));
+            assert!(!core.grant_cloud_ready(T0, Venue::UnusedMarket.bit(), &mut out));
+            out.clear();
+            assert!(core.grant_cloud(T0, &mut out));
+            assert_eq!(routed(&out).venue, Venue::Surplus);
+            assert!(!core.grant_cloud(T0, &mut out));
+            core.check().unwrap();
+            assert_eq!(core.status(T0).waiting, 1);
+            assert!(core.start_cloud(T0, second));
+            if cancel {
+                run(&mut core, T0, Input::Cancelled { id: first });
+            } else {
+                core.pause_venue(Venue::UnusedMarket, T0, 500, &mut out);
+                assert!(!core.start_cloud(T0, first));
+                core.revoke_cloud(T0, first, &mut out);
+            }
+            core.check().unwrap();
+            assert_eq!(core.status(T0).cloud_busy, 1);
+            assert!(core.grant_cloud(T0, &mut out));
+            assert!(core.start_cloud(T0, if cancel { RequestId::new(3) } else { first }));
+        }
+    }
+
+    #[test]
+    fn slow_probe_commit_releases_only_its_own_supply_wave() {
+        for newer_failure in [false, true] {
+            let mut core = Core::paced(true);
+            run(
+                &mut core,
+                T0,
+                Input::Books(beat(&[("a", 50.0), ("b", 40.0)])),
+            );
+            let failed = core.status(T0).plan[0].clone();
+            core.pause_supply(T0, &failed, None, 30_000, &mut Vec::new());
+            for id in 1..=3 {
+                run(&mut core, T0, arrive(id, "s", Lane::Auto));
+            }
+            for (id, now) in [(1, T0), (2, T0.after(2_000))] {
+                let mut out = Vec::new();
+                assert!(core.grant_cloud(now, &mut out));
+                assert_ne!(routed(&out).model, failed.model);
+                assert!(core.start_cloud(now, RequestId::new(id)));
+                assert!(!core.can_grant_cloud(now.after(1_999)));
+            }
+            let now = T0.after(3_304);
+            if newer_failure {
+                core.pause_supply(now, &failed, None, 30_000, &mut Vec::new());
+            }
+            run(
+                &mut core,
+                now,
+                Input::Committed {
+                    id: RequestId::new(1),
+                    seller: None,
+                },
+            );
+            assert_eq!(core.can_grant_cloud(now), !newer_failure);
+            assert!(core.can_grant_cloud(T0.after(4_000)));
         }
     }
 

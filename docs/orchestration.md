@@ -345,8 +345,10 @@ usage mean the durable summary is not a complete financial ledger in any case.
 Unused integration scope is `/api/v1/marketplace` plus per-model
 `/api/v1/marketplace/{model}` discovery, with `/v1/chat/completions` for
 downstream inference. The router's `/v1/models` is its own tier catalog, not an
-Unused passthrough. `/v1/messages`, `count_tokens` and `/v1/responses` are not
-proxied.
+Unused passthrough. Its entries advertise `context_window`, `max_input_tokens`
+and `max_output_tokens`; these are client configuration limits, not a guarantee
+of seller capacity or an exact tokenizer count. `/v1/messages`, `count_tokens`
+and `/v1/responses` are not proxied.
 
 After a chat response, copy its numeric `x-ai-deals-worker-pid` and
 `x-ai-deals-request-id` headers into these lookups:
@@ -366,6 +368,14 @@ wins. Check `at_ms` when correlating old reports. The lookup records metadata,
 not prompts, credentials, tool arguments or raw upstream errors. Keep the
 listener private: routing, model and cost metadata are visible to local clients.
 
+Traces can identify the client as `omp`, `rig`, `jcode` or `unknown` through
+`x-ai-deals-client`, and the role as `primary`, `subagent`, `side_turn`,
+`compaction` or `unknown` through `x-ai-deals-role`. Missing and unrecognized
+values become `unknown`. These are advisory diagnostic labels only: they do not
+authenticate a request, grant a role or alter routing. Rig's summarizer can
+reject the reasoning option on `ai-deals/auto` before HTTP. The jcode
+125,952-token threshold is not verified.
+
 `committed` describes the dispatch, not completion. Check `response_status`
 and `stream_completed` separately; null is not confirmation. `elapsed_ms`
 measures time to response headers. `first_dispatch_delay_ms` estimates time
@@ -379,18 +389,53 @@ rather than relaying an upstream error, the trace can include optional
 them when present. Context admission has an effective threshold of **125,952
 tokens**: the 131,072-token window minus 4,096 reserved for the template and
 1,024 for the minimum reply. A valid `x-ai-deals-context` integer supplies the
-count; otherwise `context_source` is `estimate` and the count is the scrubbed
-request-body length divided by three using integer division. This is not a
-tokenizer count and can understate actual usage, so compact the messages rather
-than relying on an understated count.
+count and `context_source` is `header`. Otherwise `context_source` is
+`estimate`: the router uses a structured, JSON-aware heuristic that accounts
+for message, template, tool, escape and Unicode overhead, falling back to the
+scrubbed request-body length divided by three when structured accounting is
+unavailable.
 
-HTTP 429 feedback reduces pacing independently per venue. Successive limited
-waves halve the rate down to 5% of its configured starts/second; repeated 429s
-within a wave do not compound the reduction. Recovery after cooldown requires
-sustained successful commits: below 10% of the configured rate, 60 commits
-raise it by only 1%, while nearer the configured rate 10 commits raise it by
-10%. Another 429 or slow-down resets that progress, so deep recovery is
-intentionally slow and independent between venues.
+Traces and `--explain` can also include `context_estimate`,
+`actual_prompt_tokens`, `context_limit` and `remaining_context` when observed.
+The estimate and the admission count are heuristics or client-supplied values,
+not exact tokenizer counts; either can understate actual usage.
+`actual_prompt_tokens` is the upstream-reported count when available, and the
+context report uses `actual - estimate` to show calibration error. Absent
+fields mean no value was recorded. Compact messages rather than relying on an
+understated estimate or remaining-context value.
+
+Each venue can hold one pending cloud grant. It counts against the 500 cloud
+slots but is reported separately from waiting work. The router checks the
+quote and gates again before starting. A blocked grant on one venue does not
+reserve the other. Cloud slots bound concurrency, not requests per second.
+
+HTTP 429 feedback cuts that venue's rate by 20% after at least 60 healthy
+commits since the previous slowdown, otherwise by half, down to 5% of nominal.
+Repeated limits within one cooldown do not compound the reduction. Explicit
+upstream error codes distinguish request, token and concurrency limits;
+unclassified 429s still count toward the total. At the default 20 starts/s,
+recovery below nominal takes five commits with eligible venue backlog, or
+10 without (60 without below 2 starts/s). Each step adds 2 starts/s, or 0.2
+below 2. At or above nominal, the default single-token bucket adds 2 starts/s
+per 20 commits with eligible backlog up to 1,000 starts/s per venue. This is
+a safety ceiling, not a prediction. The aggregate rate shows the slower venue.
+
+`/status.json` reports one primary reason per waiter under `queue.reasons`.
+`dispatch_ready` is a snapshot, not a promise of a start. `eligible_idle_slots`
+bounds immediate grants by free slots, ready waiters and available venues.
+Queue ages describe current waiters. `dispatch_delay_ms` gives p50/p95/p99
+from entry into scheduling through the first authorized attempt for the last
+1,024 starts, excluding initial book readiness and requests that never start.
+Arrival and successful completion rates average the last ten complete seconds,
+including zeros. All windows reset on worker replacement.
+
+A supply failure starts a separate recovery period for that venue. The router
+waits up to two seconds for each probe before allowing another. Any successful
+commit from a probe started since the latest supply failure ends that wait,
+even if a later probe has already started. A success from before that failure
+cannot release the new gate. Seller exclusions, price limits and venue
+cooldowns still apply. `venue_pacing_available` reports only the rate limiter,
+not whether the recovery gate or request-specific eligibility permits a start.
 
 ### Seven-day diagnostic history
 
@@ -400,15 +445,21 @@ billion-token-router --explain "$WORKER_PID:$REQUEST_ID"
 billion-token-router --history health
 billion-token-router --history requests
 billion-token-router --history metrics
+billion-token-router --issues
+billion-token-router --context-report
+billion-token-router --venue-report
 curl 'http://127.0.0.1:11400/diagnostics/history/requests'
 curl 'http://127.0.0.1:11400/diagnostics/history/metrics?before_ms=1800000000000'
 curl 'http://127.0.0.1:11400/diagnostics/history/health'
 ```
 
 The supervisor owns `observations-v1` in the private state directory and
-`observations.sock`. A worker-only upgrade cannot install this service in an
-older supervisor; start the updated supervisor once after draining. Standalone
-workers have only in-memory request lookups. No external database is needed.
+`observations.sock`. A worker-only upgrade cannot install or upgrade this
+service in an older supervisor; start the updated supervisor once after
+draining. The new report fields do not require a supervisor upgrade when the
+existing supervisor already runs `observations-v1`, because the data is generic.
+Standalone workers have only in-memory request
+lookups. No external database is needed.
 
 Workers submit response, cancellation and stream-end snapshots without waiting
 for disk. Metrics are sampled at startup and once a minute per worker; counters
@@ -416,6 +467,19 @@ can reset on replacement, so group by worker before comparing samples. History
 lists return newest first, up to 100 entries and 768 KiB of data. `before_ms`
 is an exclusive epoch-millisecond cutoff, not a unique pagination cursor:
 rows sharing a timestamp may straddle a page.
+
+Requests and metrics history also accept opt-in `?cursor=start` and
+`?cursor=<hex>` pagination, requiring an updated supervisor. When present,
+`x-ai-deals-next-cursor` supplies the next cursor; the last request can yield
+an empty page.
+
+`--issues` reports current queue pressure plus retained-sample dispatch delays,
+HTTP 429 throttles and client/role calibration. `--context-report` reports
+estimate/actual calibration, field coverage, minimum remaining context and
+context refusals. `--venue-report` reports per-venue retained attempts,
+outcomes, throttles, mean attempt time and current pacing. All three commands
+read only the newest retained request-history page (at most 100 entries), so
+they are bounded recent samples, not complete audit reports.
 
 Fjall commits grouped records, indexes and byte accounting atomically. Records
 expire on reads at seven days measured by the host wall clock. Clock rollback

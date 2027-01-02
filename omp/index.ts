@@ -2,7 +2,7 @@ import { createAssistantMessageEventStream, Effort, streamSimple, type Model } f
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 
 const daemon = 'http://127.0.0.1:11400';
-const contextWindow = 131_072;
+const contextWindow = 125_952;
 // The daemon renders `reasoning_effort` itself and strips every other
 // reasoning encoding. Pin the openai format so pi-ai never emits a bare
 // `reasoning` object for ai-deals (the gateway rejects that option), and
@@ -17,10 +17,14 @@ const sessions = new Map<string, ExtensionContext>();
 const current = new WeakMap<Manager, string>();
 const providerOwners = new WeakMap<object, Manager>();
 
-function dealsHeaders(sessionId: string | undefined, used: number | undefined): Record<string, string> {
-  const headers: Record<string, string> = {};
+function dealsHeaders(sessionId: string | undefined, used: number | undefined, role?: string): Record<string, string> {
+  const headers: Record<string, string> = role
+    ? {'x-ai-deals-client':'omp', 'x-ai-deals-role':role}
+    : {};
   if (sessionId) headers['x-ai-deals-session'] = sessionId;
-  if (used !== undefined) headers['x-ai-deals-context'] = String(used);
+  if (typeof used === 'number' && Number.isInteger(used) && used >= 0 && used <= 4_294_967_295) {
+    headers['x-ai-deals-context'] = String(used);
+  }
   return headers;
 }
 
@@ -65,15 +69,27 @@ function sharedRegistry() {
   return shared;
 }
 
-async function localAvailable(): Promise<boolean> {
+function cappedLimit(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+    ? Math.min(value, fallback)
+    : fallback;
+}
+
+async function localAvailable() {
+  const fallback = {available:false, contextWindow, maxTokens};
   try {
     const response = await fetch(`${daemon}/v1/models`, {signal:AbortSignal.timeout(1000)});
-    if (!response.ok) return false;
-    const {data} = await response.json() as {data: {id:string}[]};
-    return data.some(model => model.id === 'local');
+    if (!response.ok) return fallback;
+    const {data} = await response.json() as {data: {id:string, max_input_tokens?:unknown, max_output_tokens?:unknown}[]};
+    const auto = data.find(model => model.id === 'auto');
+    return {
+      available:data.some(model => model.id === 'local'),
+      contextWindow:cappedLimit(auto?.max_input_tokens, contextWindow),
+      maxTokens:cappedLimit(auto?.max_output_tokens, maxTokens),
+    };
   } catch (error) {
     console.warn(`billion-token-router: could not discover local model: ${error}`);
-    return false;
+    return fallback;
   }
 }
 
@@ -108,14 +124,15 @@ export default async function deals(pi: ExtensionAPI) {
       ctx.ui.notify(text, 'info');
     },
   });
+  const discovery = await localAvailable();
   pi.registerProvider('ai-deals', {
     api:'ai-deals-router', baseUrl:`${daemon}/v1`, apiKey:'unused-by-extension',
     models:[
       {id:'auto', name:'Smartest eligible model at most $0.05/M output'},
       {id:'economy', name:'GPU first, then Auto'},
-      ...await localAvailable() ? [{id:'local', name:'Local Qwen (5090, 3090)'}] : [],
+      ...discovery.available ? [{id:'local', name:'Local Qwen (5090, 3090)'}] : [],
     ].map(model => ({
-      ...model, input:['text'], contextWindow, maxTokens, compat,
+      ...model, input:['text'], contextWindow:discovery.contextWindow, maxTokens:discovery.maxTokens, compat,
       reasoning:true, thinking:{mode:'effort', efforts:[Effort.Medium], defaultLevel:Effort.Medium, requiresEffort:true},
       cost:{input:0, output:0, cacheRead:0, cacheWrite:0},
     })),
@@ -135,13 +152,22 @@ export default async function deals(pi: ExtensionAPI) {
           if (owner && owner.sessionManager === manager) void track(owner, sessionId);
         }
       }
+      const role = parentSessionId ? 'side_turn'
+        : owner?.sessionManager.getHeader()?.parentSession ? 'subagent'
+        : owner ? 'primary' : 'unknown';
       const headers = parentSessionId
-        ? dealsHeaders(undefined, undefined)
-        : dealsHeaders(sessionId, owner?.getContextUsage()?.tokens);
+        ? dealsHeaders(undefined, undefined, role)
+        : dealsHeaders(sessionId, owner?.getContextUsage()?.tokens, role);
       if (owner) headers['x-ai-deals-root'] = rootId(owner);
       const request = {...options, maxHttpAttempts:1, streamFirstEventTimeoutMs:1_200_000};
+      const inheritedHeaders = parentSessionId
+        ? Object.fromEntries(Object.entries(selected.headers ?? {}).filter(([key]) => {
+          const name = key.toLowerCase();
+          return name !== 'x-ai-deals-session' && name !== 'x-ai-deals-context';
+        }))
+        : selected.headers;
       const model: Model<'openai-completions'> = {
-        ...selected, compat, api:'openai-completions', baseUrl:`${daemon}/v1`, headers:{...selected.headers, ...headers},
+        ...selected, compat, api:'openai-completions', baseUrl:`${daemon}/v1`, headers:{...inheritedHeaders, ...headers},
       };
       if (selected.id === 'local') {
         return streamSimple(model, context, {...request, apiKey:'local'});

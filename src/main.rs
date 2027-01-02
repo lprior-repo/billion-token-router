@@ -766,8 +766,19 @@ fn state_dir() -> Result<PathBuf> {
 }
 fn cli() -> clap::Command {
     let client_actions = [
-        "route", "metrics", "status", "notify", "refresh", "check", "use", "doctor", "explain",
+        "route",
+        "metrics",
+        "status",
+        "notify",
+        "refresh",
+        "check",
+        "use",
+        "doctor",
+        "explain",
         "history",
+        "issues",
+        "context-report",
+        "venue-report",
     ];
     clap::Command::new("billion-token-router")
         .about("Scan live deals (AA ≥ 35, at most $0.05/M output) or run the OMP router")
@@ -788,6 +799,9 @@ fn cli() -> clap::Command {
         .arg(arg!(--explain <REQUEST> "Explain a retained request timeline (PID:ID)"))
         .arg(arg!(--history <KIND> "Print diagnostics history as pretty JSON")
             .value_parser(["requests", "metrics", "health"]))
+        .arg(arg!(--issues "Summarize queue pressure, delays, throttles and context calibration"))
+        .arg(arg!(--"context-report" "Summarize retained context calibration and limits"))
+        .arg(arg!(--"venue-report" "Summarize retained venue outcomes and throttles"))
         .group(ArgGroup::new("service").args(["serve", "supervise"]))
         .group(ArgGroup::new("action").args(["serve", "supervise"]).args(client_actions))
 }
@@ -819,6 +833,15 @@ fn run() -> Result<()> {
     }
     if let Some(kind) = args.get_one::<String>("history") {
         return runtime()?.block_on(diagnose::history(kind));
+    }
+    if args.get_flag("issues") {
+        return runtime()?.block_on(diagnose::issues());
+    }
+    if args.get_flag("context-report") {
+        return runtime()?.block_on(diagnose::context_report());
+    }
+    if args.get_flag("venue-report") {
+        return runtime()?.block_on(diagnose::venue_report());
     }
     let dir = state_dir()?;
     if args.get_flag("supervise") {
@@ -949,6 +972,9 @@ mod tests {
             vec!["--history", "health", "--no-local"],
             vec!["--history"],
             vec!["--history", "other"],
+            vec!["--issues", "--serve"],
+            vec!["--context-report", "--metrics"],
+            vec!["--venue-report", "--no-local"],
         ] {
             assert!(
                 cli()
@@ -998,6 +1024,14 @@ mod tests {
                 .unwrap()
                 .get_flag("doctor")
         );
+        for flag in ["--issues", "--context-report", "--venue-report"] {
+            assert!(
+                cli()
+                    .try_get_matches_from(["billion-token-router", flag])
+                    .is_ok(),
+                "rejected {flag}"
+            );
+        }
     }
 
     fn quote(identity: &str, price: &str) -> Quote {

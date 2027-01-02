@@ -41,6 +41,8 @@ fn cloud_sse_success() {
         assert_eq!(hit.truncated.as_deref(), Some("true"));
         assert_eq!(hit.request_id.as_deref(), Some("req-42"));
         assert!(String::from_utf8_lossy(&hit.body).contains("hi"));
+        let trace = request_trace(router, 1).await;
+        assert_u64(&trace, "/actual_prompt_tokens", 10);
         let st = status_json_by(router).await;
         assert_u64(&st, "/ledger/cloud", 1);
         assert_u64(&st, "/ledger/failovers", 0);
@@ -324,6 +326,23 @@ fn cloud_only_rejects_local_routes_without_sending_their_prompts_to_cloud() {
         let list: serde_json::Value = serde_json::from_slice(&models.body).unwrap();
         assert_eq!(list["data"].as_array().unwrap().len(), 1);
         assert_eq!(list["data"][0]["id"], "auto");
+        for model in list["data"].as_array().unwrap() {
+            assert_u64(
+                model,
+                "/context_window",
+                u64::from(ai_deals_core::core::WINDOW),
+            );
+            assert_u64(
+                model,
+                "/max_input_tokens",
+                u64::from(billion_token_router::plan::CONTEXT_LIMIT),
+            );
+            assert_u64(
+                model,
+                "/max_output_tokens",
+                u64::from(ai_deals_core::core::REPLY),
+            );
+        }
         for (path, model, key, status, code) in [
             (
                 "/v1/chat/completions",
@@ -766,23 +785,49 @@ fn oversized_context_rejected() {
     let sol = fixture.sol_hits.clone();
     let gpu_hits = fixture.gpu_hits.clone();
     let case = async move {
+        let request = chat_body("gpt-6.2-sol", true);
+        let estimate = ai_deals_core::wire::Body::parse(request.as_bytes())
+            .unwrap()
+            .estimate_context(request.len())
+            .get();
+        let limit = billion_token_router::plan::CONTEXT_LIMIT;
         let hit = send_request(
             router,
             "POST",
             "/v1/chat/completions",
             None,
-            Some(&chat_body("gpt-6.2-sol", true)),
-            &[("x-ai-deals-context", "125953")],
+            Some(&request),
+            &[
+                ("x-ai-deals-context", "125953"),
+                ("x-ai-deals-client", "rig"),
+                ("x-ai-deals-role", "subagent"),
+            ],
         )
         .await;
         assert_eq!(hit.status, StatusCode::BAD_REQUEST);
-        let body = String::from_utf8_lossy(&hit.body);
-        assert!(body.contains("context_length_exceeded"));
-        assert!(body.contains("maximum context length"));
+        let response: serde_json::Value = serde_json::from_slice(&hit.body).unwrap();
+        assert_eq!(response["error"]["code"], "context_length_exceeded");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("maximum context length")
+        );
+        let detail = &response["error"]["detail"];
+        assert_eq!(detail["context_source"], "header");
+        assert_u64(detail, "/context_tokens", 125953);
+        assert_u64(detail, "/context_estimate", u64::from(estimate));
+        assert_u64(detail, "/context_limit", u64::from(limit));
+        assert_u64(detail, "/remaining_context", 0);
         let trace = request_trace(router, 1).await;
         assert_eq!(trace["refusal"], "context");
         assert_u64(&trace, "/context_tokens", 125953);
+        assert_u64(&trace, "/context_estimate", u64::from(estimate));
+        assert_u64(&trace, "/context_limit", u64::from(limit));
+        assert_u64(&trace, "/remaining_context", 0);
         assert_eq!(trace["context_source"], "header");
+        assert_eq!(trace["client"], "rig");
+        assert_eq!(trace["role"], "subagent");
         assert_eq!(trace["attempts"], serde_json::json!([]));
         assert_eq!(gpu_hits.load(Ordering::SeqCst), 0);
         assert_eq!(sol.load(Ordering::SeqCst), 0);
@@ -810,21 +855,51 @@ fn invalid_context_header_uses_byte_estimate() {
         let content_len = 125_953 * 3 - (template.len() - 2);
         let body = template.replace("hi", &"x".repeat(content_len));
         assert_eq!(body.len(), 125_953 * 3);
+        let estimate = ai_deals_core::wire::Body::parse(body.as_bytes())
+            .unwrap()
+            .estimate_context(body.len())
+            .get();
+        assert!(estimate > billion_token_router::plan::CONTEXT_LIMIT);
+        let limit = billion_token_router::plan::CONTEXT_LIMIT;
         let hit = send_request(
             router,
             "POST",
             "/v1/chat/completions",
             None,
             Some(&body),
-            &[("x-ai-deals-context", "invalid")],
+            &[
+                ("x-ai-deals-context", "invalid"),
+                ("x-ai-deals-client", "omp"),
+                ("x-ai-deals-role", "primary"),
+            ],
         )
         .await;
         assert_eq!(hit.status, StatusCode::BAD_REQUEST);
-        assert!(String::from_utf8_lossy(&hit.body).contains("context_length_exceeded"));
+        let response: serde_json::Value = serde_json::from_slice(&hit.body).unwrap();
+        assert_eq!(response["error"]["code"], "context_length_exceeded");
+        let detail = &response["error"]["detail"];
+        assert_eq!(detail["context_source"], "estimate");
+        assert_u64(detail, "/context_tokens", u64::from(estimate));
+        assert_u64(detail, "/context_estimate", u64::from(estimate));
+        assert_u64(detail, "/context_limit", u64::from(limit));
+        assert_u64(
+            detail,
+            "/remaining_context",
+            u64::from(limit.saturating_sub(estimate)),
+        );
         let trace = request_trace(router, 1).await;
         assert_eq!(trace["refusal"], "context");
-        assert_u64(&trace, "/context_tokens", 125953);
+        assert_u64(&trace, "/context_tokens", u64::from(estimate));
+        assert_u64(&trace, "/context_estimate", u64::from(estimate));
+        assert_u64(&trace, "/context_limit", u64::from(limit));
+        assert_u64(
+            &trace,
+            "/remaining_context",
+            u64::from(limit.saturating_sub(estimate)),
+        );
         assert_eq!(trace["context_source"], "estimate");
+        assert_eq!(trace["client"], "omp");
+        assert_eq!(trace["role"], "primary");
         assert_eq!(trace["attempts"], serde_json::json!([]));
         assert_eq!(gpu_hits.load(Ordering::SeqCst), 0);
         assert_eq!(sol.load(Ordering::SeqCst), 0);

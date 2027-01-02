@@ -5,7 +5,11 @@ use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::BTreeMap, fmt::Write as _, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+    time::Duration,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -146,6 +150,52 @@ impl std::fmt::Display for Gpu {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+enum ClientKind {
+    Omp,
+    Rig,
+    Jcode,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl std::fmt::Display for ClientKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Omp => "omp",
+            Self::Rig => "rig",
+            Self::Jcode => "jcode",
+            Self::Unknown => "unknown",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+enum Role {
+    Primary,
+    Subagent,
+    SideTurn,
+    Compaction,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Primary => "primary",
+            Self::Subagent => "subagent",
+            Self::SideTurn => "side_turn",
+            Self::Compaction => "compaction",
+            Self::Unknown => "unknown",
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Refusal {
@@ -225,6 +275,10 @@ struct Attempt {
 struct Trace {
     worker_pid: u32,
     request_id: u64,
+    #[serde(default)]
+    client: ClientKind,
+    #[serde(default)]
+    role: Role,
     at_ms: Option<u64>,
     policy_revision: Option<u64>,
     first_dispatch_delay_ms: Option<u64>,
@@ -246,6 +300,10 @@ struct Trace {
     refusal: Option<Refusal>,
     context_tokens: Option<u32>,
     context_source: Option<ContextSource>,
+    context_estimate: Option<u32>,
+    actual_prompt_tokens: Option<u32>,
+    context_limit: Option<u32>,
+    remaining_context: Option<u32>,
     #[serde(default, alias = "canceled")]
     cancelled: Option<bool>,
 }
@@ -272,6 +330,8 @@ fn yes_no(value: bool) -> &'static str {
 fn render_trace(trace: &Trace) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Request {}:{}", trace.worker_pid, trace.request_id);
+    let _ = writeln!(out, "Client: {}", trace.client);
+    let _ = writeln!(out, "Role: {}", trace.role);
     if let Some(at_ms) = trace.at_ms {
         let _ = writeln!(out, "Trace started: {}", timestamp_u64(at_ms));
     }
@@ -311,6 +371,24 @@ fn render_trace(trace: &Trace) -> String {
     }
     if let Some(context_source) = trace.context_source {
         let _ = writeln!(out, "Context source: {context_source}");
+    }
+    if let Some(estimate) = trace.context_estimate {
+        let _ = writeln!(out, "Context estimate: {estimate} tokens");
+    }
+    if let Some(actual) = trace.actual_prompt_tokens {
+        let _ = writeln!(out, "Actual prompt tokens: {actual}");
+    }
+    if let Some(error) = calibration_error(trace) {
+        let _ = writeln!(
+            out,
+            "Context calibration error: {error:+} tokens (actual - estimate)"
+        );
+    }
+    if let Some(limit) = trace.context_limit {
+        let _ = writeln!(out, "Context limit: {limit} tokens");
+    }
+    if let Some(remaining) = trace.remaining_context {
+        let _ = writeln!(out, "Remaining context: {remaining} tokens");
     }
     if trace.attempts.is_empty() {
         let _ = writeln!(out, "Attempts: none recorded");
@@ -446,6 +524,9 @@ pub async fn history(kind: &str) -> Result<()> {
 #[serde(default)]
 struct Rates {
     starts_per_second: f64,
+    request_limits: u64,
+    token_limits: u64,
+    concurrency_limits: u64,
     responses_429: u64,
     cooldown_ms: u64,
     recovering: bool,
@@ -460,6 +541,7 @@ struct Ledger {
     local: u64,
     failovers: u64,
     rejected: u64,
+    overcharges: u64,
     spend: u64,
 }
 
@@ -490,6 +572,8 @@ struct Status {
     #[serde(default)]
     waiting: usize,
     #[serde(default)]
+    waiting_roots: usize,
+    #[serde(default)]
     cloud_busy: usize,
     #[serde(default)]
     cloud_limit: usize,
@@ -501,6 +585,10 @@ struct Status {
     rate_limit: Rates,
     #[serde(default)]
     venue_rate_limits: BTreeMap<String, Rates>,
+    queue: Option<ai_deals_core::core::pressure::Pressure>,
+    dispatch_delay_ms: Option<[u64; 3]>,
+    incoming_per_second: Option<f64>,
+    completed_per_second: Option<f64>,
     durable: Durable,
 }
 
@@ -517,6 +605,13 @@ fn render_rates(out: &mut String, label: &str, rates: &Rates) {
         "Rates {label}: {:.2} starts/s · {} · HTTP 429 {} · cooldowns {} · {}ms remaining",
         rates.starts_per_second, state, rates.responses_429, rates.cooldowns, rates.cooldown_ms
     );
+    if rates.request_limits != 0 || rates.token_limits != 0 || rates.concurrency_limits != 0 {
+        let _ = writeln!(
+            out,
+            "Explicit limits {label}: requests {} · tokens {} · concurrency {}",
+            rates.request_limits, rates.token_limits, rates.concurrency_limits
+        );
+    }
 }
 
 fn render_doctor(status: &Status, health: &Health) -> String {
@@ -543,6 +638,45 @@ fn render_doctor(status: &Status, health: &Health) -> String {
         status.cloud_limit,
         status.inflight
     );
+    if let (Some(incoming), Some(completed)) =
+        (status.incoming_per_second, status.completed_per_second)
+    {
+        let _ = writeln!(
+            out,
+            "Throughput (10s): {incoming:.1} incoming/s · {completed:.1} completed/s · {} overcharges total",
+            ledger.overcharges
+        );
+    }
+    if let Some([p50, p95, p99]) = status.dispatch_delay_ms {
+        let _ = writeln!(
+            out,
+            "First dispatch: p50 {p50}ms · p95 {p95}ms · p99 {p99}ms"
+        );
+    }
+    if let Some(q) = &status.queue {
+        let _ = writeln!(
+            out,
+            "Queue age: p50 {}ms · p95 {}ms · p99 {}ms · oldest {}ms",
+            q.p50_ms, q.p95_ms, q.p99_ms, q.oldest_ms
+        );
+        let _ = writeln!(
+            out,
+            "Capacity: {} pending grants · {} eligible idle slots · oldest ready request {}ms",
+            q.pending_grants, q.eligible_idle_slots, q.oldest_ready_ms
+        );
+        let mut accounted = 0usize;
+        for reason in ai_deals_core::core::pressure::REASONS {
+            if let Some(&count) = q.reasons.get(reason) {
+                accounted = accounted.saturating_add(count);
+                let _ = writeln!(out, "Waiting {reason}: {count}");
+            }
+        }
+        let _ = writeln!(
+            out,
+            "Unaccounted waiting: {}",
+            status.waiting.abs_diff(accounted)
+        );
+    }
     render_rates(&mut out, "overall", &status.rate_limit);
     for (venue, rates) in &status.venue_rate_limits {
         render_rates(&mut out, venue, rates);
@@ -613,6 +747,393 @@ pub async fn doctor() -> Result<()> {
         }
         _ => bail!("one or more doctor checks were unavailable"),
     }
+}
+
+#[derive(Default)]
+struct DelayStats {
+    samples: u64,
+    total_ms: u128,
+    max_ms: u64,
+}
+
+impl DelayStats {
+    fn add(&mut self, delay: Option<u64>) {
+        if let Some(delay) = delay {
+            self.samples = self.samples.saturating_add(1);
+            self.total_ms = self.total_ms.saturating_add(u128::from(delay));
+            self.max_ms = self.max_ms.max(delay);
+        }
+    }
+
+    fn render(&self) -> String {
+        if self.samples == 0 {
+            return "not recorded".to_owned();
+        }
+        format!(
+            "{} samples · mean {:.1}ms · max {}ms",
+            self.samples,
+            self.total_ms as f64 / self.samples as f64,
+            self.max_ms
+        )
+    }
+}
+
+#[derive(Default)]
+struct CalibrationStats {
+    samples: u64,
+    total_error: i128,
+    total_absolute: u128,
+    max_absolute: u64,
+    worst: Option<(u32, u64)>,
+}
+
+impl CalibrationStats {
+    fn add(&mut self, error: i64, trace: &Trace) {
+        let absolute = error.unsigned_abs();
+        self.samples = self.samples.saturating_add(1);
+        self.total_error = self.total_error.saturating_add(i128::from(error));
+        self.total_absolute = self.total_absolute.saturating_add(u128::from(absolute));
+        if absolute > self.max_absolute {
+            self.max_absolute = absolute;
+            self.worst = Some((trace.worker_pid, trace.request_id));
+        }
+    }
+
+    fn render(&self) -> String {
+        if self.samples == 0 {
+            return "not recorded".to_owned();
+        }
+        let worst = self
+            .worst
+            .map_or_else(String::new, |(pid, id)| format!(" · max at {pid}:{id}"));
+        format!(
+            "{} pairs · mean signed error {:+.1} tokens · mean absolute error {:.1} tokens · max absolute error {}{worst}",
+            self.samples,
+            self.total_error as f64 / self.samples as f64,
+            self.total_absolute as f64 / self.samples as f64,
+            self.max_absolute
+        )
+    }
+}
+
+#[derive(Default)]
+struct RoleSummary {
+    requests: u64,
+    failed: u64,
+    refusals: u64,
+    context_refusals: u64,
+    delays: DelayStats,
+    calibration: CalibrationStats,
+}
+
+impl RoleSummary {
+    fn add(&mut self, trace: &Trace) {
+        self.requests = self.requests.saturating_add(1);
+        self.failed = self.failed.saturating_add(u64::from(
+            trace
+                .response_status
+                .is_some_and(|status| !(200..300).contains(&status)),
+        ));
+        self.refusals = self
+            .refusals
+            .saturating_add(u64::from(trace.refusal.is_some()));
+        self.context_refusals = self
+            .context_refusals
+            .saturating_add(u64::from(matches!(&trace.refusal, Some(Refusal::Context))));
+        self.delays.add(trace.first_dispatch_delay_ms);
+        if let Some(error) = calibration_error(trace) {
+            self.calibration.add(error, trace);
+        }
+    }
+}
+
+#[derive(Default)]
+struct VenueSummary {
+    attempts: u64,
+    committed: u64,
+    failed: u64,
+    other: u64,
+    throttled: u64,
+    total_elapsed_ms: u128,
+}
+
+impl VenueSummary {
+    fn add(&mut self, attempt: &Attempt) {
+        self.attempts = self.attempts.saturating_add(1);
+        match attempt.outcome.as_str() {
+            "committed" => self.committed = self.committed.saturating_add(1),
+            "failed" => self.failed = self.failed.saturating_add(1),
+            _ => self.other = self.other.saturating_add(1),
+        }
+        self.throttled = self.throttled.saturating_add(u64::from(matches!(
+            &attempt.cause,
+            Some(Cause::Status(429))
+        )));
+        self.total_elapsed_ms = self
+            .total_elapsed_ms
+            .saturating_add(u128::from(attempt.elapsed_ms));
+    }
+
+    fn mean_elapsed_ms(&self) -> String {
+        if self.attempts == 0 {
+            return "not recorded".to_owned();
+        }
+        format!(
+            "{:.1}ms",
+            self.total_elapsed_ms as f64 / self.attempts as f64
+        )
+    }
+}
+
+#[derive(Default)]
+struct ContextCoverage {
+    estimates: u64,
+    actuals: u64,
+    limits: u64,
+    remaining: u64,
+}
+
+#[derive(Default)]
+struct Report {
+    overall: RoleSummary,
+    groups: BTreeMap<(ClientKind, Role), RoleSummary>,
+    venues: BTreeMap<String, VenueSummary>,
+    coverage: ContextCoverage,
+}
+
+impl Report {
+    fn new(traces: &[Trace]) -> Self {
+        let mut report = Self::default();
+        for trace in traces {
+            report.overall.add(trace);
+            report
+                .groups
+                .entry((trace.client, trace.role))
+                .or_default()
+                .add(trace);
+            report.coverage.estimates = report
+                .coverage
+                .estimates
+                .saturating_add(u64::from(trace.context_estimate.is_some()));
+            report.coverage.actuals = report
+                .coverage
+                .actuals
+                .saturating_add(u64::from(trace.actual_prompt_tokens.is_some()));
+            report.coverage.limits = report
+                .coverage
+                .limits
+                .saturating_add(u64::from(trace.context_limit.is_some()));
+            report.coverage.remaining = report
+                .coverage
+                .remaining
+                .saturating_add(u64::from(trace.remaining_context.is_some()));
+            for attempt in &trace.attempts {
+                report
+                    .venues
+                    .entry(attempt.venue.clone())
+                    .or_default()
+                    .add(attempt);
+            }
+        }
+        report
+    }
+
+    fn throttled(&self) -> u64 {
+        self.venues
+            .values()
+            .fold(0, |total, venue| total.saturating_add(venue.throttled))
+    }
+}
+
+fn calibration_error(trace: &Trace) -> Option<i64> {
+    Some(i64::from(trace.actual_prompt_tokens?) - i64::from(trace.context_estimate?))
+}
+
+fn pressure(current: usize, capacity: usize) -> f64 {
+    current as f64 * 100.0 / capacity as f64
+}
+
+fn render_role_summaries(report: &Report) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "First dispatch delays: {}",
+        report.overall.delays.render()
+    );
+    let _ = writeln!(
+        out,
+        "Context calibration: {}",
+        report.overall.calibration.render()
+    );
+    let _ = writeln!(out, "Client/role summaries:");
+    if report.groups.is_empty() {
+        let _ = writeln!(out, "  none retained");
+    }
+    for ((client, role), summary) in &report.groups {
+        let _ = writeln!(
+            out,
+            "  {client}/{role}: requests {} · failed {} · refusals {} · delays {} · calibration {}",
+            summary.requests,
+            summary.failed,
+            summary.refusals,
+            summary.delays.render(),
+            summary.calibration.render()
+        );
+    }
+    out
+}
+
+fn render_issues(status: &Status, traces: &[Trace]) -> String {
+    let report = Report::new(traces);
+    let max_waiting = ai_deals_core::core::MAX_WAITING;
+    let max_inflight = ai_deals_core::core::MAX_INFLIGHT;
+    let mut out = String::new();
+    let _ = writeln!(out, "Issues: {} retained requests", traces.len());
+    let _ = writeln!(
+        out,
+        "Queue capacity: {max_waiting} waiting · {max_inflight} in flight"
+    );
+    let _ = writeln!(
+        out,
+        "Current pressure: {} waiting ({:.2}% of queue) across {} roots · {} in flight ({:.2}% of capacity) · cloud busy {}/{}",
+        status.waiting,
+        pressure(status.waiting, max_waiting),
+        status.waiting_roots,
+        status.inflight,
+        pressure(status.inflight, max_inflight),
+        status.cloud_busy,
+        status.cloud_limit
+    );
+    let _ = writeln!(
+        out,
+        "Throttles: {} retained HTTP 429 attempts",
+        report.throttled()
+    );
+    render_rates(&mut out, "overall", &status.rate_limit);
+    for (venue, rates) in &status.venue_rate_limits {
+        render_rates(&mut out, venue, rates);
+    }
+    out.push_str(&render_role_summaries(&report));
+    out
+}
+
+fn render_context_report(traces: &[Trace]) -> String {
+    let report = Report::new(traces);
+    let minimum_remaining = traces
+        .iter()
+        .filter_map(|trace| {
+            trace
+                .remaining_context
+                .map(|remaining| (remaining, trace.worker_pid, trace.request_id))
+        })
+        .min();
+    let mut out = String::new();
+    let _ = writeln!(out, "Context report: {} retained requests", traces.len());
+    let _ = writeln!(
+        out,
+        "Overall calibration: {}",
+        report.overall.calibration.render()
+    );
+    let _ = writeln!(out, "Client/role calibration:");
+    if report.groups.is_empty() {
+        let _ = writeln!(out, "  none retained");
+    }
+    for ((client, role), summary) in &report.groups {
+        let _ = writeln!(out, "  {client}/{role}: {}", summary.calibration.render());
+    }
+    let _ = writeln!(
+        out,
+        "Field coverage: estimates {}/{} · actual prompt {} · limits {} · remaining {}",
+        report.coverage.estimates,
+        traces.len(),
+        report.coverage.actuals,
+        report.coverage.limits,
+        report.coverage.remaining
+    );
+    match minimum_remaining {
+        Some((remaining, pid, id)) => {
+            let _ = writeln!(
+                out,
+                "Minimum remaining context: {remaining} tokens at {pid}:{id}"
+            );
+        }
+        None => {
+            let _ = writeln!(out, "Minimum remaining context: not recorded");
+        }
+    }
+    let _ = writeln!(out, "Context refusals: {}", report.overall.context_refusals);
+    out
+}
+
+fn render_venue_report(status: &Status, traces: &[Trace]) -> String {
+    let report = Report::new(traces);
+    let venues: BTreeSet<&str> = status
+        .venue_rate_limits
+        .keys()
+        .map(String::as_str)
+        .chain(report.venues.keys().map(String::as_str))
+        .collect();
+    let mut out = String::new();
+    let _ = writeln!(out, "Venue report: {} retained requests", traces.len());
+    if venues.is_empty() {
+        let _ = writeln!(out, "Venues: none recorded");
+    }
+    for venue in venues {
+        if let Some(summary) = report.venues.get(venue) {
+            let _ = writeln!(
+                out,
+                "Venue {venue}: attempts {} · committed {} · failed {} · other {} · throttled {} · mean attempt {}",
+                summary.attempts,
+                summary.committed,
+                summary.failed,
+                summary.other,
+                summary.throttled,
+                summary.mean_elapsed_ms()
+            );
+        }
+        if let Some(rates) = status.venue_rate_limits.get(venue) {
+            render_rates(&mut out, venue, rates);
+        } else {
+            let _ = writeln!(out, "Rates {venue}: not recorded");
+        }
+    }
+    out
+}
+
+async fn fetch_status(http: &reqwest::Client) -> Result<Status> {
+    let body = fetch(http, "status.json")
+        .await
+        .map_err(|error| unavailable("status.json", &error))?;
+    parse_json(&body).map_err(|error| unavailable("status.json", &error))
+}
+
+async fn fetch_traces(http: &reqwest::Client) -> Result<Vec<Trace>> {
+    let path = "diagnostics/history/requests";
+    let body = fetch(http, path)
+        .await
+        .map_err(|error| unavailable(path, &error))?;
+    parse_json(&body).map_err(|error| unavailable(path, &error))
+}
+
+pub async fn issues() -> Result<()> {
+    let http = client()?;
+    let (status, traces) = tokio::join!(fetch_status(&http), fetch_traces(&http));
+    print!("{}", render_issues(&status?, &traces?));
+    Ok(())
+}
+
+pub async fn context_report() -> Result<()> {
+    let http = client()?;
+    let traces = fetch_traces(&http).await?;
+    print!("{}", render_context_report(&traces));
+    Ok(())
+}
+
+pub async fn venue_report() -> Result<()> {
+    let http = client()?;
+    let (status, traces) = tokio::join!(fetch_status(&http), fetch_traces(&http));
+    print!("{}", render_venue_report(&status?, &traces?));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -783,6 +1304,161 @@ mod tests {
     }
 
     #[test]
+    fn explain_renders_client_role_and_context_calibration() {
+        let trace: Trace = serde_json::from_value(json!({
+            "worker_pid": 42,
+            "request_id": 9,
+            "client": "rig",
+            "role": "subagent",
+            "context_tokens": 100,
+            "context_source": "estimate",
+            "context_estimate": 100,
+            "actual_prompt_tokens": 125,
+            "context_limit": 1000,
+            "remaining_context": 875
+        }))
+        .unwrap();
+        let out = render_trace(&trace);
+        for expected in [
+            "Client: rig\n",
+            "Role: subagent\n",
+            "Context estimate: 100 tokens\n",
+            "Actual prompt tokens: 125\n",
+            "Context calibration error: +25 tokens (actual - estimate)\n",
+            "Context limit: 1000 tokens\n",
+            "Remaining context: 875 tokens\n",
+        ] {
+            assert!(out.contains(expected), "missing {expected:?} in:\n{out}");
+        }
+    }
+
+    fn report_traces() -> Vec<Trace> {
+        serde_json::from_value(json!([
+            {
+                "worker_pid": 1,
+                "request_id": 1,
+                "client": "omp",
+                "role": "primary",
+                "first_dispatch_delay_ms": 10,
+                "context_estimate": 100,
+                "actual_prompt_tokens": 125,
+                "context_limit": 1000,
+                "remaining_context": 500,
+                "refusal": "busy",
+                "response_status": 429,
+                "attempts": [{
+                    "venue": "surplus",
+                    "model": "model-a",
+                    "max_tokens": 10,
+                    "elapsed_ms": 30,
+                    "finished_at_ms": 1,
+                    "outcome": "failed",
+                    "cause": {"status": 429}
+                }]
+            },
+            {
+                "worker_pid": 2,
+                "request_id": 2,
+                "client": "rig",
+                "role": "subagent",
+                "first_dispatch_delay_ms": 20,
+                "context_estimate": 200,
+                "actual_prompt_tokens": 150,
+                "context_limit": 1000,
+                "remaining_context": 0,
+                "response_status": 200,
+                "attempts": [{
+                    "venue": "unused_market",
+                    "model": "model-b",
+                    "max_tokens": 10,
+                    "elapsed_ms": 50,
+                    "finished_at_ms": 2,
+                    "outcome": "committed",
+                    "cause": null
+                }]
+            }
+        ]))
+        .unwrap()
+    }
+
+    fn report_status() -> Status {
+        serde_json::from_value(json!({
+            "worker_pid": 10,
+            "policy_revision": 3,
+            "waiting": 25,
+            "waiting_roots": 4,
+            "cloud_busy": 2,
+            "cloud_limit": 8,
+            "inflight": 30,
+            "rate_limit": {"starts_per_second": 10.0, "responses_429": 1, "cooldown_ms": 50, "recovering": false, "cooldowns": 1},
+            "venue_rate_limits": {
+                "surplus": {"starts_per_second": 5.0, "responses_429": 1, "cooldown_ms": 50, "recovering": false, "cooldowns": 1},
+                "unused_market": {"starts_per_second": 5.0, "responses_429": 0, "cooldown_ms": 0, "recovering": false, "cooldowns": 0}
+            },
+            "durable": {"state": "standalone"}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn issues_reports_pressure_delays_throttles_calibration_and_roles() {
+        let out = render_issues(&report_status(), &report_traces());
+        for expected in [
+            "Queue capacity: 10000 waiting",
+            "Current pressure: 25 waiting",
+            "across 4 roots",
+            "Throttles: 1 retained HTTP 429 attempts",
+            "First dispatch delays: 2 samples · mean 15.0ms · max 20ms",
+            "mean signed error -12.5 tokens",
+            "mean absolute error 37.5 tokens",
+            "max absolute error 50 · max at 2:2",
+            "omp/primary: requests 1 · failed 1 · refusals 1",
+            "rig/subagent: requests 1 · failed 0 · refusals 0",
+            "Rates surplus: 5.00 starts/s · paused · HTTP 429 1",
+        ] {
+            assert!(out.contains(expected), "missing {expected:?} in:\n{out}");
+        }
+    }
+
+    #[test]
+    fn context_report_uses_only_paired_measurements_and_preserves_zero() {
+        let out = render_context_report(&report_traces());
+        assert!(out.contains("Overall calibration: 2 pairs"));
+        assert!(out.contains("Minimum remaining context: 0 tokens at 2:2"));
+        assert!(out.contains("Context refusals: 0"));
+
+        let legacy: Vec<Trace> = serde_json::from_value(json!([{
+            "worker_pid": 3,
+            "request_id": 4,
+            "context_tokens": 999,
+            "context_source": "estimate"
+        }]))
+        .unwrap();
+        let out = render_context_report(&legacy);
+        assert!(out.contains("Overall calibration: not recorded"));
+        assert!(out.contains("Minimum remaining context: not recorded"));
+        assert!(
+            out.contains(
+                "Field coverage: estimates 0/1 · actual prompt 0 · limits 0 · remaining 0"
+            )
+        );
+        assert!(out.contains("unknown/unknown: not recorded"));
+    }
+
+    #[test]
+    fn venue_report_combines_attempt_outcomes_with_current_throttles() {
+        let out = render_venue_report(&report_status(), &report_traces());
+        for expected in [
+            "Venue surplus: attempts 1 · committed 0 · failed 1 · other 0 · throttled 1 · mean attempt 30.0ms",
+            "Venue unused_market: attempts 1 · committed 1 · failed 0 · other 0 · throttled 0 · mean attempt 50.0ms",
+            "Rates surplus: 5.00 starts/s · paused · HTTP 429 1",
+            "Rates unused_market: 5.00 starts/s · normal · HTTP 429 0",
+        ] {
+            assert!(out.contains(expected), "missing {expected:?} in:\n{out}");
+        }
+    }
+
+    #[test]
     fn history_is_validated_and_pretty_printed() {
         let pretty = pretty_history("requests", br#"[{"request_id":1,"pid":2}]"#).unwrap();
         assert_eq!(
@@ -807,6 +1483,10 @@ mod tests {
             "policy_revision": 3,
             "draining": false,
             "waiting": 2,
+            "queue": {"reasons":{"venue_pacing":1,"supply_probe":1},"pending_grants":0,"p50_ms":7,"p95_ms":44,"p99_ms":44,"oldest_ms":44,"oldest_ready_ms":0,"eligible_idle_slots":0},
+            "dispatch_delay_ms": [1,5,7],
+            "incoming_per_second": 5.3,
+            "completed_per_second": 5.1,
             "cloud_busy": 1,
             "cloud_limit": 8,
             "inflight": 3,
@@ -827,6 +1507,10 @@ mod tests {
         assert!(out.contains(
             "Summary: arrived 9 · cloud 4 · local 2 · failovers 1 · rejected 1 · spend 25µ$"
         ));
+        assert!(out.contains("First dispatch: p50 1ms · p95 5ms · p99 7ms"));
+        assert!(out.contains("Waiting supply_probe: 1"));
+        assert!(out.contains("Unaccounted waiting: 0"));
+        assert!(out.contains("5.3 incoming/s · 5.1 completed/s"));
         assert!(out.find("Rates surplus").unwrap() < out.find("Rates unused_market").unwrap());
         assert!(out.contains("Rates unused_market: 5.00 starts/s · paused · HTTP 429 2"));
         assert!(out.contains("Durable: ready · attempts 4 · completed 3 · failed 1 (unknown 0)"));
