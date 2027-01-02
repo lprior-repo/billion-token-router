@@ -11,15 +11,62 @@ use axum::{
 };
 use parking_lot::Mutex;
 use prometheus_client::{
-    encoding::text::encode,
-    metrics::{counter::ConstCounter, gauge::ConstGauge, histogram::Histogram},
+    encoding::{EncodeLabelSet, text::encode},
+    metrics::{
+        counter::{ConstCounter, Counter},
+        family::Family,
+        gauge::ConstGauge,
+        histogram::Histogram,
+    },
     registry::Registry,
 };
 use serde::Serialize;
-use std::{collections::VecDeque, sync::atomic::Ordering};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, atomic::Ordering},
+};
 use tokio::time::Instant;
 
 const HISTORY: usize = 512;
+const HISTORY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+const HISTORY_LIMIT: usize = 32 * 1024;
+const DROPPED_SERIES: &str = "ai_deals_diagnostics_dropped_total";
+const VENUES: [&str; 3] = ["local", "surplus", "unused_market"];
+const OUTCOMES: [&str; 5] = [
+    "committed",
+    "failed",
+    "uncertain",
+    "revoked",
+    "durable_error",
+];
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct DispatchLabels {
+    venue: &'static str,
+    outcome: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct VenueLabels {
+    venue: &'static str,
+}
+
+type DispatchSeconds = Family<VenueLabels, Histogram, fn() -> Histogram>;
+
+fn venue(attempt: &Attempt) -> &'static str {
+    match attempt {
+        Attempt::Cloud(route) => route.venue.as_str(),
+        Attempt::Local(_) => "local",
+    }
+}
+
+fn duration_histogram() -> Histogram {
+    Histogram::new([
+        0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.005, 0.01, 0.1, 0.5, 1., 5.,
+        10., 30., 60., 120., 300., 600.,
+    ])
+}
 
 #[derive(Serialize)]
 struct Entry {
@@ -41,6 +88,7 @@ pub(super) enum Direction {
 #[serde(tag = "event", rename_all = "snake_case")]
 enum Event {
     AttemptFailed {
+        venue: &'static str,
         model: Option<ModelId>,
         gpu: Option<Gpu>,
         cause: Cause,
@@ -70,16 +118,26 @@ struct History {
 pub(super) struct Diagnostics {
     history: Mutex<History>,
     latency: Histogram,
+    dispatches: Family<DispatchLabels, Counter>,
+    dispatch_seconds: DispatchSeconds,
 }
 
 impl Default for Diagnostics {
     fn default() -> Self {
+        let dispatches = Family::default();
+        let dispatch_seconds =
+            Family::new_with_constructor(duration_histogram as fn() -> Histogram);
+        for venue in VENUES {
+            drop(dispatch_seconds.get_or_create(&VenueLabels { venue }));
+            for outcome in OUTCOMES {
+                drop(dispatches.get_or_create(&DispatchLabels { venue, outcome }));
+            }
+        }
         Self {
             history: Mutex::default(),
-            latency: Histogram::new([
-                0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.005, 0.01, 0.1, 0.5,
-                1., 5., 10., 30., 60., 120., 300., 600.,
-            ]),
+            latency: duration_histogram(),
+            dispatches,
+            dispatch_seconds,
         }
     }
 }
@@ -124,6 +182,28 @@ impl Diagnostics {
         }
     }
 
+    pub(super) fn attempt(
+        &self,
+        attempt: &Attempt,
+        outcome: &super::Outcome,
+        elapsed: std::time::Duration,
+    ) {
+        let venue = venue(attempt);
+        let outcome = match outcome {
+            super::Outcome::Committed(_) => "committed",
+            super::Outcome::Failed(..) => "failed",
+            super::Outcome::Uncertain(..) => "uncertain",
+            super::Outcome::Revoked => "revoked",
+            super::Outcome::Durable(_) => "durable_error",
+        };
+        self.dispatches
+            .get_or_create(&DispatchLabels { venue, outcome })
+            .inc();
+        self.dispatch_seconds
+            .get_or_create(&VenueLabels { venue })
+            .observe(elapsed.as_secs_f64());
+    }
+
     pub(super) fn stream_failed(&self, id: RequestId, direction: Direction) {
         self.record(id, Event::StreamFailed { direction });
     }
@@ -131,14 +211,18 @@ impl Diagnostics {
 
 impl<U> Hub<U> {
     pub(super) fn failed_attempt(&self, id: RequestId, attempt: &Attempt, cause: Cause) {
-        let (model, gpu) = match attempt {
-            Attempt::Cloud(r) => (Some(r.model.clone()), None),
-            Attempt::Local(g) => (None, Some(*g)),
+        let (model, gpu, cooldown_ms) = match attempt {
+            Attempt::Cloud(r) => (
+                Some(r.model.clone()),
+                None,
+                self.with(|l| l.feedback[r.venue.index()].remaining().as_millis() as u64),
+            ),
+            Attempt::Local(g) => (None, Some(*g), 0),
         };
-        let cooldown_ms = self.with(|l| l.feedback.remaining().as_millis() as u64);
         self.diagnostics.record(
             id,
             Event::AttemptFailed {
+                venue: venue(attempt),
                 model,
                 gpu,
                 cause,
@@ -150,6 +234,7 @@ impl<U> Hub<U> {
 
 struct Pending<'a> {
     diagnostics: &'a Diagnostics,
+    traces: &'a super::trace::Traces,
     id: RequestId,
     responded: bool,
 }
@@ -157,6 +242,7 @@ struct Pending<'a> {
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
         if !self.responded {
+            self.traces.cancelled(self.id);
             self.diagnostics.record(self.id, Event::Cancelled);
         }
     }
@@ -173,12 +259,17 @@ pub(super) async fn chat<U: Upstream>(
     let diagnostics = &shell.hub.diagnostics;
     let mut pending = Pending {
         diagnostics,
+        traces: &shell.hub.traces,
         id,
         responded: false,
     };
     let mut response = super::chat(&shell, id, pin, headers, body).await;
     pending.responded = true;
     let elapsed = started.elapsed();
+    shell
+        .hub
+        .traces
+        .response(id, response.status().as_u16(), elapsed);
     diagnostics.latency.observe(elapsed.as_secs_f64());
     diagnostics.record(
         id,
@@ -187,9 +278,9 @@ pub(super) async fn chat<U: Upstream>(
             elapsed_ms: elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
         },
     );
-    response
-        .headers_mut()
-        .insert("x-ai-deals-request-id", id.get().into());
+    let headers = response.headers_mut();
+    headers.insert("x-ai-deals-request-id", id.get().into());
+    headers.insert("x-ai-deals-worker-pid", std::process::id().into());
     response
 }
 
@@ -199,20 +290,9 @@ pub(super) async fn logs<U: Upstream>(State(shell): State<Shell<U>>) -> Response
 }
 
 pub(super) async fn metrics<U: Upstream>(State(shell): State<Shell<U>>) -> Response {
-    let snapshot = shell.hub.snapshot(shell.hub.at());
-    let mut registry = Registry::with_prefix("ai_deals");
-    let diag = &shell.hub.diagnostics;
-    counters(&mut registry, &snapshot, diag);
-    gauges(&mut registry, &snapshot, shell.hub.drain.is_draining());
-    registry.register(
-        "response_headers_seconds",
-        "Chat latency to response headers including queueing",
-        diag.latency.clone(),
-    );
-    let mut text = String::new();
-    if encode(&mut text, &registry).is_err() {
+    let Some(text) = encode_metrics(&shell.hub).await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
+    };
     (
         [(
             header::CONTENT_TYPE,
@@ -221,6 +301,129 @@ pub(super) async fn metrics<U: Upstream>(State(shell): State<Shell<U>>) -> Respo
         text,
     )
         .into_response()
+}
+
+async fn encode_metrics<U>(hub: &Hub<U>) -> Option<String> {
+    let snapshot = hub.snapshot(hub.at());
+    let mut registry = Registry::with_prefix("ai_deals");
+    let diag = &hub.diagnostics;
+    counters(&mut registry, &snapshot, diag);
+    gauges(&mut registry, &snapshot, hub.drain.is_draining());
+    registry.register(
+        "response_headers_seconds",
+        "Chat latency to response headers including queueing",
+        diag.latency.clone(),
+    );
+    registry.register(
+        "dispatches",
+        "Dispatch attempts by venue and outcome",
+        diag.dispatches.clone(),
+    );
+    registry.register(
+        "dispatch_seconds",
+        "Dispatch attempt duration by venue",
+        diag.dispatch_seconds.clone(),
+    );
+    super::cloud::register_metrics(&mut registry, hub, &snapshot).await;
+    register_dropped(
+        &mut registry,
+        hub.traces
+            .history
+            .as_ref()
+            .map_or(0, |client| client.dropped()),
+    );
+    let mut text = String::new();
+    encode(&mut text, &registry).ok()?;
+    Some(text)
+}
+
+pub(super) fn start_history<U: Upstream>(hub: &Arc<Hub<U>>) {
+    if hub.traces.history.is_none() {
+        return;
+    }
+    let weak = Arc::downgrade(hub);
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(HISTORY_INTERVAL);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            every.tick().await;
+            let Some(hub) = weak.upgrade() else {
+                break;
+            };
+            sample_history(&hub).await;
+        }
+    });
+}
+
+async fn sample_history<U>(hub: &Hub<U>) {
+    let Some(text) = encode_metrics(hub).await else {
+        return;
+    };
+    let Some(client) = hub.traces.history.as_ref() else {
+        return;
+    };
+    let at_ms = hub.at().get().max(0) as u64;
+    let data = history_data(at_ms, crate::policy::current().revision(), &text);
+    client.submit(crate::observation::Record::Metrics { at_ms, data });
+}
+
+fn history_data(at_ms: u64, policy_revision: u64, text: &str) -> Value {
+    let mut metrics = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.split_once(" #").map_or(line, |(sample, _)| sample);
+        let Some((name, raw)) = line.rsplit_once(' ') else {
+            continue;
+        };
+        let value = raw
+            .parse::<u64>()
+            .map(Value::from)
+            .or_else(|_| raw.parse::<i64>().map(Value::from))
+            .ok()
+            .or_else(|| {
+                raw.parse::<f64>()
+                    .ok()
+                    .and_then(serde_json::Number::from_f64)
+                    .map(Value::Number)
+            });
+        if let Some(value) = value {
+            metrics.insert(name.to_owned(), value);
+        }
+    }
+    let mut data = history_value(at_ms, policy_revision, &metrics);
+    if history_len(&data) >= HISTORY_LIMIT {
+        metrics.retain(|name, _| !name.contains("_bucket{"));
+        data = history_value(at_ms, policy_revision, &metrics);
+    }
+    if history_len(&data) >= HISTORY_LIMIT {
+        metrics.retain(|name, _| name == DROPPED_SERIES);
+        data = history_value(at_ms, policy_revision, &metrics);
+    }
+    data
+}
+
+fn history_value(at_ms: u64, policy_revision: u64, metrics: &BTreeMap<String, Value>) -> Value {
+    json!({
+        "at_ms": at_ms,
+        "worker_pid": std::process::id(),
+        "policy_revision": policy_revision,
+        "metrics": metrics,
+    })
+}
+
+fn history_len(data: &Value) -> usize {
+    serde_json::to_vec(data).map_or(usize::MAX, |encoded| encoded.len())
+}
+
+fn register_dropped(registry: &mut Registry, dropped: u64) {
+    registry.register(
+        "diagnostics_dropped",
+        "Diagnostic history records dropped by the synchronous client",
+        ConstCounter::new(dropped),
+    );
 }
 
 fn counters(registry: &mut Registry, snapshot: &super::cloud::Snapshot, diag: &Diagnostics) {
@@ -344,4 +547,133 @@ fn gauges(registry: &mut Registry, snapshot: &super::cloud::Snapshot, draining: 
         "Remaining shared cloud cooldown",
         ConstGauge::new(rate.cooldown_ms),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_families(diagnostics: &Diagnostics) -> String {
+        let mut registry = Registry::with_prefix("ai_deals");
+        registry.register(
+            "dispatches",
+            "Dispatch attempts by venue and outcome",
+            diagnostics.dispatches.clone(),
+        );
+        registry.register(
+            "dispatch_seconds",
+            "Dispatch attempt duration by venue",
+            diagnostics.dispatch_seconds.clone(),
+        );
+        let mut text = String::new();
+        encode(&mut text, &registry).expect("dispatch metrics should encode");
+        text
+    }
+
+    #[test]
+    fn dispatch_families_keep_fixed_cardinality() {
+        let text = encode_families(&Diagnostics::default());
+        assert_eq!(text.matches("ai_deals_dispatches_total{").count(), 15);
+        assert_eq!(text.matches("ai_deals_dispatch_seconds_count{").count(), 3);
+        for venue in VENUES {
+            for outcome in OUTCOMES {
+                let labels = format!("venue=\"{venue}\",outcome=\"{outcome}\"");
+                assert!(text.contains(&labels), "missing {labels}");
+            }
+        }
+    }
+
+    #[test]
+    fn local_revoked_attempt_uses_preinitialized_series() {
+        let diagnostics = Diagnostics::default();
+        diagnostics.attempt(
+            &Attempt::Local(Gpu::Rtx5090),
+            &super::super::Outcome::Revoked,
+            std::time::Duration::from_millis(1),
+        );
+        let text = encode_families(&diagnostics);
+        assert_eq!(text.matches("ai_deals_dispatches_total{").count(), 15);
+        assert_eq!(text.matches("ai_deals_dispatch_seconds_count{").count(), 3);
+        assert!(text.contains("ai_deals_dispatches_total{venue=\"local\",outcome=\"revoked\"} 1"));
+        assert!(text.contains("ai_deals_dispatch_seconds_count{venue=\"local\"} 1"));
+    }
+
+    #[test]
+    fn dropped_history_is_an_openmetrics_counter() {
+        let mut registry = Registry::with_prefix("ai_deals");
+        register_dropped(&mut registry, 4);
+        let mut text = String::new();
+        encode(&mut text, &registry).expect("dropped metric should encode");
+        assert!(text.contains("# TYPE ai_deals_diagnostics_dropped counter"));
+        assert!(text.contains("ai_deals_diagnostics_dropped_total 4"));
+    }
+
+    #[test]
+    fn history_samples_exclude_comments_and_exemplars() {
+        let text = concat!(
+            "# HELP ai_deals_dispatches_total Dispatch attempts\n",
+            "# TYPE ai_deals_dispatches_total counter\n",
+            "ai_deals_dispatches_total{venue=\"local\",outcome=\"committed\"} 2\n",
+            "ai_deals_response_headers_seconds_sum 0.25 # {trace_id=\"secret\"} 0.25\n",
+            "ai_deals_durable_attempts_total 9\n",
+            "ai_deals_diagnostics_dropped_total 4\n",
+            "# EOF\n",
+        );
+        let data = history_data(7, 11, text);
+        assert_eq!(data["at_ms"], json!(7));
+        assert_eq!(data["worker_pid"], json!(std::process::id()));
+        assert_eq!(data["policy_revision"], json!(11));
+        assert_eq!(
+            data["metrics"]["ai_deals_dispatches_total{venue=\"local\",outcome=\"committed\"}"],
+            json!(2)
+        );
+        assert_eq!(
+            data["metrics"]["ai_deals_response_headers_seconds_sum"],
+            json!(0.25)
+        );
+        assert_eq!(data["metrics"]["ai_deals_durable_attempts_total"], json!(9));
+        assert_eq!(data["metrics"][DROPPED_SERIES], json!(4));
+        assert_eq!(data["metrics"].as_object().map_or(0, |m| m.len()), 4);
+        assert!(!data.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn history_samples_stay_below_the_byte_limit() {
+        let mut text = String::new();
+        for i in 0..2048 {
+            text.push_str(&format!(
+                "ai_deals_test_series{{venue=\"local\",outcome=\"committed\",index=\"{i}\"}} {i}\n"
+            ));
+        }
+        text.push_str("ai_deals_diagnostics_dropped_total 4\n");
+        let data = history_data(7, 11, &text);
+        assert!(history_len(&data) < HISTORY_LIMIT);
+        assert_eq!(data["metrics"][DROPPED_SERIES], json!(4));
+        assert!(
+            data["metrics"]
+                .as_object()
+                .is_some_and(|metrics| metrics.values().all(Value::is_number))
+        );
+    }
+
+    #[test]
+    fn history_trimming_drops_buckets_before_aggregate_series() {
+        let mut text = String::new();
+        for i in 0..2048 {
+            text.push_str(&format!(
+                "ai_deals_response_headers_seconds_bucket{{le=\"{i}\"}} {i}\n"
+            ));
+        }
+        text.push_str("ai_deals_response_headers_seconds_count 12\n");
+        text.push_str("ai_deals_durable_attempts_total 9\n");
+        text.push_str("ai_deals_diagnostics_dropped_total 4\n");
+        let data = history_data(7, 11, &text);
+        assert!(history_len(&data) < HISTORY_LIMIT);
+        assert_eq!(
+            data["metrics"]["ai_deals_response_headers_seconds_count"],
+            json!(12)
+        );
+        assert_eq!(data["metrics"]["ai_deals_durable_attempts_total"], json!(9));
+        assert_eq!(data["metrics"][DROPPED_SERIES], json!(4));
+    }
 }

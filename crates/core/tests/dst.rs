@@ -13,7 +13,7 @@ use ai_deals_core::{
         reply_budget,
     },
     domain::{
-        CAP, Gpu, Millis, ModelId, RequestId, Score, SellerId, SessionId, Spend, Tokens, Tps,
+        CAP, Gpu, Millis, ModelId, RequestId, Score, SellerId, SessionId, Spend, Tokens, Tps, Venue,
     },
     exchange::{Event as Wire, Exchange, Step},
 };
@@ -21,6 +21,7 @@ use rand::{Rng as _, RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde_json::Number;
 use std::{
+    cmp::Reverse,
     collections::BTreeMap,
     hash::{DefaultHasher, Hash, Hasher},
 };
@@ -337,6 +338,8 @@ impl World {
         });
         let requested = Tokens::new(self.rng.below(40_000) as u32);
         self.submit(Arrival {
+            blocked_venues: 0,
+            independent_credits: 0,
             only: None,
             root: SessionId::try_from(format!("root{}", id.get() % 15)).ok(),
             id,
@@ -493,7 +496,7 @@ impl World {
         let beat = self.beat.as_ref().expect("cloud without books");
         assert!(
             route.score.qualifies(beat.local),
-            "cloud model not above AA floor and local"
+            "cloud model below AA floor or not above local"
         );
         let market = beat
             .markets()
@@ -542,8 +545,21 @@ impl World {
                 .and_then(|a| a.model.as_ref());
             let expected = beat
                 .candidates(self.now)
-                .find(|m| Some(&m.model) == cached)
-                .or_else(|| beat.candidates(self.now).next())
+                .min_by_key(|m| {
+                    let route = m.route(None).expect("routable candidate");
+                    let (speed, min) = m.reach(&route);
+                    (
+                        m.model.as_str() != "gpt-6.3-astra",
+                        Reverse(m.score),
+                        m.venue != Venue::UnusedMarket,
+                        Some(&m.model) != cached,
+                        route.output,
+                        Reverse(speed),
+                        min,
+                        &m.model,
+                        m.venue,
+                    )
+                })
                 .expect("fresh market");
             assert_eq!(route.model, expected.model, "wrong session market");
         }
@@ -769,7 +785,10 @@ impl World {
                 assert!(!billed, "the failed attempt's bill was lost");
             }
         } else if let Attempt::Local(g) = was.attempt
-            && matches!(cause, Cause::Connect | Cause::Timeout)
+            && matches!(
+                cause,
+                Cause::Connect | Cause::Timeout | Cause::Status(429) | Cause::Stream
+            )
         {
             *self.down.get_mut(g.index()).ok_or("unknown GPU")? = self.now.after(GPU_DOWN_MS);
         }
@@ -1010,6 +1029,8 @@ impl World {
             return;
         }
         let a = Arrival {
+            blocked_venues: 0,
+            independent_credits: 0,
             only: None,
             root: None,
             id,
@@ -1240,6 +1261,8 @@ fn admission_burst(seed: u64) -> Stats {
         core.step(
             START,
             Input::Arrive(Arrival {
+                blocked_venues: 0,
+                independent_credits: 0,
                 only: None,
                 id,
                 lane,
@@ -1382,6 +1405,8 @@ fn revocations_preserve_position_and_original_expiry() -> Result<(), Box<dyn std
     let id = RequestId::new(1);
     let arrive = |n| {
         Input::Arrive(Arrival {
+            blocked_venues: 0,
+            independent_credits: 0,
             only: None,
             id: RequestId::new(n),
             root: None,
@@ -1440,6 +1465,8 @@ fn shared_throttle_preserves_root_turns_and_skips_cancellations()
     let mut w = paced_world()?;
     for (id, root) in [(1, "a"), (2, "a"), (3, "a"), (4, "b"), (5, "b"), (6, "c")] {
         w.submit(Arrival {
+            blocked_venues: 0,
+            independent_credits: 0,
             only: None,
             id: RequestId::new(id),
             root: Some(SessionId::try_from(root)?),
@@ -1480,6 +1507,8 @@ fn throttles_and_deferred_retries_share_the_cloud_budget() -> Result<(), Box<dyn
     let mut w = paced_world()?;
     let id = RequestId::new(1);
     w.submit(Arrival {
+        blocked_venues: 0,
+        independent_credits: 0,
         only: None,
         id,
         root: None,

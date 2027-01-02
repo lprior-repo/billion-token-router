@@ -4,8 +4,10 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/billion-token-router --serve --no-local
+ExecStart=%h/.local/bin/billion-token-router --supervise --no-local
 ExecReload=/usr/bin/kill -HUP $MAINPID
+# Signal only the supervisor; it forwards reloads and manages worker generations.
+KillMode=mixed
 Restart=on-failure
 RestartSec=2
 # Allow active streams and queued local work to drain on a planned restart.

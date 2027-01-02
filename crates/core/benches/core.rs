@@ -52,6 +52,8 @@ fn heartbeat() -> Heartbeat {
 
 fn arrival(id: u64, lane: Lane) -> Input {
     Input::Arrive(Arrival {
+        blocked_venues: 0,
+        independent_credits: 0,
         only: None,
         root: None,
         id: RequestId::new(id),

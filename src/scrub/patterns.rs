@@ -34,6 +34,8 @@ const TOKENS: &str = concat!(
     "|gl(?:pat|oas|dt|rt|rtr|cbt|ptt|ft|imt|agent|wt|soat|ffct)-",
     r"[0-9A-Za-z_-]{20,}(?:(?:\.[0-9a-z]{2})?\.[0-9a-z]{9})?",
     "|GR1348941[0-9A-Za-z_-]{20,}",
+    "|unsd_(?:live|oat|ort)_[A-Za-z0-9_-]{20,}",
+    "|aa_[A-Za-z0-9+/=_.-]{20,}",
     ")",
 );
 
@@ -167,7 +169,7 @@ fn has_opaque_part(token: &[u8]) -> bool {
 }
 
 /// How the recognized tokens start. Case-sensitive.
-pub(super) const PREFIXES: [&str; 87] = [
+pub(super) const PREFIXES: [&str; 91] = [
     "AA",
     "AC",
     "AP",
@@ -255,6 +257,10 @@ pub(super) const PREFIXES: [&str; 87] = [
     "dapi",
     "1//0",
     "GOOG1E",
+    "unsd_live_",
+    "unsd_oat_",
+    "unsd_ort_",
+    "aa_",
 ];
 
 /// The ones of [`PREFIXES`] that ordinary names and words start with too, such

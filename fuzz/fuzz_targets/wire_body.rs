@@ -2,7 +2,7 @@
 use ai_deals_core::{
     book::{Pick, Route},
     core::{Attempt, Dispatch},
-    domain::{Floor, Gpu, LOCAL_MODEL, Micro, ModelId, Score, SellerId, Tokens},
+    domain::{Floor, Gpu, LOCAL_MODEL, Micro, ModelId, Score, SellerId, Tokens, Venue},
     wire::Body,
 };
 use libfuzzer_sys::fuzz_target;
@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 fn cloud_route() -> Route {
     Route {
+        venue: Venue::Surplus,
         model: ModelId::try_from("glm-5.4").unwrap(),
         score: Score::try_from(37.2).unwrap(),
         floor: Floor::try_from(98).unwrap(),

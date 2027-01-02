@@ -1,9 +1,9 @@
 # Billion Token Router
 
-A **5-cent** router for [Surplus AI](https://www.surplusintelligence.ai). It targets sellers asking at most **$0.05 per 1M output tokens**.
+A **5-cent** router for [Surplus AI](https://www.surplusintelligence.ai) and [unused.market](https://unused.market). It targets sellers asking at most **$0.05 per 1M output tokens**.
 
 > [!WARNING]
-> **This router is untrusted.** The sellers behind Surplus AI are third parties you don't know.
+> **This router is untrusted.** The sellers on both markets are third parties you don't know.
 > Assume a seller can read and keep everything you send, and can reply with wrong or malicious content.
 > In an agent such as OMP, a malicious reply can include tool calls that **run on your machine**.
 > Don't send secrets, credentials, private code or personal data. Run agents in a sandbox or VM.
@@ -11,13 +11,16 @@ A **5-cent** router for [Surplus AI](https://www.surplusintelligence.ai). It tar
 It serves an OpenAI-compatible API on `http://127.0.0.1:11400/v1`. The model `auto` picks the best deal. The binary and services are named `billion-token-router`; the OMP provider is `ai-deals`.
 
 - **Apple silicon, Intel Mac, Windows x64, and Linux x64** are supported. The router hot path uses the same async Rust implementation across platforms.
-- **Surplus AI only.** Your prompts go nowhere else.
+- **Prompts can go to either authorized market.** On unused.market, the router sets `x-max-input-price` and `x-max-output-price` to cap rates at the quoted prices. It estimates missing charges.
 - **5 cents is a target, not a guarantee.** Surplus picks the seller, limited only by a minimum-discount filter. Input tokens are billed at the seller's own price, which isn't capped. Check your real spend in your Surplus account.
-- A model is used only if its max-effort [Artificial Analysis](https://artificialanalysis.ai) score clears 25 and beats the local Qwen baseline. Eligible models within $0.05/M output are ranked by highest AA score per output dollar.
+- Automatic discovery excludes dedicated vision and vision-language (VL) models, but allows text and coding models with optional image support.
+- Cloud models need a routing score of at least 25 and strictly above the local Qwen baseline. The router uses the highest [Artificial Analysis](https://artificialanalysis.ai) (AA) measurement for the matching model slug. The benchmark effort may differ from the effort used at runtime.
+- Only when an exact AA score is missing, the router uses temporary, manually supplied ratings for `claude-sonnet-5` (40) and `qwen3-coder-next` (25). These ratings are not part of the AA dataset. An exact AA score always overrides the fallback, even below the eligibility threshold.
+- At or below $0.05/M output, `auto` prefers eligible `gpt-6.3-astra` even when another model scores higher. It ranks the remaining eligible models by highest routing score. For equal scores, it tries unused.market before Surplus, even if Surplus is cheaper. Within a market, it breaks ties by lower output price, then higher speed.
 
 ## Requirements
 
-- A Surplus AI API key for inference.
+- A Surplus AI or unused.market API key for cloud inference.
 - Linux x64: systemd user services and a desktop notification service on the session bus.
 - Apple silicon or Intel macOS: launchd and Notification Center.
 - Windows 10/11 x64: PowerShell, Windows Script Host and Task Scheduler.
@@ -57,11 +60,35 @@ Use `make install SOURCE=1` or `.\scripts\install-windows.ps1 -FromSource` to bu
 
 ### Scans and alerts
 
-`--serve` scans at startup and every five minutes. New scores trigger a live market refresh immediately. The router still checks market prices every 30 seconds and rejects scores older than seven days. Public price lists used for alerts receive no prompts.
+The router scans at startup and every five minutes. New scores trigger a live market refresh immediately. The router still checks market prices every 30 seconds and rejects scores older than seven days. Public price lists used for alerts receive no prompts.
 
 Use `billion-token-router --status` to read the last saved scan, `billion-token-router --notify` for a manual scan with native desktop alerts, or `billion-token-router --refresh` to force a benchmark and text-only model-list refresh. On Linux, `billion-token-router-refresh.timer` runs `--refresh` once a day and sends `SIGHUP` (`systemctl --user reload billion-token-router.service`) to live-reload validated targets and scores without restarting or interrupting active requests. Upgrades remove the old scheduled scan.
 
+### Optional Artificial Analysis API key (Linux)
+
+Rotate any exposed key at Artificial Analysis first. In an interactive terminal, run this command and enter the new key at the hidden prompt, not on the command line or in shell history:
+
+```sh
+secret-tool store --label='Artificial Analysis — Billion Token Router' client billion-token-router service artificial-analysis
+```
+
+Only `--refresh` looks up this key, including the nightly run by `billion-token-router-refresh.timer`. It requires one unlocked Secret Service entry with exactly those two attributes (optional `xdg:schema` is allowed). The lookup times out after two seconds and never prompts to unlock. The daemon does not load this key for inference.
+
+The nightly refresh checks the official Artificial Analysis `/api/v2/language/models/free` endpoint first. It supplements missing rows using the public AA leaderboard and sitemap, with a bounded number of lookups for exact model releases. Official API measurements take precedence over public data. The router never substitutes a Surplus score or a different release's score for a missing AA measurement.
+
+Without a usable key or if the API fails, the refresh falls back to public AA data. If the public refresh also fails, cached scores are usable for less than seven days.
+
+## Market credentials
+
+The router sends your client's bearer key only to its own market: `unsd_` keys go to unused.market and other keys go to Surplus. To enable both markets, set `SURPLUS_API_KEY` and `UNUSED_MARKET_API_KEY` in the **daemon's environment** and restart it. Only a client presenting one of those exact keys can also route through the other market, using that market's configured key.
+
+On Linux, for each missing or blank environment variable, the daemon also checks the session’s Secret Service at startup. It accepts a single unlocked entry with `client=omp` and `service=surplus-intelligence` or `service=unused-market`. Only `xdg:schema` is permitted as an additional attribute. It never unlocks or creates entries. Locked, ambiguous or unavailable entries and lookups that take more than two seconds leave that market unconfigured. Configured keys must match their market and contain at least eight printable, non-space ASCII characters so literal redaction covers them. Restart after changing credentials. The startup log reports only whether each configured key fits its market, not whether the market has accepted it.
+
+An HTTP 402 on a daemon-configured key pauses routing to that market for five minutes. For other client keys, the router tries an eligible fallback without starting a shared pause.
+
 ## Use with OMP
+
+The extension checks `unused-market` first for a key beginning with `unsd_`, then falls back to `surplus`. For example, to use Surplus:
 
 1. Add your Surplus key to `~/.omp/agent/models.yml`:
 
@@ -88,7 +115,7 @@ Use `billion-token-router --status` to read the last saved scan, `billion-token-
 
 ## Use with any OpenAI-compatible client
 
-Set the base URL to `http://127.0.0.1:11400/v1`, the model to `auto` and the API key to your Surplus key. The router forwards the key to Surplus.
+Set the base URL to `http://127.0.0.1:11400/v1`, the model to `auto` and the API key to either market's key. This example uses Surplus:
 
 ```sh
 curl http://127.0.0.1:11400/v1/chat/completions \
@@ -99,7 +126,7 @@ curl http://127.0.0.1:11400/v1/chat/completions \
 
 To use one model and nothing else, prefix it with `only/`, for example `only/gpt-6-luna`. The same price and score limits apply, and the request fails if that model has no eligible seller. Any other model name except `local` works like `auto`.
 
-The router keeps each conversation on the seller that already holds its cache. A client that sends no `x-ai-deals-session` header is recognized by the messages before the first reply. Clients that send no `x-ai-deals-root` header share one place in the queue.
+Model priority, score and market take precedence over seller affinity. On Surplus, the router sets the conversation's previous seller as the preferred seller if still eligible, ahead of cheaper or faster sellers. For unused.market, the router sends an opaque `x-session-id` that stays stable for each conversation within one router process to encourage cache reuse. This does not guarantee the same seller, price or capacity. A client that sends no `x-ai-deals-session` header is recognized by the messages before the first reply. Clients that send no `x-ai-deals-root` header share one place in the queue.
 
 ### Secrets in prompts and replies
 
@@ -111,7 +138,7 @@ Request bodies with a `Content-Encoding` such as gzip are refused with status 41
 
 ### jcode
 
-Add a profile. The command reads your Surplus key from stdin:
+Add a profile. The command reads your market key from stdin:
 
 ```sh
 jcode provider add router --base-url http://127.0.0.1:11400/v1 --model auto \
@@ -134,3 +161,51 @@ make install                              # latest Linux release
 systemctl --user disable --now billion-token-router.service    # Linux stop
 loginctl enable-linger                    # optional: keep running after you log out
 ```
+
+### Linux supervisor mode
+
+The shipped `systemd/user/billion-token-router.service` runs
+`billion-token-router --supervise --no-local` with `KillMode=mixed`. The
+supervisor parent owns the public listener and spawns `--serve` workers, so
+systemd signals the parent rather than broadcasting them to every worker. If
+you override the unit locally and currently run `--serve` directly, change it
+to `--supervise`; leave `--no-local` unset if you want GPU fallback and
+explicit local requests. The daily `billion-token-router-refresh.timer` is
+unchanged and still reloads the running router with `SIGHUP`.
+
+- **Policy and score reload:** `systemctl --user reload billion-token-router.service`
+  sends `SIGHUP` to the parent, which forwards it to live workers. The routing
+  policy (`policy.toml` in the state directory, normally
+  `~/.local/state/billion-token-router` or `$XDG_STATE_HOME/billion-token-router`
+  on Linux; see `examples/policy.toml`) is reloaded before benchmark scores.
+  Each valid policy atomically replaces that worker's policy snapshot; a
+  malformed, unreadable or invalid file is rejected and the previous policy and
+  revision stay active. Benchmark reload is separate and keeps the prior scores
+  on failure. Neither reload is atomic across workers. Unknown TOML fields are
+  rejected. Syntactically valid model IDs that
+  are not in the current catalog are accepted in exclusions and temporary
+  scores but have no route until scored and listed.
+- **Binary upgrade:** replace the installed binary atomically at its stable
+  path, then signal only the parent:
+
+  ```sh
+  systemctl --user kill --kill-whom=main --signal=USR2 billion-token-router.service
+  ```
+
+  This is not an ordinary `systemctl restart`: the parent spawns a new worker
+  generation from the same executable path with the same flags, and it becomes
+  current only after its readiness check succeeds. New streams then use the new
+  generation while existing streams finish on the old one. A failed candidate
+  is stopped and the previous generation stays current. At most two
+  generations run at once.
+- **Crash boundaries:** a planned parent stop stops new admission and drains
+  existing streams within a bounded grace period before forcing termination.
+  A worker process crash does not preserve or resume its in-flight streams;
+  the supervisor rolls back to a still-running prior generation when possible,
+  otherwise it respawns with capped backoff. A parent crash is handled by
+  systemd's `Restart=on-failure`.
+- **Durable dispatch state:** dispatch bookkeeping survives restart in the
+  private Fjall ledger. Startup records interrupted pending attempts as
+  **unknown** instead of blindly replaying them; an outcome that cannot be
+  confirmed is not retried as if it never happened. This is not exactly-once
+  upstream delivery, and it does not make in-flight streams durable.

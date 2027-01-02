@@ -89,7 +89,7 @@ fn url_password(value: &str) -> Option<&str> {
 
 /// The values that are long enough, each also as it appears in a URL, longest
 /// first so that a value inside another one cannot break it up.
-fn with_encoded_forms(found: Vec<String>) -> Vec<String> {
+pub(super) fn with_encoded_forms(found: Vec<String>) -> Vec<String> {
     let mut all: Vec<String> = found
         .into_iter()
         .filter(|value| value.chars().count() >= MIN_LITERAL)

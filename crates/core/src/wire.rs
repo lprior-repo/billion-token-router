@@ -1,27 +1,21 @@
 use crate::{
     book::Route,
     core::{Attempt, Dispatch, Lane, Usage},
-    domain::{LOCAL_MODEL, ModelId, SessionId, Spend, Tokens},
+    domain::{LOCAL_MODEL, ModelId, SessionId, Spend, Tokens, Venue},
 };
 use arrayvec::ArrayString;
 use bytes::Bytes;
-use foldhash::quality::FixedState;
 use memchr::memchr;
 use serde::{Deserialize, de::IgnoredAny};
 use sonic_rs::JsonValueTrait as _;
-use std::{
-    borrow::Cow,
-    fmt::Write as _,
-    hash::{BuildHasher as _, Hasher as _},
-    io::Write as _,
-};
+use std::{borrow::Cow, fmt::Write as _, io::Write as _};
 
 pub const MAX_BODY: usize = 64 * 1024 * 1024;
 pub const PRECOMMIT_LIMIT: usize = 256 * 1024;
 pub const TAIL: usize = 16 * 1024;
 const MAX_FIELDS: usize = 256;
 
-const CONTROLS: [&str; 17] = [
+const CONTROLS: [&str; 18] = [
     "ai_deals_root",
     "ai_deals_session",
     "model",
@@ -35,6 +29,7 @@ const CONTROLS: [&str; 17] = [
     "providers_blocked",
     "provider_order",
     "si_route",
+    "max_price",
     "max_tokens",
     "max_completion_tokens",
     "stream_options",
@@ -62,6 +57,8 @@ pub enum BodyError {
     #[error("model after `only/` is not a valid model name")]
     Model,
 }
+
+mod unused;
 
 #[derive(Debug)]
 struct Field<'a> {
@@ -228,10 +225,15 @@ impl<'a> Body<'a> {
                 self.only = (path.next() == Some("only"))
                     .then(|| ModelId::try_from(name).map_err(|_| BodyError::Model))
                     .transpose()?;
-                self.lane = if name == "local" && self.only.is_none() {
-                    Lane::Local
-                } else {
+                self.lane = if self.only.is_some() {
                     Lane::Auto
+                } else {
+                    match model.as_ref() {
+                        "main" | "ai-deals/main" => Lane::Main,
+                        "economy" | "ai-deals/economy" => Lane::Economy,
+                        _ if name == "local" => Lane::Local,
+                        _ => Lane::Auto,
+                    }
                 };
             }
             "stream" => self.stream = raw.trim() == "true",
@@ -270,7 +272,7 @@ impl<'a> Body<'a> {
             Raw::Borrowed(raw) | Raw::Shared(raw, _) => raw,
             Raw::Mended(bytes) => std::str::from_utf8(bytes).ok()?,
         };
-        let mut hasher = FixedState::default().build_hasher();
+        let mut hasher = blake3::Hasher::new_derive_key("ai-deals-core.Body::opening/v1");
         let mut asked = false;
         for message in sonic_rs::to_array_iter(raw) {
             let message = message.ok()?;
@@ -280,13 +282,16 @@ impl<'a> Body<'a> {
                 Some("user") => asked = true,
                 _ => (),
             }
-            hasher.write(message.as_raw_str().as_bytes());
+            let raw = message.as_raw_str();
+            let len = u64::try_from(raw.len()).ok()?;
+            hasher.update(&len.to_le_bytes());
+            hasher.update(raw.as_bytes());
         }
         if !asked {
             return None;
         }
-        let mut id = ArrayString::<24>::new();
-        write!(id, "opening-{:016x}", hasher.finish()).ok()?;
+        let mut id = ArrayString::<72>::new();
+        write!(id, "opening-{}", hasher.finalize().to_hex()).ok()?;
         SessionId::try_from(id.as_str()).ok()
     }
 
@@ -296,13 +301,79 @@ impl<'a> Body<'a> {
         self.render_parts(dispatch, out, |out, bytes| out.extend_from_slice(bytes));
     }
 
+    pub fn unused_compatible(&self) -> bool {
+        self.shared
+            .iter()
+            .any(|field| field.key.as_ref() == "messages")
+            && self.shared.iter().all(|field| {
+                let key = field.key.as_ref();
+                if !matches!(
+                    key,
+                    "messages"
+                        | "tools"
+                        | "n"
+                        | "modalities"
+                        | "logit_bias"
+                        | "logprobs"
+                        | "top_logprobs"
+                        | "audio"
+                        | "temperature"
+                        | "top_p"
+                ) {
+                    return true;
+                }
+                let raw = match &field.raw {
+                    Raw::Borrowed(raw) | Raw::Shared(raw, _) => *raw,
+                    Raw::Mended(bytes) => match std::str::from_utf8(bytes.as_ref()) {
+                        Ok(raw) => raw,
+                        Err(_) => return false,
+                    },
+                };
+                match key {
+                    "messages" => unused::messages(raw).is_ok(),
+                    "tools" => unused::tools(raw),
+                    "n" => raw.trim() == "1",
+                    "modalities" => match sonic_rs::from_str::<Option<Vec<String>>>(raw) {
+                        Ok(modalities) => modalities.as_ref().is_none_or(|modalities| {
+                            modalities.len() == 1 && modalities[0] == "text"
+                        }),
+                        Err(_) => false,
+                    },
+                    "logit_bias" => match sonic_rs::from_str::<
+                        Option<std::collections::BTreeMap<String, IgnoredAny>>,
+                    >(raw)
+                    {
+                        Ok(bias) => bias.as_ref().is_none_or(|bias| bias.is_empty()),
+                        Err(_) => false,
+                    },
+                    "logprobs" => matches!(raw.trim(), "false" | "null"),
+                    "top_logprobs" | "audio" => raw.trim() == "null",
+                    "temperature" => {
+                        raw.trim() == "null"
+                            || matches!(raw.parse::<f64>(), Ok(value) if value.is_finite() && (0.0..=2.0).contains(&value))
+                    }
+                    "top_p" => {
+                        raw.trim() == "null"
+                            || matches!(raw.parse::<f64>(), Ok(value) if value.is_finite() && (0.0..=1.0).contains(&value))
+                    }
+                    _ => true,
+                }
+            })
+    }
+
     pub fn render_parts(
         &self,
         dispatch: &Dispatch,
         out: &mut Vec<u8>,
         mut shared: impl FnMut(&mut Vec<u8>, &Bytes),
     ) {
-        let _ = write!(out, "{{\"max_tokens\":{}", dispatch.max_tokens.get());
+        let is_unused = matches!(&dispatch.attempt, Attempt::Cloud(route) if route.venue == Venue::UnusedMarket);
+        let token_key = if is_unused {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        let _ = write!(out, "{{\"{token_key}\":{}", dispatch.max_tokens.get());
         if self.stream {
             out.extend_from_slice(br#","stream_options":{"include_usage":true}"#);
         }
@@ -313,9 +384,31 @@ impl<'a> Body<'a> {
         }
         self.template(matches!(dispatch.attempt, Attempt::Local(_)), out);
         for field in &self.shared {
+            let key = field.key.as_ref();
+            let raw = match &field.raw {
+                Raw::Borrowed(raw) | Raw::Shared(raw, _) => Some(*raw),
+                Raw::Mended(bytes) => std::str::from_utf8(bytes.as_ref()).ok(),
+            };
+            if is_unused
+                && (matches!(
+                    key,
+                    "n" | "modalities" | "logit_bias" | "logprobs" | "top_logprobs" | "audio"
+                ) || (matches!(key, "temperature" | "top_p")
+                    && raw.map(str::trim) == Some("null")))
+            {
+                continue;
+            }
             out.push(b',');
             write_str(out, &field.key);
             out.push(b':');
+            if is_unused
+                && key == "messages"
+                && let Some(raw) = raw
+                && let Ok(Some(bytes)) = unused::messages(raw)
+            {
+                out.extend_from_slice(&bytes);
+                continue;
+            }
             match &field.raw {
                 Raw::Borrowed(raw) => out.extend_from_slice(raw.as_bytes()),
                 Raw::Shared(_, bytes) | Raw::Mended(bytes) => shared(out, bytes),
@@ -326,18 +419,20 @@ impl<'a> Body<'a> {
 
     fn cloud(route: &Route, out: &mut Vec<u8>) {
         write_str(out, route.model.as_str());
-        out.extend_from_slice(br#","si_route":{"objective":"price"}"#);
-        for key in ["provider", "provider_order"] {
-            out.extend_from_slice(b",\"");
-            out.extend_from_slice(key.as_bytes());
-            out.extend_from_slice(b"\":[");
-            for (i, s) in route.ids().enumerate() {
-                if i > 0 {
-                    out.push(b',');
+        if route.venue == Venue::Surplus {
+            out.extend_from_slice(br#","si_route":{"objective":"price"}"#);
+            for key in ["provider", "provider_order"] {
+                out.extend_from_slice(b",\"");
+                out.extend_from_slice(key.as_bytes());
+                out.extend_from_slice(b"\":[");
+                for (i, s) in route.ids().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    write_str(out, s.as_str());
                 }
-                write_str(out, s.as_str());
+                out.push(b']');
             }
-            out.push(b']');
         }
     }
 
@@ -471,6 +566,7 @@ struct Delta {
     content: Option<Text>,
     reasoning_content: Option<Text>,
     reasoning: Option<Text>,
+    reasoning_details: Option<Calls>,
     tool_calls: Option<Calls>,
 }
 
@@ -479,29 +575,55 @@ impl Delta {
         [self.content, self.reasoning_content, self.reasoning]
             .into_iter()
             .any(|text| text.is_some_and(|t| t.0))
+            || self.reasoning_details.is_some_and(|calls| calls.0)
             || self.tool_calls.is_some_and(|calls| calls.0)
     }
 }
 
-pub fn supply_unavailable(data: &[u8]) -> bool {
+fn error_matches(data: &[u8], codes: &[&str]) -> bool {
     #[derive(Deserialize)]
-    struct Failure<'a> {
-        #[serde(borrow)]
-        error: Detail<'a>,
+    struct Failure {
+        error: Detail,
     }
     #[derive(Deserialize)]
-    struct Detail<'a> {
-        code: &'a str,
+    struct Detail {
+        code: Option<serde_json::Value>,
+        #[serde(rename = "type")]
+        kind: Option<serde_json::Value>,
     }
-    serde_json::from_slice::<Failure<'_>>(data).is_ok_and(|f| {
-        matches!(
-            f.error.code,
-            "minimum_discount_supply_cooldown"
-                | "no_healthy_sellers"
-                | "no_healthy_trusted_sellers"
-                | "privacy_level_capacity_unavailable"
-        )
+    serde_json::from_slice::<Failure>(data).is_ok_and(|f| {
+        [f.error.code, f.error.kind]
+            .into_iter()
+            .flatten()
+            .any(|value| value.as_str().is_some_and(|code| codes.contains(&code)))
     })
+}
+
+pub fn supply_unavailable(data: &[u8]) -> bool {
+    error_matches(
+        data,
+        &[
+            "minimum_discount_supply_cooldown",
+            "no_healthy_sellers",
+            "no_healthy_trusted_sellers",
+            "privacy_level_capacity_unavailable",
+            "overloaded_error",
+            "price_limit_exceeded",
+            "no_available_offers",
+            "insufficient_liquidity",
+        ],
+    )
+}
+
+pub fn credit_exhausted(data: &[u8]) -> bool {
+    error_matches(
+        data,
+        &[
+            "insufficient_credits",
+            "insufficient_balance",
+            "billing_error",
+        ],
+    )
 }
 
 pub fn classify(data: &[u8]) -> Event {
@@ -703,7 +825,7 @@ pub fn estimate_context(body_len: usize) -> Tokens {
 mod tests {
     use super::*;
     use crate::book::Pick;
-    use crate::domain::{Floor, Gpu, Micro, Score, SellerId};
+    use crate::domain::{Floor, Gpu, Micro, Score, SellerId, Venue};
 
     fn route() -> Route {
         Route {
@@ -718,6 +840,7 @@ mod tests {
                 })
                 .collect(),
             output: Micro::new(2),
+            venue: Venue::Surplus,
         }
     }
 
@@ -737,7 +860,7 @@ mod tests {
         br#"{"model":"ai-deals/auto","messages":[{"role":"user","content":"hi \"there\""}],
         "stream":true,"reasoning_effort":"low","max_completion_tokens":99,"provider":"evil",
         "ai_deals_root":"root-1","ai_deals_session":"worker-2",
-        "stream_options":{"include_usage":false},"tools":[{"type":"function"}],
+        "stream_options":{"include_usage":false},"max_price":123,"tools":[{"type":"function"}],
         "chat_template_kwargs":{"enable_thinking":false,"keep":1}}"#;
 
     #[test]
@@ -770,6 +893,76 @@ mod tests {
     }
 
     #[test]
+    fn unused_markets_do_not_emit_routing_controls() {
+        let body = Body::parse(REQUEST).unwrap();
+        let mut route = route();
+        route.venue = Venue::UnusedMarket;
+        let rendered = render(&body, Attempt::Cloud(route.into()));
+        assert_eq!(rendered["model"], "glm-5.4");
+        for key in ["si_route", "provider", "provider_order"] {
+            assert!(rendered.get(key).is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn unused_render_strips_inert_fields_only_for_that_venue() {
+        let body = Body::parse(
+            br#"{"model":"auto","messages":[{"role":"user","content":"hi"}],
+            "n":1,"modalities":["text"],"logit_bias":{},"logprobs":false,
+            "top_logprobs":null,"audio":null,"temperature":null,"top_p":null}"#,
+        )
+        .unwrap();
+        assert!(body.unused_compatible());
+        let keys = [
+            "n",
+            "modalities",
+            "logit_bias",
+            "logprobs",
+            "top_logprobs",
+            "audio",
+            "temperature",
+            "top_p",
+        ];
+        let mut unused = route();
+        unused.venue = Venue::UnusedMarket;
+        let rendered = render(&body, Attempt::Cloud(unused.into()));
+        assert_eq!(rendered["max_completion_tokens"], serde_json::json!(500));
+        assert!(rendered.get("max_tokens").is_none());
+        for key in keys {
+            assert!(rendered.get(key).is_none(), "{key}");
+        }
+        let rendered = render(&body, Attempt::Cloud(route().into()));
+        assert_eq!(rendered["max_tokens"], serde_json::json!(500));
+        assert!(rendered.get("max_completion_tokens").is_none());
+        for key in keys {
+            assert!(rendered.get(key).is_some(), "{key}");
+        }
+    }
+
+    #[test]
+    fn unused_compatibility_skips_incompatible_fields() {
+        for field in [
+            r#""n":2"#,
+            r#""modalities":["image"]"#,
+            r#""logit_bias":{"50256":1}"#,
+            r#""logprobs":true"#,
+            r#""logprobs":0"#,
+            r#""top_logprobs":0"#,
+            r#""audio":{}"#,
+            r#""temperature":2.1"#,
+            r#""top_p":1.1"#,
+        ] {
+            let json = format!(
+                r#"{{"model":"auto","messages":[{{"role":"user","content":"hi"}}],{field}}}"#
+            );
+            let body = Body::parse(json.as_bytes()).unwrap();
+            assert!(!body.unused_compatible(), "{field}");
+        }
+        let body = Body::parse(br#"{"model":"auto","n":1}"#).unwrap();
+        assert!(!body.unused_compatible());
+    }
+
+    #[test]
     fn a_conversation_without_a_session_id_is_known_by_its_opening() {
         let opening = |messages: &str| {
             let json = Bytes::from(format!(r#"{{"model":"auto","messages":{messages}}}"#));
@@ -780,7 +973,17 @@ mod tests {
             r#"{{"role":"system","content":"{long}"}},{{"role":"user","content":"worker 1"}}"#
         );
         let first = opening(&format!("[{start}]"));
-        assert!(first.is_some());
+        let id = first.as_ref().unwrap().as_str();
+        assert_eq!(id.len(), 72);
+        let digest = id.strip_prefix("opening-").unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(
+            digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        assert!(!id.contains("worker 1") && !id.contains(&long));
+        assert_eq!(opening(&format!("[{start}]")), first);
         let later = format!(
             r#"[{start},{{"role":"assistant","content":"ok"}},{{"role":"user","content":"more"}}]"#
         );
@@ -940,6 +1143,32 @@ mod tests {
     }
 
     #[test]
+    fn tier_lanes_require_an_exact_model_name() {
+        for (model, lane) in [
+            ("main", Lane::Main),
+            ("ai-deals/main", Lane::Main),
+            ("economy", Lane::Economy),
+            ("ai-deals/economy", Lane::Economy),
+            ("local", Lane::Local),
+            ("ai-deals/local", Lane::Local),
+            ("prefix/local", Lane::Local),
+            ("auto", Lane::Auto),
+            ("ai-deals/auto", Lane::Auto),
+            ("prefix/main", Lane::Auto),
+            ("main/suffix", Lane::Auto),
+            ("prefix/economy", Lane::Auto),
+            ("economy/suffix", Lane::Auto),
+            ("only/main", Lane::Auto),
+            ("ai-deals/only/economy", Lane::Auto),
+            ("only/local", Lane::Auto),
+        ] {
+            let raw = serde_json::to_vec(&serde_json::json!({"model": model})).unwrap();
+            let body = Body::parse(&raw).unwrap();
+            assert_eq!(body.lane, lane, "{model}");
+        }
+    }
+
+    #[test]
     fn bad_or_conflicting_limits_do_not_expand_the_budget() -> Result<(), BodyError> {
         for input in [
             r#"{"max_tokens":1e2}"#,
@@ -989,6 +1218,7 @@ mod tests {
         assert!(bytes.starts_with(b": keep-alive") && bytes.ends_with(b"}]}\n"));
         for visible in [
             &br#"{"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}"#[..],
+            &br#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text"}]}}]}"#[..],
             br#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
             br#"{"choices":[{"message":{"content":"x"}}]}"#,
             b" [DONE]",
@@ -999,6 +1229,7 @@ mod tests {
         assert_eq!(classify(br#"{"error":null,"choices":[]}"#), Event::Quiet);
         for quiet in [
             &br#"{"choices":[{"delta":{"tool_calls":[]}}]}"#[..],
+            &br#"{"choices":[{"delta":{"reasoning_details":[]}}]}"#[..],
             br#"{"choices":[{"delta":{"content":"yes"}},{"message":{"content":42}}]}"#,
             br#"{"choices":[{"finish_reason":false}]}"#,
         ] {
@@ -1025,6 +1256,49 @@ mod tests {
             bad.push(b"data: {\"error\":{\"code\":503}}\n"),
             Verdict::Failed
         );
+    }
+
+    #[test]
+    fn supply_and_credit_errors_accept_code_or_type() {
+        for code in [
+            "minimum_discount_supply_cooldown",
+            "no_healthy_sellers",
+            "no_healthy_trusted_sellers",
+            "privacy_level_capacity_unavailable",
+            "overloaded_error",
+            "price_limit_exceeded",
+            "no_available_offers",
+            "insufficient_liquidity",
+        ] {
+            for json in [
+                format!(r#"{{"error":{{"code":"{code}","type":null}}}}"#),
+                format!(r#"{{"error":{{"code":null,"type":"{code}"}}}}"#),
+                format!(r#"{{"error":{{"code":503,"type":"{code}"}}}}"#),
+                format!(r#"{{"error":{{"code":"{code}","type":503}}}}"#),
+            ] {
+                assert!(supply_unavailable(json.as_bytes()), "{json}");
+            }
+        }
+        for code in [
+            "insufficient_credits",
+            "insufficient_balance",
+            "billing_error",
+        ] {
+            for json in [
+                format!(r#"{{"error":{{"code":"{code}","type":null}}}}"#),
+                format!(r#"{{"error":{{"code":null,"type":"{code}"}}}}"#),
+                format!(r#"{{"error":{{"code":503,"type":"{code}"}}}}"#),
+                format!(r#"{{"error":{{"code":"{code}","type":503}}}}"#),
+            ] {
+                assert!(credit_exhausted(json.as_bytes()), "{json}");
+            }
+        }
+        assert!(!supply_unavailable(
+            br#"{"error":{"code":"insufficient_credits","type":null}}"#
+        ));
+        assert!(!credit_exhausted(
+            br#"{"error":{"code":"no_healthy_sellers","type":null}}"#
+        ));
     }
 
     #[test]

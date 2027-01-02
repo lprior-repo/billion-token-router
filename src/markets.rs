@@ -16,8 +16,10 @@ pub const SI: &str = "https://api.surplusintelligence.ai/api/markets";
 const HARBOR: &str = "https://tokenharbor.ai/models";
 const KIMI: &str = "moonshotai/kimi-k3.1-pro";
 const KIMI_PAGE: &str = "https://build.nvidia.com/moonshotai/kimi-k3_1-pro";
-pub const FEEDS: [(&str, &str); 7] = [
+pub use billion_token_router::UNUSED;
+pub const FEEDS: [(&str, &str); 8] = [
     ("surplus", SI),
+    ("unused", UNUSED),
     ("openrouter", "https://openrouter.ai/api/v1/models"),
     ("deals-mart", "https://api.martllm.com/v1/models"),
     ("deals-pool", "https://aisurplus.io/portal-api/markets"),
@@ -338,6 +340,12 @@ fn harbor(page: &str, out: &mut Listings, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 pub async fn fetch(http: &reqwest::Client, source: &str, url: &str) -> Result<Listings> {
+    if source == "unused" {
+        return Ok(Listings {
+            text: billion_token_router::heartbeat::unused_text(http, url).await?,
+            ..Listings::default()
+        });
+    }
     let page = get(http, url).await?;
     let now = Utc::now();
     let mut out = Listings::default();

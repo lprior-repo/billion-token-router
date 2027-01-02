@@ -104,6 +104,46 @@ fn scanned_usage(bytes: &[u8]) -> Option<Usage> {
         .find_map(wire::usage)
 }
 
+fn error_status(data: &[u8]) -> Option<u16> {
+    let data = data.trim_ascii();
+    if wire::credit_exhausted(data) {
+        return Some(402);
+    }
+    if wire::supply_unavailable(data) {
+        return Some(503);
+    }
+    #[derive(serde::Deserialize)]
+    struct Failure {
+        error: Detail,
+    }
+    #[derive(serde::Deserialize)]
+    struct Detail {
+        code: Option<serde_json::Value>,
+        #[serde(rename = "type")]
+        kind: Option<serde_json::Value>,
+    }
+    let failure = serde_json::from_slice::<Failure>(data).ok()?;
+    [failure.error.code, failure.error.kind]
+        .into_iter()
+        .flatten()
+        .find_map(|value| match value.as_str()? {
+            "invalid_request_error" => Some(400),
+            "rate_limit_exceeded" => Some(429),
+            _ => None,
+        })
+}
+
+fn sse_error(bytes: &[u8]) -> Option<(u16, Vec<u8>)> {
+    bytes
+        .split(|&b| b == b'\n')
+        .rev()
+        .filter_map(|line| line.strip_prefix(b"data:"))
+        .find_map(|data| {
+            let data = data.trim_ascii();
+            error_status(data).map(|status| (status, data.to_vec()))
+        })
+}
+
 impl Exchange {
     pub fn new(stream: bool) -> Self {
         Self {
@@ -227,11 +267,21 @@ fn advance(stream: bool, tail: &mut Tail, state: State, event: Event<'_>) -> (St
                     // Usage past the window still bills.
                     tail.push(&window);
                     tail.push(&chunk[fits..]);
-                    let failure = Failure {
-                        cause: Cause::Stream,
-                        detail: Some((BAD_GATEWAY, window)),
-                        bill: tail.usage(),
-                        unknown: false,
+                    let bill = tail.usage();
+                    let failure = if let Some((status, body)) = sse_error(&window) {
+                        Failure {
+                            cause: Cause::Status(status),
+                            detail: Some((status, body)),
+                            bill,
+                            unknown: false,
+                        }
+                    } else {
+                        Failure {
+                            cause: Cause::Stream,
+                            detail: Some((BAD_GATEWAY, window)),
+                            bill,
+                            unknown: false,
+                        }
                     };
                     (Done, Step::Fail(failure))
                 }
@@ -265,9 +315,10 @@ fn advance(stream: bool, tail: &mut Tail, state: State, event: Event<'_>) -> (St
             } else {
                 // An error object is the upstream's own verdict; anything else
                 // with nothing to show may still have been worked on.
+                let status = error_status(&body);
                 let failure = Failure {
-                    cause: Cause::Stream,
-                    detail: Some((BAD_GATEWAY, body)),
+                    cause: status.map_or(Cause::Stream, Cause::Status),
+                    detail: Some((status.unwrap_or(BAD_GATEWAY), body)),
                     bill: usage,
                     unknown: seen == wire::Event::Quiet,
                 };
@@ -367,6 +418,45 @@ mod tests {
             [fail(Cause::Stream, true)],
             "a whole reply cut off may have run"
         );
+    }
+
+    #[test]
+    fn structured_errors_map_to_statuses_and_keep_their_bills() {
+        for (code, status) in [
+            ("invalid_request_error", 400),
+            ("insufficient_credits", 402),
+            ("billing_error", 402),
+            ("rate_limit_exceeded", 429),
+            ("overloaded_error", 503),
+            ("price_limit_exceeded", 503),
+            ("no_available_offers", 503),
+        ] {
+            for key in ["code", "type"] {
+                let json = format!(
+                    r#"{{"error":{{"{key}":"{code}"}},"usage":{{"prompt_tokens":1,"completion_tokens":2,"buyer_cost_micro":3}}}}"#
+                );
+                assert_eq!(
+                    run(false, 200, &[json.as_bytes()], Event::End),
+                    [Step::Fail(Failure {
+                        cause: Cause::Status(status),
+                        detail: Some((status, json.as_bytes().to_vec())),
+                        bill: bill(),
+                        unknown: false,
+                    })]
+                );
+                let mut sse = billed_line();
+                sse.extend_from_slice(format!("data: {json}\n").as_bytes());
+                assert_eq!(
+                    run(true, 200, &[&sse], Event::End),
+                    [Step::Fail(Failure {
+                        cause: Cause::Status(status),
+                        detail: Some((status, json.as_bytes().to_vec())),
+                        bill: bill(),
+                        unknown: false,
+                    })]
+                );
+            }
+        }
     }
 
     #[test]

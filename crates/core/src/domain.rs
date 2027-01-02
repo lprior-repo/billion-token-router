@@ -123,6 +123,7 @@ impl Micro {
 }
 
 pub const CAP: Micro = Micro(50_000);
+pub const MAIN_CAP: Micro = Micro(400_000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
 pub struct Spend(u64);
@@ -225,7 +226,7 @@ impl Score {
     }
 
     pub fn qualifies(self, local: Score) -> bool {
-        self > local && self > MIN_SCORE
+        self > local && self >= MIN_SCORE
     }
 }
 
@@ -310,6 +311,44 @@ impl RequestId {
     }
 }
 
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Venue {
+    #[default]
+    Surplus,
+    UnusedMarket,
+}
+
+impl Venue {
+    pub const ALL: [Venue; 2] = [Venue::Surplus, Venue::UnusedMarket];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Surplus => 0,
+            Self::UnusedMarket => 1,
+        }
+    }
+
+    pub const fn bit(self) -> u8 {
+        1 << self.index()
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Surplus => "surplus",
+            Self::UnusedMarket => "unused_market",
+        }
+    }
+}
+
+impl fmt::Display for Venue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub enum Gpu {
     Rtx5090,
@@ -354,6 +393,26 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn venues_have_stable_indices_and_serialized_names() {
+        assert_eq!(Venue::default(), Venue::Surplus);
+        assert_eq!(Venue::ALL, [Venue::Surplus, Venue::UnusedMarket]);
+        assert_eq!(Venue::Surplus.index(), 0);
+        assert_eq!(Venue::UnusedMarket.index(), 1);
+        assert_eq!(Venue::Surplus.bit(), 1);
+        assert_eq!(Venue::UnusedMarket.bit(), 2);
+        assert_eq!(Venue::UnusedMarket.as_str(), "unused_market");
+        assert_eq!(Venue::UnusedMarket.to_string(), "unused_market");
+        assert_eq!(
+            serde_json::to_string(&Venue::UnusedMarket).unwrap(),
+            "\"unused_market\""
+        );
+        assert_eq!(
+            serde_json::from_str::<Venue>("\"surplus\"").unwrap(),
+            Venue::Surplus
+        );
+    }
 
     #[test]
     fn gpu_slot_capacities_match_hardware() {
@@ -419,7 +478,8 @@ mod tests {
         assert!(Score::try_from(f64::NAN).is_err() && Score::try_from(100.1).is_err());
         let local = Score::try_from(23.9).unwrap();
         assert!(!Score::try_from(24.99).unwrap().qualifies(local));
-        assert!(!Score::try_from(25.0).unwrap().qualifies(local));
+        assert!(Score::try_from(25.0).unwrap().qualifies(local));
+        assert!(!MIN_SCORE.qualifies(MIN_SCORE));
         assert!(Score::try_from(25.01).unwrap().qualifies(local));
         assert!(
             !Score::try_from(28.0)

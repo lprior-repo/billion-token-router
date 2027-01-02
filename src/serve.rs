@@ -4,12 +4,17 @@
 )]
 
 mod cloud;
+#[path = "credentials.rs"]
+mod credentials;
 mod drain;
 #[cfg(test)]
 mod grants;
 mod ingress;
+mod recovery;
 pub mod retry;
 mod telemetry;
+mod tiers;
+mod trace;
 use crate::benchmark::Benchmarks;
 use crate::heartbeat::{self, SpeedCache, now};
 use crate::plan::{self, Tuning};
@@ -19,8 +24,11 @@ use crate::{
 };
 use ai_deals_core::{
     book::Heartbeat,
-    core::{Attempt, Cause, Core, Dispatch, Effect, Input, Lane, MAX_TRIED, Refusal, Usage},
-    domain::{Gpu, Millis, RequestId, SellerId, Tokens},
+    core::{
+        Attempt, Cause, Core, Dispatch, Effect, Input, Lane, MAX_TRIED, Refusal, Usage,
+        recovery::RecoverySnapshot,
+    },
+    domain::{Gpu, Micro, Millis, RequestId, SellerId, Tokens, Venue},
     exchange::{Event, Exchange, Failure, Step},
     wire::{Body as Request, Tail},
 };
@@ -33,6 +41,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use bytes::Bytes;
+pub(crate) use credentials::artificial_analysis_key;
 use drain::Drain;
 use futures_util::{FutureExt, StreamExt, stream::BoxStream};
 use parking_lot::Mutex;
@@ -126,6 +135,11 @@ pub trait Upstream: Clone + Send + Sync + 'static {
 #[derive(Clone)]
 pub struct ReqwestUpstream(pub reqwest::Client);
 
+fn price_header(price: Micro) -> String {
+    let micros = price.get();
+    format!("{}.{:06}", micros / 1_000_000, micros % 1_000_000)
+}
+
 impl Upstream for ReqwestUpstream {
     async fn send(&self, outbound: plan::Outbound<'_>) -> std::result::Result<Reply, Cause> {
         let mut request = self
@@ -137,6 +151,15 @@ impl Upstream for ReqwestUpstream {
                 plan::SegmentedBody::Single(data) => reqwest::Body::from(data),
                 split => reqwest::Body::wrap(split),
             });
+        if let Some((input, output)) = outbound.unused_prices {
+            request = request
+                .header("x-max-input-price", price_header(input))
+                .header("x-max-output-price", price_header(output))
+                .header(header::USER_AGENT, "billion-token-router/2.0");
+            if let Some(session) = outbound.unused_session {
+                request = request.header("x-session-id", session);
+            }
+        }
         if let Some(key) = outbound.bearer {
             request = request.bearer_auth(key);
         }
@@ -176,7 +199,7 @@ fn unreadable() -> Bytes {
 
 struct Ledger {
     core: Core,
-    feedback: cloud::Feedback,
+    feedback: [cloud::Feedback; Venue::ALL.len()],
     demand: Arc<Notify>,
     rearm: Arc<Notify>,
     // The core deadline the tick loop sleeps toward.
@@ -189,13 +212,19 @@ struct Hub<U> {
     limits: Limits,
     ledger: Mutex<Ledger>,
     diagnostics: telemetry::Diagnostics,
+    traces: trace::Traces,
     upstream: U,
     http: reqwest::Client,
     next: AtomicU64,
     drain: Drain,
+    // The first books poll completed; standalone Auto may fall back to local.
     ready: CancellationToken,
+    // A usable books beat is required before supervised cloud-only traffic.
+    supervisor_ready: CancellationToken,
     epoch: Millis,
     boot: Instant,
+    broker: Option<crate::durable::Client>,
+    checkpoint_lock: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -204,6 +233,7 @@ struct Shell<U> {
     tuning: Arc<Tuning>,
     uploads: ingress::Uploads,
     redactor: Redactor,
+    main: Option<blake3::Hash>,
 }
 
 impl<U> Hub<U> {
@@ -229,6 +259,15 @@ impl<U> Hub<U> {
 
     fn with<T>(&self, f: impl FnOnce(&mut Ledger) -> T) -> T {
         f(&mut self.ledger.lock())
+    }
+
+    async fn checkpoint(&self) -> anyhow::Result<()> {
+        let Some(broker) = &self.broker else {
+            return Ok(());
+        };
+        let _serial = self.checkpoint_lock.lock().await;
+        let saved = self.with(|ledger| recovery::snapshot(&ledger.core, self.at()));
+        recovery::checkpoint(broker, saved).await
     }
 }
 
@@ -299,6 +338,7 @@ struct Committed {
     head: Bytes,
     exchange: Exchange,
     rest: BoxStream<'static, io::Result<Bytes>>,
+    permit: Option<crate::durable::Permit>,
 }
 
 type Bill = (Option<SellerId>, Usage);
@@ -306,14 +346,15 @@ type Bill = (Option<SellerId>, Usage);
 struct FailureDetail {
     status: StatusCode,
     body: Bytes,
-    throttled: bool,
+    throttled: Option<Venue>,
 }
 
 enum Outcome {
     Revoked,
-    Committed(Committed),
+    Committed(Box<Committed>),
     Uncertain(Cause, Option<Bill>),
     Failed(Cause, Option<FailureDetail>, Option<Bill>, Option<SellerId>),
+    Durable(anyhow::Error),
 }
 
 fn attributed(attempt: &Attempt, seller: Option<SellerId>) -> Option<SellerId> {
@@ -325,7 +366,12 @@ fn attributed(attempt: &Attempt, seller: Option<SellerId>) -> Option<SellerId> {
 }
 
 // A paid attempt whose outcome is unknown is never replayed.
-fn failure_outcome(step: Step, paid: bool, throttled: bool, seller: Option<SellerId>) -> Outcome {
+fn failure_outcome(
+    step: Step,
+    paid: bool,
+    throttled: Option<Venue>,
+    seller: Option<SellerId>,
+) -> Outcome {
     // Only a failure can end an uncommitted exchange.
     let Step::Fail(failure) = step else {
         return Outcome::Failed(Cause::Stream, None, None, seller);
@@ -387,6 +433,35 @@ async fn read_verdict(
     }
 }
 
+async fn settle_permit(
+    permit: Option<crate::durable::Permit>,
+    completed: bool,
+    usage: Option<Usage>,
+) -> anyhow::Result<()> {
+    if let Some(permit) = permit {
+        if completed {
+            permit.complete(recovery::completion(usage)).await?;
+        } else {
+            permit.fail(recovery::failure(true, usage)).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn settle_failure(permit: Option<crate::durable::Permit>, outcome: Outcome) -> Outcome {
+    let (unknown, usage) = match &outcome {
+        Outcome::Uncertain(_, bill) => (true, bill.as_ref().map(|(_, usage)| *usage)),
+        Outcome::Failed(_, _, bill, _) => (false, bill.as_ref().map(|(_, usage)| *usage)),
+        _ => return outcome,
+    };
+    if let Some(permit) = permit
+        && let Err(error) = permit.fail(recovery::failure(unknown, usage)).await
+    {
+        return Outcome::Durable(error);
+    }
+    outcome
+}
+
 async fn attempt<U: Upstream>(
     lease: &Lease<U>,
     body: &Request<'_>,
@@ -397,8 +472,19 @@ async fn attempt<U: Upstream>(
     let hub = &lease.hub;
     let id = lease.id;
     let outbound = plan::outbound(dispatch, headers, tuning, body);
-    let cloud = matches!(dispatch.attempt, Attempt::Cloud(_));
-    if cloud && !hub.allow_start(id) {
+    let venue = match &dispatch.attempt {
+        Attempt::Cloud(route) => Some(route.venue),
+        Attempt::Local(_) => None,
+    };
+    let configured = venue.filter(|venue| {
+        let stored = match venue {
+            Venue::Surplus => tuning.surplus_key.as_deref(),
+            Venue::UnusedMarket => tuning.unused_key.as_deref(),
+        };
+        stored.is_some() && stored == outbound.bearer
+    });
+    let cloud = venue.is_some();
+    if venue.is_some_and(|venue| !hub.allow_start(id, venue)) {
         return Outcome::Revoked;
     }
     // One deadline covers everything until the reply proves itself.
@@ -406,18 +492,52 @@ async fn attempt<U: Upstream>(
         .deadline
         .min(Instant::now() + plan::first_wait(dispatch, tuning));
     let mut exchange = Exchange::new(body.stream);
+    let permit = match &hub.broker {
+        Some(broker) => {
+            match tokio::time::timeout_at(
+                first,
+                broker.acquire(recovery::intent(id, dispatch, body, headers)),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => Some(permit),
+                Ok(Err(error)) => return Outcome::Durable(error),
+                Err(_) => {
+                    return failure_outcome(exchange.feed(Event::Expired), cloud, None, None);
+                }
+            }
+        }
+        None => None,
+    };
+    if Instant::now() >= first {
+        return settle_failure(
+            permit,
+            failure_outcome(exchange.feed(Event::Expired), cloud, None, None),
+        )
+        .await;
+    }
     let reply = match tokio::time::timeout_at(first, hub.upstream.send(outbound)).await {
         Ok(Ok(reply)) => reply,
         Ok(Err(cause)) => {
             let step = exchange.feed(Event::Unreachable(cause));
-            return failure_outcome(step, cloud, false, None);
+            return settle_failure(permit, failure_outcome(step, cloud, None, None)).await;
         }
-        Err(_) => return failure_outcome(exchange.feed(Event::Expired), cloud, false, None),
+        Err(_) => {
+            return settle_failure(
+                permit,
+                failure_outcome(exchange.feed(Event::Expired), cloud, None, None),
+            )
+            .await;
+        }
     };
-    // A 429 pauses the cloud as soon as its status lands, however slow its body.
-    let mut throttled = cloud
-        && reply.status == StatusCode::TOO_MANY_REQUESTS
-        && hub.throttled(reply.status, reply.retry_after);
+    let payment_required = cloud && reply.status == StatusCode::PAYMENT_REQUIRED;
+    if payment_required && let Some(venue) = configured {
+        hub.pause_credits(venue);
+    }
+    let mut throttled = venue.filter(|&venue| {
+        reply.status == StatusCode::TOO_MANY_REQUESTS
+            && hub.throttled(venue, reply.status, reply.retry_after)
+    });
     exchange.feed(Event::Head {
         status: reply.status.as_u16(),
     });
@@ -434,10 +554,15 @@ async fn attempt<U: Upstream>(
         lease: cloud.then_some(lease),
         seller: &reply.seller,
     };
-    let read = tokio::time::timeout_at(first, read_verdict(&mut stream, scanning.exchange)).await;
-    let (step, chunk) = match read {
-        Ok(verdict) => verdict,
-        Err(_) => (scanning.exchange.feed(Event::Expired), Bytes::new()),
+    let read = read_verdict(&mut stream, scanning.exchange);
+    let verdict = if payment_required {
+        read.now_or_never()
+    } else {
+        tokio::time::timeout_at(first, read).await.ok()
+    };
+    let (step, chunk) = match verdict {
+        Some(verdict) => verdict,
+        None => (scanning.exchange.feed(Event::Expired), Bytes::new()),
     };
     drop(scanning);
     match step {
@@ -448,7 +573,7 @@ async fn attempt<U: Upstream>(
                     .chain(stream)
                     .boxed();
             }
-            Outcome::Committed(Committed {
+            Outcome::Committed(Box::new(Committed {
                 status: reply.status,
                 content_type: reply.content_type,
                 seller: reply.seller,
@@ -457,23 +582,54 @@ async fn attempt<U: Upstream>(
                 head: head.into(),
                 exchange,
                 rest: stream,
-            })
+                permit,
+            }))
         }
-        step => {
-            if reply.status == StatusCode::SERVICE_UNAVAILABLE
+        mut step => {
+            if let Some(venue) = venue
                 && let Step::Fail(Failure {
+                    cause,
                     detail: Some((_, detail)),
                     ..
-                }) = &step
+                }) = &mut step
             {
-                throttled = hub.service_unavailable(
-                    &dispatch.attempt,
-                    reply.seller.as_ref(),
-                    reply.retry_after,
-                    detail,
-                );
+                if payment_required {
+                    if detail.trim_ascii().is_empty() {
+                        *detail = plan::error_json(
+                            "insufficient_credits",
+                            "billion-token-router: upstream payment required",
+                        )
+                        .to_string()
+                        .into_bytes();
+                    }
+                } else if ai_deals_core::wire::credit_exhausted(detail) {
+                    if let Some(venue) = configured {
+                        hub.pause_credits(venue);
+                    }
+                    *cause = Cause::Status(402);
+                    throttled = None;
+                } else if reply.status == StatusCode::OK && *cause == Cause::Status(429) {
+                    throttled = hub
+                        .throttled(venue, StatusCode::TOO_MANY_REQUESTS, reply.retry_after)
+                        .then_some(venue);
+                } else if matches!(reply.status.as_u16(), 503 | 529)
+                    || (reply.status == StatusCode::OK && matches!(cause, Cause::Status(503 | 529)))
+                {
+                    throttled = hub
+                        .service_unavailable(
+                            &dispatch.attempt,
+                            reply.seller.as_ref(),
+                            reply.retry_after,
+                            detail,
+                        )
+                        .then_some(venue);
+                }
             }
-            failure_outcome(step, cloud, throttled, reply.seller)
+            settle_failure(
+                permit,
+                failure_outcome(step, cloud, throttled, reply.seller),
+            )
+            .await
         }
     }
 }
@@ -488,12 +644,13 @@ struct Relay<U> {
     rest: BoxStream<'static, io::Result<Bytes>>,
     exchange: Exchange,
     idle: Duration,
-    cloud: bool,
+    surplus: bool,
     scrub: scrub::Stream,
+    permit: Option<crate::durable::Permit>,
 }
 
-fn unresolved(id: RequestId, cloud: bool, usage: Option<&Usage>) {
-    if cloud && usage.is_none_or(|u| u.charged.is_none()) {
+fn unresolved(id: RequestId, surplus: bool, usage: Option<&Usage>) {
+    if surplus && usage.is_none_or(|u| u.charged.is_none()) {
         elog!(
             "billion-token-router: cloud commit {} without buyer_cost_micro",
             id.get()
@@ -506,8 +663,9 @@ impl<U> Drop for Relay<U> {
         // The client left mid-relay: bill what the tail shows, if anything.
         if self.exchange.open() {
             let id = self.lease.id;
+            self.lease.hub.traces.stream_end(id, false);
             let usage = self.exchange.finish();
-            unresolved(id, self.cloud, usage.as_ref());
+            unresolved(id, self.surplus, usage.as_ref());
             if usage.is_some() {
                 self.lease.hub.apply(Input::Finished { id, usage });
             }
@@ -518,11 +676,27 @@ impl<U> Drop for Relay<U> {
 }
 
 impl<U: Upstream> Relay<U> {
-    fn finish(&mut self) {
+    async fn finish(&mut self) -> anyhow::Result<()> {
+        let completed = self
+            .exchange
+            .tail()
+            .is_some_and(|tail| tail.completed() && !tail.failed());
+        self.settle(completed).await
+    }
+
+    async fn fail(&mut self) -> anyhow::Result<()> {
+        self.settle(false).await
+    }
+
+    async fn settle(&mut self, completed: bool) -> anyhow::Result<()> {
         let id = self.lease.id;
+        self.lease.hub.traces.stream_end(id, completed);
         let usage = self.exchange.finish();
-        unresolved(id, self.cloud, usage.as_ref());
+        unresolved(id, self.surplus, usage.as_ref());
         self.lease.hub.apply(Input::Finished { id, usage });
+        let settlement = settle_permit(self.permit.take(), completed, usage).await;
+        let checkpoint = self.lease.hub.checkpoint().await;
+        settlement.and(checkpoint)
     }
 
     async fn next(&mut self) -> Option<io::Result<Bytes>> {
@@ -599,9 +773,30 @@ impl<U: Upstream> Relay<U> {
                 None => {
                     let tail = self.scrub.finish();
                     if !tail.is_empty() {
-                        let _ = tx.send(Ok(tail)).await;
+                        let remaining = self
+                            .lease
+                            .deadline
+                            .saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break (
+                                io::Error::new(io::ErrorKind::TimedOut, "request deadline"),
+                                telemetry::Direction::Deadline,
+                            );
+                        }
+                        match tx.send_timeout(Ok(tail), self.idle.min(remaining)).await {
+                            Ok(()) => (),
+                            Err(mpsc::error::SendTimeoutError::Closed(_)) => return,
+                            Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
+                                break (
+                                    io::Error::new(io::ErrorKind::TimedOut, "downstream stalled"),
+                                    telemetry::Direction::Downstream,
+                                );
+                            }
+                        }
                     }
-                    self.finish();
+                    if let Err(error) = self.finish().await {
+                        terminal.send(Err(relay_error(error)));
+                    }
                     return;
                 }
                 Some(Err(e)) => break (e, telemetry::Direction::Upstream),
@@ -642,11 +837,14 @@ impl<U: Upstream> Relay<U> {
             .hub
             .diagnostics
             .stream_failed(self.lease.id, direction);
-        self.finish();
+        let error = match self.fail().await {
+            Ok(()) => error,
+            Err(durable) => relay_error(durable),
+        };
         terminal.send(Err(error));
     }
 
-    fn body(mut self) -> Body {
+    async fn body(mut self) -> Body {
         let mut frames = std::collections::VecDeque::new();
         let mut bytes = 0;
         while frames.len() < RELAY_BUFFER
@@ -663,7 +861,9 @@ impl<U: Upstream> Relay<U> {
                     if !tail.is_empty() {
                         frames.push_back(Ok(tail));
                     }
-                    self.finish();
+                    if let Err(error) = self.finish().await {
+                        frames.push_back(Err(relay_error(error)));
+                    }
                     return Body::new(FusedRelay(frames));
                 }
                 Some(Some(Err(error))) => {
@@ -671,7 +871,9 @@ impl<U: Upstream> Relay<U> {
                         .hub
                         .diagnostics
                         .stream_failed(self.lease.id, telemetry::Direction::Upstream);
-                    self.finish();
+                    if let Err(durable) = self.fail().await {
+                        frames.push_back(Err(relay_error(durable)));
+                    }
                     frames.push_back(Err(error));
                     return Body::new(FusedRelay(frames));
                 }
@@ -694,7 +896,9 @@ impl<U: Upstream> Relay<U> {
             if !tail.is_empty() {
                 frames.push_back(Ok(tail));
             }
-            self.finish();
+            if let Err(error) = self.finish().await {
+                frames.push_back(Err(relay_error(error)));
+            }
             return Body::new(FusedRelay(frames));
         }
         let (tx, rx) = mpsc::channel(RELAY_BUFFER + 1);
@@ -703,6 +907,11 @@ impl<U: Upstream> Relay<U> {
             rx.recv().await.map(|item| (item, rx))
         }))
     }
+}
+
+fn relay_error(error: anyhow::Error) -> io::Error {
+    elog!("billion-token-router: durable attempt settlement failed: {error:#}");
+    io::Error::other("durable attempt settlement failed")
 }
 
 struct FusedRelay(std::collections::VecDeque<io::Result<Bytes>>);
@@ -733,13 +942,17 @@ async fn respond<U: Upstream>(
     let id = lease.id;
     let seller = attributed(&dispatch.attempt, up.seller);
     let route = plan::route_label(dispatch, seller.as_ref());
-    let cloud = matches!(dispatch.attempt, Attempt::Cloud(_));
+    let surplus =
+        matches!(&dispatch.attempt, Attempt::Cloud(route) if route.venue == Venue::Surplus);
     lease.hub.with(|l| {
-        if cloud {
-            l.feedback.committed();
+        if let Attempt::Cloud(route) = &dispatch.attempt {
+            l.feedback[route.venue.index()].committed();
         }
         l.step(lease.hub.at(), Input::Committed { id, seller });
     });
+    if let Err(error) = lease.hub.checkpoint().await {
+        return durable_error(error);
+    }
     let mut redacted = false;
     let body = if up.exchange.tail().is_some() {
         Relay {
@@ -748,14 +961,21 @@ async fn respond<U: Upstream>(
             rest: up.rest,
             exchange: up.exchange,
             idle: tuning.idle,
-            cloud,
+            surplus,
             scrub: scrub::Stream::new(redactor.clone()),
+            permit: up.permit,
         }
         .body()
+        .await
     } else {
         let usage = up.exchange.finish();
-        unresolved(id, cloud, usage.as_ref());
+        unresolved(id, surplus, usage.as_ref());
         lease.hub.apply(Input::Finished { id, usage });
+        let settlement = settle_permit(up.permit, true, usage).await;
+        let checkpoint = lease.hub.checkpoint().await;
+        if let Err(error) = settlement.and(checkpoint) {
+            return durable_error(error);
+        }
         match redactor.body(up.head.clone(), ()).await {
             Ok((scrubbed, ())) => {
                 redacted = scrubbed.is_some();
@@ -800,6 +1020,15 @@ fn error(status: StatusCode, kind: &str, message: &str) -> Response {
     (status, axum::Json(plan::error_json(kind, message))).into_response()
 }
 
+fn durable_error(cause: anyhow::Error) -> Response {
+    elog!("billion-token-router: durable attempt failed closed: {cause:#}");
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "durable_unavailable",
+        "billion-token-router: durable attempt broker unavailable; request not replayed",
+    )
+}
+
 fn refused(refusal: Refusal, context: Tokens) -> Response {
     let r = plan::refusal(refusal, context);
     let mut response = (r.status, axum::Json(r.body)).into_response();
@@ -842,16 +1071,31 @@ fn unavailable(local_request: bool, missing_credentials: bool) -> Response {
 }
 
 impl<U> Hub<U> {
+    fn pause_credits(&self, venue: Venue) {
+        self.with(|l| {
+            l.core.pause_venue_credits(
+                venue,
+                self.at(),
+                ai_deals_core::core::CREDIT_PAUSE_MS,
+                &mut l.effects,
+            );
+            l.flush();
+        });
+    }
+
     async fn failed(
         &self,
         id: RequestId,
         cause: Cause,
         seller: Option<SellerId>,
         backoff: &mut Option<backon::ExponentialBackoff>,
-    ) {
-        if !matches!(cause, Cause::Status(500..=599)) {
+    ) -> anyhow::Result<()> {
+        if !matches!(
+            cause,
+            Cause::Status(408 | 500..=599) | Cause::Connect | Cause::Stream | Cause::Timeout
+        ) {
             self.apply(Input::Failed { id, cause, seller });
-            return;
+            return self.checkpoint().await;
         }
         let deferred = self.with(|l| {
             let retry = l
@@ -860,6 +1104,7 @@ impl<U> Hub<U> {
             l.flush();
             retry
         });
+        self.checkpoint().await?;
         if deferred {
             retry::wait(backoff).await;
             self.with(|l| {
@@ -867,6 +1112,7 @@ impl<U> Hub<U> {
                 l.flush();
             });
         }
+        Ok(())
     }
 }
 
@@ -874,7 +1120,7 @@ async fn chat<U: Upstream>(
     shell: &Shell<U>,
     id: RequestId,
     pin: Option<Extension<Gpu>>,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     upload_body: Body,
 ) -> Response {
     let deadline = Instant::now() + REQUEST_LIMIT;
@@ -910,6 +1156,19 @@ async fn chat<U: Upstream>(
             );
         }
     };
+    if !tiers::authorize(
+        shell.main.as_ref(),
+        &mut headers,
+        body.lane,
+        pin.is_some(),
+        &shell.tuning,
+    ) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "billion-token-router: request is not authorized for this tier",
+        );
+    }
     let lease = Lease {
         hub: Arc::clone(&shell.hub),
         id,
@@ -949,14 +1208,30 @@ async fn execute<U: Upstream>(
     let id = lease.id;
     let (tx, mut rx) = mpsc::channel(1);
     let mut arrival = plan::arrival(id, headers, body, len);
+    arrival.blocked_venues = plan::blocked_venues(headers, &shell.tuning);
+    let incompatible = pin.is_none()
+        && arrival.blocked_venues & Venue::UnusedMarket.bit() == 0
+        && arrival.lane != Lane::Local
+        && !body.unused_compatible();
+    if incompatible {
+        arrival.blocked_venues |= Venue::UnusedMarket.bit();
+    }
+    arrival.independent_credits = plan::independent_credits(headers, &shell.tuning);
     if let Some(Extension(gpu)) = pin {
         arrival.lane = Lane::Pinned(gpu);
         arrival.only = None;
     }
-    let local_request = arrival.lane != Lane::Auto;
+    shell.hub.traces.admit(
+        id,
+        arrival.lane,
+        body.stream,
+        arrival.blocked_venues,
+        incompatible,
+    );
+    let local_request = matches!(arrival.lane, Lane::Local | Lane::Pinned(_));
     let context = arrival.context;
     if !local_request {
-        shell.hub.ready.cancelled().await;
+        let _ = tokio::time::timeout(plan::recv_wait(), shell.hub.ready.cancelled()).await;
     }
     shell.hub.with(|l| {
         l.inbox.insert(id, tx);
@@ -965,7 +1240,9 @@ async fn execute<U: Upstream>(
     let mut last: Option<FailureDetail> = None;
     let mut backoff = None;
     let mut failures = 0;
-    let mut deadline = tokio::time::Instant::now() + plan::recv_wait();
+    let deadline = lease
+        .deadline
+        .min(tokio::time::Instant::now() + plan::recv_wait());
     while failures < MAX_STEPS && tokio::time::Instant::now() < deadline {
         let Ok(Some(effect)) = tokio::time::timeout_at(deadline, rx.recv()).await else {
             break;
@@ -988,8 +1265,8 @@ async fn execute<U: Upstream>(
                         if redacted {
                             mark_reply(response.headers_mut());
                         }
-                        if detail.throttled {
-                            shell.hub.retry_hint(&mut response);
+                        if let Some(venue) = detail.throttled {
+                            shell.hub.retry_hint(venue, &mut response);
                         }
                         return response;
                     }
@@ -1004,18 +1281,41 @@ async fn execute<U: Upstream>(
             }
             continue;
         };
-        match attempt(&lease, body, &dispatch, headers, &shell.tuning).await {
-            Outcome::Revoked => shell.hub.with(|l| {
-                l.core.revoke_cloud(shell.hub.at(), id, &mut l.effects);
-                l.flush();
-            }),
+        if !plan::within_tier_cap(body, &dispatch) {
+            return error(
+                StatusCode::FORBIDDEN,
+                "tier_cap_exceeded",
+                "billion-token-router: route exceeds the request tier's output cap",
+            );
+        }
+        let started = Instant::now();
+        let outcome = attempt(&lease, body, &dispatch, headers, &shell.tuning).await;
+        let elapsed = started.elapsed();
+        shell.hub.traces.attempt(id, &dispatch, elapsed, &outcome);
+        shell
+            .hub
+            .diagnostics
+            .attempt(&dispatch.attempt, &outcome, elapsed);
+        match outcome {
+            Outcome::Revoked => {
+                shell.hub.with(|l| {
+                    l.core.revoke_cloud(shell.hub.at(), id, &mut l.effects);
+                    l.flush();
+                });
+                if let Err(error) = shell.hub.checkpoint().await {
+                    return durable_error(error);
+                }
+            }
             Outcome::Committed(up) => {
-                return respond(lease, &dispatch, up, &shell.tuning, redactor).await;
+                return respond(lease, &dispatch, *up, &shell.tuning, redactor).await;
             }
             Outcome::Uncertain(cause, bill) => {
                 shell.hub.failed_attempt(id, &dispatch.attempt, cause);
                 if let Some((seller, usage)) = bill {
                     shell.hub.apply(Input::Billed { id, seller, usage });
+                }
+                if let Err(error) = shell.hub.checkpoint().await {
+                    return durable_error(error);
                 }
                 let status = if cause == Cause::Timeout {
                     StatusCode::GATEWAY_TIMEOUT
@@ -1028,6 +1328,7 @@ async fn execute<U: Upstream>(
                     "billion-token-router: cloud outcome unknown; request not replayed",
                 );
             }
+            Outcome::Durable(cause) => return durable_error(cause),
             Outcome::Failed(cause, detail, bill, seller) => {
                 shell.hub.failed_attempt(id, &dispatch.attempt, cause);
                 last = detail.or(last);
@@ -1035,8 +1336,9 @@ async fn execute<U: Upstream>(
                     shell.hub.apply(Input::Billed { id, seller, usage });
                 }
                 failures += 1;
-                deadline = tokio::time::Instant::now() + plan::recv_wait();
-                shell.hub.failed(id, cause, seller, &mut backoff).await;
+                if let Err(error) = shell.hub.failed(id, cause, seller, &mut backoff).await {
+                    return durable_error(error);
+                }
             }
         }
     }
@@ -1048,17 +1350,47 @@ async fn execute<U: Upstream>(
     )
 }
 
+async fn ready<U: Upstream>(State(shell): State<Shell<U>>) -> StatusCode {
+    if shell.hub.supervisor_ready.is_cancelled() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
 async fn models<U: Upstream>(State(shell): State<Shell<U>>) -> Response {
     let mut data = vec![serde_json::json!({"id":"auto","object":"model","owned_by":"ai-deals"})];
     if !shell.tuning.no_local {
+        data.push(serde_json::json!({"id":"economy","object":"model","owned_by":"ai-deals"}));
         data.push(serde_json::json!({"id":"local","object":"model","owned_by":"ai-deals"}));
     }
     axum::Json(serde_json::json!({"object":"list","data":data})).into_response()
 }
 
+#[derive(Clone)]
 enum Scores {
     Disk(PathBuf),
     Live(watch::Receiver<Arc<Benchmarks>>),
+}
+
+fn finish_books_poll<U>(hub: &Hub<U>, tuning: &Tuning, result: anyhow::Result<Heartbeat>) {
+    match result {
+        Ok(beat) => {
+            let ready = !tuning.no_local || !beat.markets().is_empty();
+            hub.apply(Input::Books(beat));
+            hub.ready.cancel();
+            if ready {
+                hub.supervisor_ready.cancel();
+            }
+        }
+        Err(e) => {
+            elog!("billion-token-router: books unavailable: {e:#}");
+            hub.ready.cancel();
+            if !tuning.no_local {
+                hub.supervisor_ready.cancel();
+            }
+        }
+    }
 }
 
 async fn poll_books<U: Upstream>(hub: &Hub<U>, mut scores: Scores, tuning: &Tuning, seeded: bool) {
@@ -1073,7 +1405,15 @@ async fn poll_books<U: Upstream>(hub: &Hub<U>, mut scores: Scores, tuning: &Tuni
         let result = match &mut scores {
             Scores::Disk(dir) => {
                 every.tick().await;
-                heartbeat::poll(&hub.http, dir, &mut cache, &tuning.surplus).await
+                heartbeat::poll_venues_at(
+                    &hub.http,
+                    dir,
+                    &mut cache,
+                    &tuning.surplus,
+                    tuning.unused.as_deref(),
+                    Some(hub.at()),
+                )
+                .await
             }
             Scores::Live(rx) => {
                 tokio::select! {
@@ -1091,17 +1431,11 @@ async fn poll_books<U: Upstream>(hub: &Hub<U>, mut scores: Scores, tuning: &Tuni
                         every.reset_immediately();
                         continue;
                     }
-                    beat = heartbeat::with_scores(&hub.http, &snapshot, &mut cache, &tuning.surplus) => beat,
+                    beat = heartbeat::with_scores_venues_at(&hub.http, &snapshot, &mut cache, &tuning.surplus, tuning.unused.as_deref(), Some(hub.at())) => beat,
                 }
             }
         };
-        match result {
-            Ok(beat) => hub.apply(Input::Books(beat)),
-            Err(e) => {
-                elog!("billion-token-router: books unavailable: {e:#}");
-            }
-        }
-        hub.ready.cancel();
+        finish_books_poll(hub, tuning, result);
     }
 }
 
@@ -1126,21 +1460,34 @@ async fn tick<U: Upstream>(hub: &Hub<U>, tuning: &Tuning, rearm: &Notify) {
     }
 }
 
+#[cfg(test)]
 fn new_hub_limited<U>(
     http: reqwest::Client,
     upstream: U,
     no_local: bool,
     limits: Limits,
 ) -> anyhow::Result<Arc<Hub<U>>> {
+    new_hub_with_broker(http, upstream, no_local, limits, None)
+}
+
+fn new_hub_with_broker<U>(
+    http: reqwest::Client,
+    upstream: U,
+    no_local: bool,
+    limits: Limits,
+    broker: Option<crate::durable::Client>,
+) -> anyhow::Result<Arc<Hub<U>>> {
     let core = Core::paced(no_local).with_cloud_cap(limits.cloud_cap);
-    let feedback = cloud::Feedback::new(&limits);
+    let feedback = std::array::from_fn(|_| cloud::Feedback::new(&limits));
     Ok(Arc::new(Hub {
         limits,
         drain: Drain::new(),
         ready: CancellationToken::new(),
+        supervisor_ready: CancellationToken::new(),
         epoch: now(),
         boot: Instant::now(),
         diagnostics: telemetry::Diagnostics::default(),
+        traces: trace::Traces::new(broker.as_ref().map(crate::durable::Client::history_client)),
         ledger: Mutex::new(Ledger {
             core,
             feedback,
@@ -1153,6 +1500,8 @@ fn new_hub_limited<U>(
         upstream,
         http,
         next: AtomicU64::new(1),
+        broker,
+        checkpoint_lock: tokio::sync::Mutex::new(()),
     }))
 }
 
@@ -1192,6 +1541,14 @@ pub fn benchmark_app<U: Upstream>(
     )
 }
 
+struct BuildOptions {
+    limits: Limits,
+    broker: Option<crate::durable::Client>,
+    recovered: Option<RecoverySnapshot>,
+    redactor: Redactor,
+    main: Option<blake3::Hash>,
+}
+
 fn build_app<U: Upstream>(
     scores: Scores,
     http: reqwest::Client,
@@ -1200,22 +1557,126 @@ fn build_app<U: Upstream>(
     books: Option<Heartbeat>,
     limits: Limits,
 ) -> anyhow::Result<(Router, impl Future<Output = ()>, Drain)> {
-    let redactor = Redactor::from_env(tuning.redaction)?;
-    let hub = new_hub_limited(http, upstream, tuning.no_local, limits)?;
+    let redactor = Redactor::from_env_with_secrets(
+        tuning.redaction,
+        tuning.surplus_key.iter().chain(&tuning.unused_key).cloned(),
+    )?;
+    build_redacted_app(
+        scores,
+        http,
+        upstream,
+        tuning,
+        books,
+        BuildOptions {
+            limits,
+            broker: None,
+            recovered: None,
+            redactor,
+            main: None,
+        },
+    )
+}
+
+/// Build an application whose attempts and recovery state use a durable broker.
+pub async fn app_with_broker<U: Upstream>(
+    dir: PathBuf,
+    http: reqwest::Client,
+    upstream: U,
+    tuning: Tuning,
+    books: Option<Heartbeat>,
+    broker: crate::durable::Client,
+) -> anyhow::Result<(Router, impl Future<Output = ()>, Drain)> {
+    app_with_broker_and_main(dir, http, upstream, tuning, books, broker, None).await
+}
+
+/// Build a broker-backed application with an optional Main capability key.
+pub async fn app_with_broker_and_main<U: Upstream>(
+    dir: PathBuf,
+    http: reqwest::Client,
+    upstream: U,
+    tuning: Tuning,
+    books: Option<Heartbeat>,
+    broker: crate::durable::Client,
+    main_key: Option<String>,
+) -> anyhow::Result<(Router, impl Future<Output = ()>, Drain)> {
+    let snapshot = recovery::load(&broker).await?;
+    let main = tiers::capability(main_key.as_deref());
+    let redactor = Redactor::from_env_with_secrets(
+        tuning.redaction,
+        tuning
+            .surplus_key
+            .iter()
+            .chain(&tuning.unused_key)
+            .chain(main_key.iter())
+            .cloned(),
+    )?;
+    build_redacted_app(
+        Scores::Disk(dir),
+        http,
+        upstream,
+        tuning,
+        books,
+        BuildOptions {
+            limits: Limits::default(),
+            broker: Some(broker),
+            recovered: Some(snapshot),
+            redactor,
+            main,
+        },
+    )
+}
+
+fn build_redacted_app<U: Upstream>(
+    scores: Scores,
+    http: reqwest::Client,
+    upstream: U,
+    tuning: Tuning,
+    books: Option<Heartbeat>,
+    options: BuildOptions,
+) -> anyhow::Result<(Router, impl Future<Output = ()>, Drain)> {
+    let BuildOptions {
+        limits,
+        broker,
+        recovered,
+        redactor,
+        main,
+    } = options;
+    let hub = new_hub_with_broker(http, upstream, tuning.no_local, limits, broker)?;
+    if let Some(snapshot) = recovered {
+        let at = hub.at();
+        hub.with(|ledger| {
+            recovery::restore(&mut ledger.core, at, snapshot, &mut ledger.effects)?;
+            ledger.flush();
+            Ok::<(), anyhow::Error>(())
+        })?;
+    }
+    telemetry::start_history(&hub);
     let drain = hub.drain.clone();
     let (demand, rearm) = hub.with(|l| (Arc::clone(&l.demand), Arc::clone(&l.rearm)));
     let seeded = books.is_some();
     if let Some(beat) = books {
-        hub.apply(Input::Books(beat));
-        hub.ready.cancel();
+        finish_books_poll(&hub, &tuning, Ok(beat));
     }
     let tuning = Arc::new(tuning);
     let background = {
         let hub = Arc::clone(&hub);
         let tuning = Arc::clone(&tuning);
         async move {
+            let books = {
+                let hub = Arc::clone(&hub);
+                let tuning = Arc::clone(&tuning);
+                async move {
+                    crate::actors::supervise("books", move || {
+                        let hub = Arc::clone(&hub);
+                        let scores = scores.clone();
+                        let tuning = Arc::clone(&tuning);
+                        async move { poll_books(&hub, scores, &tuning, seeded).await }
+                    })
+                    .await;
+                }
+            };
             tokio::join!(
-                poll_books(&hub, scores, &tuning, seeded),
+                books,
                 tick(&hub, &tuning, &rearm),
                 cloud::run(&hub, &demand)
             );
@@ -1226,6 +1687,7 @@ fn build_app<U: Upstream>(
         redactor,
         hub,
         tuning,
+        main,
     };
     let router = Router::new()
         .route("/v1/chat/completions", post(telemetry::chat::<U>))
@@ -1243,6 +1705,9 @@ fn build_app<U: Upstream>(
         .route("/status.json", get(cloud::status_json::<U>))
         .route("/metrics", get(telemetry::metrics::<U>))
         .route("/logs", get(telemetry::logs::<U>))
+        .route("/diagnostics/requests/{pid}/{id}", get(trace::request::<U>))
+        .route("/diagnostics/history/{kind}", get(trace::history::<U>))
+        .route("/internal/ready", get(ready::<U>))
         .layer(DefaultBodyLimit::max(ai_deals_core::wire::MAX_BODY))
         .with_state(shell);
     Ok((router, background, drain))
@@ -1256,18 +1721,82 @@ pub async fn run<F: Future<Output = ()>>(
     scores: watch::Receiver<Arc<Benchmarks>>,
     scanner: F,
 ) -> anyhow::Result<()> {
+    let (surplus_key, unused_key) = credentials::load().await;
+    let main_key = credentials::main_key().await;
+    let main = tiers::capability(main_key.as_deref());
+    let raw = surplus_key
+        .iter()
+        .chain(&unused_key)
+        .chain(main_key.iter())
+        .cloned();
+    scrub::init_logs_with_secrets(redaction, raw.clone())?;
+    let redactor = Redactor::from_env_with_secrets(redaction, raw)?;
+    let surplus_key = credentials::usable(surplus_key, Venue::Surplus);
+    let unused_key = credentials::usable(unused_key, Venue::UnusedMarket);
+    elog!(
+        "billion-token-router: configured credentials surplus={} unused-market={}",
+        surplus_key.is_some(),
+        unused_key.is_some(),
+    );
+    let worker_socket = std::env::var_os("BTR_WORKER_SOCKET").map(PathBuf::from);
+    let broker_socket = std::env::var_os("BTR_BROKER_SOCKET").map(PathBuf::from);
+    let sockets = match (worker_socket, broker_socket) {
+        (Some(worker), Some(broker)) => Some((worker, broker)),
+        (None, None) => None,
+        _ => anyhow::bail!("BTR_WORKER_SOCKET and BTR_BROKER_SOCKET must be set together"),
+    };
+    let tuning = Tuning {
+        no_local,
+        redaction,
+        unused: Some(crate::UNUSED.to_owned()),
+        surplus_key,
+        unused_key,
+        ..Tuning::default()
+    };
+    if let Some((worker, broker_socket)) = sockets {
+        let listener = tokio::net::UnixListener::bind(&worker)?;
+        let broker = crate::durable::Client::new(broker_socket);
+        let snapshot = recovery::load(&broker).await?;
+        let (router, background, drain) = build_redacted_app(
+            Scores::Live(scores),
+            http.clone(),
+            ReqwestUpstream(http),
+            tuning,
+            None,
+            BuildOptions {
+                limits: Limits::default(),
+                broker: Some(broker),
+                recovered: Some(snapshot),
+                redactor,
+                main,
+            },
+        )?;
+        let background = tokio::spawn(background);
+        elog!(
+            "billion-token-router: routing on unix://{}/v1",
+            worker.display()
+        );
+        let served = tokio::select! {
+            result = drain.serve(listener, router) => result,
+            () = scanner => Err(io::Error::other("scanner stopped unexpectedly")),
+        };
+        background.abort();
+        return Ok(served?);
+    }
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    let (router, background, drain) = build_app(
+    let (router, background, drain) = build_redacted_app(
         Scores::Live(scores),
         http.clone(),
         ReqwestUpstream(http),
-        Tuning {
-            no_local,
-            redaction,
-            ..Tuning::default()
-        },
+        tuning,
         None,
-        Limits::default(),
+        BuildOptions {
+            limits: Limits::default(),
+            broker: None,
+            recovered: None,
+            redactor,
+            main,
+        },
     )?;
     let background = tokio::spawn(background);
     elog!("billion-token-router: routing on http://{addr}/v1");
@@ -1300,7 +1829,6 @@ mod tests {
         let hub = new_hub_limited(http.clone(), ReqwestUpstream(http), true, Limits::default())?;
         let (tx, rx) = watch::channel(Arc::new(Benchmarks::default()));
         let scenario = async {
-            hub.ready.cancelled().await;
             assert_eq!(hub.snapshot(hub.at()).router.local, None);
             let scores: Benchmarks = serde_json::from_value(serde_json::json!({
                 "updated": now().get() as f64 / 1000.0 - 1.0,
@@ -1309,6 +1837,7 @@ mod tests {
                 }}
             }))?;
             tx.send_replace(Arc::new(scores));
+            hub.ready.cancelled().await;
             loop {
                 if let Some(score) = hub.snapshot(hub.at()).router.local {
                     assert_eq!(score, "24.0");
@@ -1726,6 +2255,8 @@ mod tests {
                 url: format!("http://{addr}/{path}").into(),
                 body: plan::SegmentedBody::Single(b"{}".to_vec()),
                 bearer: None,
+                unused_prices: None,
+                unused_session: None,
             })
         };
         assert!(matches!(send("ok").await, Err(Cause::Stream)));
@@ -1824,6 +2355,7 @@ mod tests {
 
     fn cloud(sellers: &[&str]) -> Attempt {
         Attempt::Cloud(Arc::new(Route {
+            venue: Venue::Surplus,
             model: ModelId::try_from("m").unwrap(),
             score: Score::try_from(50.0).unwrap(),
             floor: Floor::MAX,

@@ -1,7 +1,12 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::print_stderr)]
 
+pub mod actors;
+pub mod durable;
 pub mod net;
+mod observation;
+pub mod policy;
+pub mod supervisor;
 pub use net::{load, save};
 
 #[path = "benchmark.rs"]
@@ -24,6 +29,7 @@ pub const MART_OUTPUT_MICRO: u64 = 1_000;
 pub const OCTOBER: &str = "deepseek-v4.1-flash-1017";
 pub const LUNA: &str = "gpt-6-luna";
 pub const SURPLUS: &str = "https://api.surplusintelligence.ai";
+pub const UNUSED: &str = "https://unused.market";
 pub const MAX_TARGETS: usize = 128;
 
 pub const TARGETS: [&str; 37] = [
@@ -67,7 +73,10 @@ pub const TARGETS: [&str; 37] = [
 ];
 
 pub fn beats_local(score: f64, local: f64) -> bool {
-    score > ai_deals_core::domain::MIN_SCORE.get() && score <= 100.0 && local > 0.0 && score > local
+    score >= ai_deals_core::domain::MIN_SCORE.get()
+        && score <= 100.0
+        && local > 0.0
+        && score > local
 }
 
 #[derive(Serialize)]
@@ -126,8 +135,18 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
     !n.is_empty() && h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
+// Version digits delimit family names (InternVL3), but "revision" is not "vision".
+fn vision_model(s: &str) -> bool {
+    s.split(|c: char| !c.is_ascii_alphabetic()).any(|part| {
+        ["vision", "vl", "vlm", "ocr", "internvl"]
+            .iter()
+            .any(|token| part.eq_ignore_ascii_case(token))
+    })
+}
+
 pub fn valid_text_model(s: &str) -> bool {
     valid(s)
+        && !vision_model(s)
         && !NON_TEXT_TOKENS
             .iter()
             .any(|token| contains_ascii_ignore_case(s, token))
