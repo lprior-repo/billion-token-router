@@ -394,6 +394,54 @@ async fn explicit_sse_error_tail_is_an_unknown_failure_without_replay() {
 }
 
 #[tokio::test]
+async fn precommit_sse_price_limit_retries_with_supply_cooldown() {
+    let calls = Calls::default();
+    let si = sse_market(
+        surplus(MODEL, 1000),
+        "/min80/v1/chat/completions",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"surplus streamed\"}}]}\n\ndata: [DONE]\n\n",
+        calls.clone(),
+        false,
+        false,
+    );
+    let um = sse_market(
+        unused(MODEL),
+        "/v1/chat/completions",
+        ": keep-alive\n\ndata: {\"error\":{\"code\":\"price_limit_exceeded\"}}\n\n",
+        calls.clone(),
+        true,
+        false,
+    );
+    run_venues(si, um, async |router, client, _broker| {
+        let (received, error) = streaming_reply(router.clone()).await;
+        let text = String::from_utf8(received).unwrap();
+        assert!(text.contains("surplus streamed"), "{text}");
+        assert_eq!(error, None);
+        let summary = client.summary().await.unwrap();
+        assert_eq!(summary.attempts, 2);
+        assert_eq!(summary.completed, 1);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.unknown, 0);
+
+        let response = router
+            .oneshot(Request::get("/status.json").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let status: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["ledger"]["supply_cooldowns"], 1, "{status}");
+    })
+    .await;
+    let calls = calls.lock();
+    assert_eq!(calls.len(), 2);
+    verify(&calls[0], true, UNUSED);
+    verify(&calls[1], false, SURPLUS);
+}
+
+#[tokio::test]
 async fn durable_broker_records_completed_attempt_and_usage() {
     let calls = Calls::default();
     let si = market(surplus(MODEL, 1000), false, StatusCode::OK, calls.clone());
@@ -733,10 +781,11 @@ fn verify_model(call: &Call, unused: bool, key: &str, model: &str) {
         call.body["messages"],
         json!([{"role":"user","content":"hi **redacted** **redacted**"}])
     );
-    assert_eq!(call.body["max_tokens"], 50);
     assert!(!call.headers.contains_key("x-ai-deals-root"));
     assert!(!call.headers.contains_key("x-ai-deals-session"));
     if unused {
+        assert_eq!(call.body["max_completion_tokens"], 50);
+        assert!(call.body.get("max_tokens").is_none());
         let id = call.headers["x-session-id"].to_str().unwrap();
         assert_eq!(id.len(), 64);
         assert!(
@@ -750,6 +799,8 @@ fn verify_model(call: &Call, unused: bool, key: &str, model: &str) {
             assert!(call.body.get(field).is_none());
         }
     } else {
+        assert_eq!(call.body["max_tokens"], 50);
+        assert!(call.body.get("max_completion_tokens").is_none());
         assert!(!call.headers.contains_key("x-session-id"));
         assert!(!call.headers.contains_key("x-max-input-price"));
         assert!(!call.headers.contains_key("x-max-output-price"));
@@ -798,6 +849,33 @@ async fn auto_prefers_unused_over_cheaper_surplus_for_the_same_model() {
     .await;
     assert_eq!(calls.len(), 1);
     verify(&calls[0], true, UNUSED);
+}
+
+#[tokio::test]
+async fn incompatible_request_stays_on_surplus_with_field_unchanged() {
+    let calls = Calls::default();
+    let si = market(surplus(MODEL, 1000), false, StatusCode::OK, calls.clone());
+    let um = market(unused(MODEL), true, StatusCode::OK, calls.clone());
+    run_venues(si, um, async |router, _client, _broker| {
+        let body = json!({"model":"auto","messages":[{"role":"user","content":format!("hi {SURPLUS} {UNUSED}")}],"max_tokens":50,"n":2,
+            "provider":["unexpected"],"provider_order":["unexpected"],"si_route":{"objective":"speed"}});
+        let request = Request::post("/v1/chat/completions")
+            .header(header::AUTHORIZATION, format!("Bearer {SURPLUS}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["x-ai-deals-route"],
+            format!("surplus/{MODEL}@s1")
+        );
+    })
+    .await;
+    let calls = calls.lock();
+    assert_eq!(calls.len(), 1);
+    verify(&calls[0], false, SURPLUS);
+    assert_eq!(calls[0].body["n"], 2);
 }
 
 #[tokio::test]
@@ -978,6 +1056,37 @@ async fn matching_main_key_unlocks_premium_main_but_btr_auto_is_forbidden() {
             reply["choices"][0]["message"]["content"],
             "hello **redacted** **redacted**"
         );
+
+        let response = router
+            .clone()
+            .oneshot(Request::get("/status.json").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let status: Value = serde_json::from_slice(&body).unwrap();
+        let contains_premium = |plan: &Value| {
+            plan.as_array()
+                .unwrap()
+                .iter()
+                .any(|route| route["model"].as_str() == Some(ASTRA))
+        };
+        assert!(contains_premium(&status["main_plan"]), "{status}");
+        assert!(!contains_premium(&status["plan"]), "{status}");
+
+        let response = router
+            .clone()
+            .oneshot(Request::get("/status").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains(ASTRA), "{text}");
 
         for (key, session) in [
             (client_key.as_str(), "auto-with-main-key"),

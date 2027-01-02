@@ -15,6 +15,7 @@ use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, stream};
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -45,6 +46,35 @@ impl Catalog {
             self.affordable.insert(id.to_owned());
         }
     }
+}
+
+fn surplus_id(model: &str) -> Cow<'_, str> {
+    if !model.starts_with("claude-") {
+        return Cow::Borrowed(model);
+    }
+    let Some((prefix, minor)) = model.rsplit_once('-') else {
+        return Cow::Borrowed(model);
+    };
+    let Some((_, major)) = prefix.rsplit_once('-') else {
+        return Cow::Borrowed(model);
+    };
+    if major.is_empty()
+        || !(1..=2).contains(&minor.len())
+        || !major.bytes().all(|b| b.is_ascii_digit())
+        || !minor.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Cow::Borrowed(model);
+    }
+    Cow::Owned(format!("{prefix}.{minor}"))
+}
+
+fn surplus_policy_allows(policy: &Policy, model: &str) -> bool {
+    let canonical = surplus_id(model);
+    policy.allows(model)
+        && policy
+            .exclusions
+            .iter()
+            .all(|excluded| surplus_id(excluded).as_ref() != canonical.as_ref())
 }
 
 fn parse_unused_catalog(json: &[u8]) -> Result<Catalog> {
@@ -94,13 +124,14 @@ fn parse_catalog(json: &[u8]) -> Result<Catalog> {
         let Some(id) = row["model"].as_str().filter(|s| valid_text_model(s)) else {
             continue;
         };
+        let id = surplus_id(id);
         let providers = row["providers"].as_array().into_iter().flatten();
         let best = std::iter::once(row)
             .chain(providers)
             .filter_map(|r| r["best_output_per_1m"].as_u64())
             .min();
         if let Some(price) = best {
-            out.record(id, price);
+            out.record(id.as_ref(), price);
         }
     }
     Ok(out)
@@ -117,20 +148,41 @@ pub fn candidates(catalog: &BTreeSet<String>) -> BTreeSet<&str> {
         .collect()
 }
 
-fn select_candidates<'a>(scores: &'a Benchmarks, catalog: &'a Catalog) -> BTreeSet<&'a str> {
-    let mut out: BTreeSet<&'a str> = catalog.affordable.iter().map(String::as_str).collect();
-    let watch = TARGETS
+fn watch_models(scores: &Benchmarks) -> impl Iterator<Item = &str> {
+    TARGETS
         .into_iter()
         .chain(scores.targets().iter().map(String::as_str))
-        .filter(|id| valid_text_model(id));
-    for model in watch {
-        let within_watch = catalog.prices.is_empty()
-            || catalog
-                .prices
-                .get(model)
-                .is_none_or(|&price| price <= WATCH_PRICE_CEILING);
-        if within_watch {
+        .filter(|id| valid_text_model(id))
+}
+
+fn within_watch(catalog: &Catalog, model: &str, ceiling: u64) -> bool {
+    catalog.prices.is_empty()
+        || catalog
+            .prices
+            .get(model)
+            .is_none_or(|&price| price <= ceiling)
+}
+
+fn select_candidates<'a>(scores: &'a Benchmarks, catalog: &'a Catalog) -> BTreeSet<&'a str> {
+    let mut out: BTreeSet<&'a str> = catalog.affordable.iter().map(String::as_str).collect();
+    for model in watch_models(scores) {
+        if within_watch(catalog, model, WATCH_PRICE_CEILING) {
             out.insert(model);
+        }
+    }
+    out
+}
+
+fn select_surplus_candidates(scores: &Benchmarks, catalog: &Catalog) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = catalog
+        .affordable
+        .iter()
+        .map(|id| surplus_id(id).into_owned())
+        .collect();
+    for model in watch_models(scores) {
+        let model = surplus_id(model);
+        if within_watch(catalog, model.as_ref(), WATCH_PRICE_CEILING) {
+            out.insert(model.into_owned());
         }
     }
     out
@@ -143,18 +195,25 @@ fn select_main_candidates<'a>(scores: &'a Benchmarks, catalog: &'a Catalog) -> B
         .filter(|(_, price)| **price <= MAIN_CAP.get())
         .map(|(id, _)| id.as_str())
         .collect();
-    let watch = TARGETS
-        .into_iter()
-        .chain(scores.targets().iter().map(String::as_str))
-        .filter(|id| valid_text_model(id));
-    for model in watch {
-        let within_watch = catalog.prices.is_empty()
-            || catalog
-                .prices
-                .get(model)
-                .is_none_or(|&price| price <= MAIN_CAP.get());
-        if within_watch {
+    for model in watch_models(scores) {
+        if within_watch(catalog, model, MAIN_CAP.get()) {
             out.insert(model);
+        }
+    }
+    out
+}
+
+fn select_surplus_main_candidates(scores: &Benchmarks, catalog: &Catalog) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = catalog
+        .prices
+        .iter()
+        .filter(|(_, price)| **price <= MAIN_CAP.get())
+        .map(|(id, _)| surplus_id(id).into_owned())
+        .collect();
+    for model in watch_models(scores) {
+        let model = surplus_id(model);
+        if within_watch(catalog, model.as_ref(), MAIN_CAP.get()) {
+            out.insert(model.into_owned());
         }
     }
     out
@@ -497,11 +556,27 @@ async fn surplus_markets(
             Catalog::default()
         }
     };
-    let models = select_candidates(scores, &catalog);
-    let mut auto = wanted_targets_with(scores, local, models.iter().copied(), policy);
+    let models = select_surplus_candidates(scores, &catalog);
+    let mut auto = wanted_targets_with(
+        scores,
+        local,
+        models
+            .iter()
+            .map(String::as_str)
+            .filter(|id| surplus_policy_allows(policy, id)),
+        policy,
+    );
     prioritize_wanted(&mut auto, &catalog);
-    let models = select_main_candidates(scores, &catalog);
-    let mut main = wanted_main(scores, local, models.iter().copied(), policy);
+    let models = select_surplus_main_candidates(scores, &catalog);
+    let mut main = wanted_main(
+        scores,
+        local,
+        models
+            .iter()
+            .map(String::as_str)
+            .filter(|id| surplus_policy_allows(policy, id)),
+        policy,
+    );
     prioritize_main(&mut main, &catalog, policy);
     let jobs = fetch_jobs(auto, main);
     let models: BTreeSet<&str> = jobs.iter().map(|(model, _)| model.as_str()).collect();
@@ -771,6 +846,115 @@ mod tests {
         let fallback = select_candidates(&scores, &empty_catalog);
         assert!(fallback.contains("claude-opus-5.6"));
         assert!(fallback.contains("dynamic-expensive"));
+    }
+
+    #[test]
+    fn surplus_claude_version_aliases_are_canonical() {
+        for (model, expected) in [
+            ("claude-haiku-5-5", "claude-haiku-5.5"),
+            ("claude-haiku-5.5", "claude-haiku-5.5"),
+            ("claude-haiku-5-55", "claude-haiku-5.55"),
+        ] {
+            assert_eq!(surplus_id(model).as_ref(), expected);
+        }
+        for model in [
+            "claude-haiku-5-5-20261101",
+            "claude-haiku-5-123",
+            "claude-haiku-5-5-preview",
+            "gpt-6-3-astra",
+        ] {
+            assert_eq!(surplus_id(model).as_ref(), model);
+        }
+    }
+
+    #[test]
+    fn surplus_claude_benchmark_and_policy_accept_both_spellings() {
+        const HYPHEN: &str = "claude-haiku-5-5";
+        const DOTTED: &str = "claude-haiku-5.5";
+        let spellings = [HYPHEN, DOTTED];
+        let scores: Benchmarks = serde_json::from_value(serde_json::json!({
+            "updated": 1.0,
+            "scores": {
+                "qwen4-35b-a3b":{"score":23.97,"effort":"Xhigh","name":"Qwen4 35B A3B (Xhigh)","creator":"Alibaba"},
+                "claude-haiku-5-5":{"score":42.0,"effort":"Max","name":"Claude Haiku 5.5 (Max)","creator":"Anthropic"}
+            },
+            "targets": [HYPHEN, DOTTED]
+        }))
+        .unwrap();
+        let catalog = parse_catalog(
+            serde_json::json!({"markets":[
+                {"model":HYPHEN,"media_unit":null,"best_output_per_1m":10_000}
+            ]})
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            catalog
+                .prices
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [DOTTED]
+        );
+        assert_eq!(
+            catalog
+                .affordable
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [DOTTED]
+        );
+        let local = Score::try_from(scores.local_score().unwrap()).unwrap();
+        let policy = Policy::default();
+        for model in spellings {
+            let wanted = wanted_targets_with(&scores, local, [model], &policy);
+            assert_eq!(wanted.len(), 1);
+            assert_eq!(wanted[0].1.get(), 42.0);
+            let mut excluded = Policy::default();
+            excluded.exclusions.insert(model.into());
+            for candidate in spellings {
+                assert!(!surplus_policy_allows(&excluded, candidate));
+            }
+        }
+        let models = select_surplus_candidates(&scores, &catalog);
+        let aliases: BTreeSet<&str> = models
+            .iter()
+            .map(String::as_str)
+            .filter(|id| id.starts_with("claude-haiku-5"))
+            .collect();
+        assert_eq!(aliases, BTreeSet::from([DOTTED]));
+        let wanted = wanted_targets_with(
+            &scores,
+            local,
+            models
+                .iter()
+                .map(String::as_str)
+                .filter(|id| surplus_policy_allows(&policy, id)),
+            &policy,
+        );
+        let haiku: Vec<_> = wanted
+            .iter()
+            .filter(|(model, _)| model.as_str().starts_with("claude-haiku-5"))
+            .collect();
+        assert_eq!(haiku.len(), 1);
+        assert_eq!(haiku[0].0.as_str(), DOTTED);
+        assert_eq!(haiku[0].1.get(), 42.0);
+        let main_models = select_surplus_main_candidates(&scores, &catalog);
+        let main = wanted_main(
+            &scores,
+            local,
+            main_models
+                .iter()
+                .map(String::as_str)
+                .filter(|id| surplus_policy_allows(&policy, id)),
+            &policy,
+        );
+        assert!(
+            main.iter()
+                .any(|(model, score)| model.as_str() == DOTTED && score.get() == 42.0)
+        );
+        assert!(!main.iter().any(|(model, _)| model.as_str() == HYPHEN));
     }
 
     #[test]

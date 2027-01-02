@@ -300,10 +300,15 @@ impl<U> Hub<U> {
         hint: Option<Duration>,
     ) -> bool {
         if status == StatusCode::TOO_MANY_REQUESTS
-            || (status == StatusCode::SERVICE_UNAVAILABLE && hint.is_some())
+            || (status == StatusCode::SERVICE_UNAVAILABLE
+                && (hint.is_some() || venue == Venue::UnusedMarket))
         {
             self.with(|l| {
                 let feedback = &mut l.feedback[venue.index()];
+                let hint = hint.or_else(|| {
+                    (status == StatusCode::SERVICE_UNAVAILABLE && venue == Venue::UnusedMarket)
+                        .then_some(Duration::ZERO)
+                });
                 feedback.limited(hint, status.as_u16());
                 let delay = feedback.remaining().as_millis().min(i64::MAX as u128) as i64;
                 l.core.pause_venue(venue, self.at(), delay, &mut l.effects);
@@ -464,6 +469,26 @@ mod tests {
         f.committed();
         f.limited(Some(Duration::ZERO), 429);
         assert!((Duration::from_secs(1)..=Duration::from_secs(2)).contains(&f.remaining()));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hintless_service_unavailable_backs_off_only_for_fallback() -> anyhow::Result<()> {
+        let http = reqwest::Client::new();
+        let hub = crate::serve::new_hub_limited(
+            http.clone(),
+            crate::serve::ReqwestUpstream(http),
+            true,
+            crate::serve::Limits::default(),
+        )?;
+        assert!(!hub.throttled(Venue::Surplus, StatusCode::SERVICE_UNAVAILABLE, None));
+        assert!(
+            hub.with(|l| l.feedback[Venue::Surplus.index()].remaining())
+                .is_zero()
+        );
+        assert!(hub.throttled(Venue::UnusedMarket, StatusCode::SERVICE_UNAVAILABLE, None));
+        let remaining = hub.with(|l| l.feedback[Venue::UnusedMarket.index()].remaining());
+        assert!((Duration::from_secs(1)..=Duration::from_secs(2)).contains(&remaining));
         Ok(())
     }
 

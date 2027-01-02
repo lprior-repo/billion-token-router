@@ -785,7 +785,10 @@ impl World {
                 assert!(!billed, "the failed attempt's bill was lost");
             }
         } else if let Attempt::Local(g) = was.attempt
-            && matches!(cause, Cause::Connect | Cause::Timeout)
+            && matches!(
+                cause,
+                Cause::Connect | Cause::Timeout | Cause::Status(429) | Cause::Stream
+            )
         {
             *self.down.get_mut(g.index()).ok_or("unknown GPU")? = self.now.after(GPU_DOWN_MS);
         }

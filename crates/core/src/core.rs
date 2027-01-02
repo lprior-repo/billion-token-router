@@ -1351,6 +1351,11 @@ impl Core {
                 let seller = seller.filter(|s| route.serves(s));
                 let model = (req.cloud_book, (route.venue, route.model.clone()));
                 match cloud_failure(cause) {
+                    CloudFailure::SkipModel
+                        if route.venue == Venue::UnusedMarket && cause == Cause::Status(400) =>
+                    {
+                        req.blocked_venues |= route.venue.bit()
+                    }
                     CloudFailure::Throttled
                         if req.throttles[route.venue.index()] < MAX_THROTTLE_RETRIES =>
                     {
@@ -1383,7 +1388,10 @@ impl Core {
             }
             Attempt::Local(g) => {
                 self.release(Some(g));
-                if matches!(cause, Cause::Connect | Cause::Timeout) {
+                if matches!(
+                    cause,
+                    Cause::Connect | Cause::Timeout | Cause::Status(429) | Cause::Stream
+                ) {
                     self.cards[g.index()].down_until = now.after(GPU_DOWN_MS);
                     self.arm(now.after(GPU_DOWN_MS));
                 }
@@ -1668,16 +1676,16 @@ impl Core {
         Ok(())
     }
 
-    pub fn status(&self, now: Millis) -> Status {
+    fn plan(&self, now: Millis, lane: Lane, book: Book) -> Vec<Arc<Route>> {
         let probe = Request {
             blocked_venues: 0,
             independent_credits: 0,
             root: None,
             session: None,
-            lane: Lane::Auto,
+            lane,
             only: None,
             budget: Tokens::new(0),
-            cloud_book: Book::Auto,
+            cloud_book: book,
             models: Vec::new(),
             throttles: [0; Venue::ALL.len()],
             retry_after: None,
@@ -1687,10 +1695,11 @@ impl Core {
                 ready: true,
             },
         };
-        let plan = (0..3)
+        (0..3)
             .scan(probe, |probe, _| {
-                let Choice::Cloud { book, route, .. } =
-                    self.cloud.choice(now, probe, &self.sessions, 0)?
+                let Choice::Cloud { route, .. } =
+                    self.cloud
+                        .choice_from(book, now, probe, &self.sessions, 0)?
                 else {
                     return None;
                 };
@@ -1700,7 +1709,12 @@ impl Core {
                     .push((book, (route.venue, route.model.clone())));
                 Some(route)
             })
-            .collect();
+            .collect()
+    }
+
+    pub fn status(&self, now: Millis) -> Status {
+        let plan = self.plan(now, Lane::Auto, Book::Auto);
+        let main_plan = self.plan(now, Lane::Main, Book::Main);
         let ejected_by_venue: Vec<_> = self
             .cloud
             .ejected
@@ -1721,6 +1735,7 @@ impl Core {
         Status {
             no_local: self.no_local,
             plan,
+            main_plan,
             venue_paused: Venue::ALL
                 .into_iter()
                 .map(|v| (v, self.cloud.pacing[v.index()]))
@@ -1777,6 +1792,7 @@ impl Core {
 pub struct Status {
     pub no_local: bool,
     pub plan: Vec<Arc<Route>>,
+    pub main_plan: Vec<Arc<Route>>,
     pub local: Option<String>,
     pub books_at: Option<Millis>,
     pub cards: [Card; 2],
@@ -2752,6 +2768,55 @@ mod tests {
     }
 
     #[test]
+    fn unused_client_error_skips_the_venue_only_for_the_failed_request() {
+        for other_venue in [false, true] {
+            let mut c = Core::default();
+            let books = beat(&[
+                ("unused-best", 60.0),
+                ("unused-second", 50.0),
+                ("surplus-fallback", 40.0),
+            ]);
+            let mut markets = books.markets().to_vec();
+            markets[0].venue = Venue::UnusedMarket;
+            markets[1].venue = Venue::UnusedMarket;
+            markets[2].venue = Venue::Surplus;
+            if !other_venue {
+                markets.truncate(2);
+            }
+            run(
+                &mut c,
+                T0,
+                Input::Books(Heartbeat::new(T0, books.local, markets)),
+            );
+            assert_eq!(
+                target(&run(&mut c, T0, arrive(1, "", Lane::Auto))),
+                ["1:unused-best"]
+            );
+            let failed = run(
+                &mut c,
+                T0,
+                Input::Failed {
+                    id: RequestId::new(1),
+                    cause: Cause::Status(400),
+                    seller: None,
+                },
+            );
+            assert_eq!(
+                target(&failed),
+                [if other_venue {
+                    "1:surplus-fallback"
+                } else {
+                    "1:RTX 5090"
+                }]
+            );
+            assert_eq!(
+                target(&run(&mut c, T0, arrive(2, "", Lane::Auto))),
+                ["2:unused-best"]
+            );
+        }
+    }
+
+    #[test]
     fn retry_cannot_reuse_a_quote_that_crossed_the_cap() {
         let mut c = Core::default();
         run(&mut c, T0, Input::Books(beat(&[("best", 55.0)])));
@@ -3332,6 +3397,40 @@ mod tests {
         assert_eq!(
             target(&run(&mut c, T0.after(GPU_DOWN_MS), Input::Tick)),
             ["5:RTX 5090"]
+        );
+    }
+
+    #[test]
+    fn local_rate_limit_cools_down_the_gpu() {
+        let mut c = Core::default();
+        assert_eq!(
+            target(&run(&mut c, T0, arrive(1, "", Lane::Local))),
+            ["1:RTX 5090"]
+        );
+        assert_eq!(
+            target(&run(
+                &mut c,
+                T0,
+                Input::Failed {
+                    id: RequestId::new(1),
+                    cause: Cause::Status(429),
+                    seller: None,
+                },
+            )),
+            ["1:RTX 3090"]
+        );
+        assert_eq!(c.cards()[0].down_until, T0.after(GPU_DOWN_MS));
+        assert_eq!(
+            target(&run(&mut c, T0, arrive(2, "", Lane::Pinned(Gpu::Rtx5090)),)),
+            ["2:Exhausted"]
+        );
+        assert_eq!(
+            target(&run(
+                &mut c,
+                T0.after(GPU_DOWN_MS),
+                arrive(3, "", Lane::Pinned(Gpu::Rtx5090)),
+            )),
+            ["3:RTX 5090"]
         );
     }
 

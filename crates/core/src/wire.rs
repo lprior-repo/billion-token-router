@@ -58,6 +58,8 @@ pub enum BodyError {
     Model,
 }
 
+mod unused;
+
 #[derive(Debug)]
 struct Field<'a> {
     key: Cow<'a, str>,
@@ -299,13 +301,79 @@ impl<'a> Body<'a> {
         self.render_parts(dispatch, out, |out, bytes| out.extend_from_slice(bytes));
     }
 
+    pub fn unused_compatible(&self) -> bool {
+        self.shared
+            .iter()
+            .any(|field| field.key.as_ref() == "messages")
+            && self.shared.iter().all(|field| {
+                let key = field.key.as_ref();
+                if !matches!(
+                    key,
+                    "messages"
+                        | "tools"
+                        | "n"
+                        | "modalities"
+                        | "logit_bias"
+                        | "logprobs"
+                        | "top_logprobs"
+                        | "audio"
+                        | "temperature"
+                        | "top_p"
+                ) {
+                    return true;
+                }
+                let raw = match &field.raw {
+                    Raw::Borrowed(raw) | Raw::Shared(raw, _) => *raw,
+                    Raw::Mended(bytes) => match std::str::from_utf8(bytes.as_ref()) {
+                        Ok(raw) => raw,
+                        Err(_) => return false,
+                    },
+                };
+                match key {
+                    "messages" => unused::messages(raw).is_ok(),
+                    "tools" => unused::tools(raw),
+                    "n" => raw.trim() == "1",
+                    "modalities" => match sonic_rs::from_str::<Option<Vec<String>>>(raw) {
+                        Ok(modalities) => modalities.as_ref().is_none_or(|modalities| {
+                            modalities.len() == 1 && modalities[0] == "text"
+                        }),
+                        Err(_) => false,
+                    },
+                    "logit_bias" => match sonic_rs::from_str::<
+                        Option<std::collections::BTreeMap<String, IgnoredAny>>,
+                    >(raw)
+                    {
+                        Ok(bias) => bias.as_ref().is_none_or(|bias| bias.is_empty()),
+                        Err(_) => false,
+                    },
+                    "logprobs" => matches!(raw.trim(), "false" | "null"),
+                    "top_logprobs" | "audio" => raw.trim() == "null",
+                    "temperature" => {
+                        raw.trim() == "null"
+                            || matches!(raw.parse::<f64>(), Ok(value) if value.is_finite() && (0.0..=2.0).contains(&value))
+                    }
+                    "top_p" => {
+                        raw.trim() == "null"
+                            || matches!(raw.parse::<f64>(), Ok(value) if value.is_finite() && (0.0..=1.0).contains(&value))
+                    }
+                    _ => true,
+                }
+            })
+    }
+
     pub fn render_parts(
         &self,
         dispatch: &Dispatch,
         out: &mut Vec<u8>,
         mut shared: impl FnMut(&mut Vec<u8>, &Bytes),
     ) {
-        let _ = write!(out, "{{\"max_tokens\":{}", dispatch.max_tokens.get());
+        let is_unused = matches!(&dispatch.attempt, Attempt::Cloud(route) if route.venue == Venue::UnusedMarket);
+        let token_key = if is_unused {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        let _ = write!(out, "{{\"{token_key}\":{}", dispatch.max_tokens.get());
         if self.stream {
             out.extend_from_slice(br#","stream_options":{"include_usage":true}"#);
         }
@@ -316,9 +384,31 @@ impl<'a> Body<'a> {
         }
         self.template(matches!(dispatch.attempt, Attempt::Local(_)), out);
         for field in &self.shared {
+            let key = field.key.as_ref();
+            let raw = match &field.raw {
+                Raw::Borrowed(raw) | Raw::Shared(raw, _) => Some(*raw),
+                Raw::Mended(bytes) => std::str::from_utf8(bytes.as_ref()).ok(),
+            };
+            if is_unused
+                && (matches!(
+                    key,
+                    "n" | "modalities" | "logit_bias" | "logprobs" | "top_logprobs" | "audio"
+                ) || (matches!(key, "temperature" | "top_p")
+                    && raw.map(str::trim) == Some("null")))
+            {
+                continue;
+            }
             out.push(b',');
             write_str(out, &field.key);
             out.push(b':');
+            if is_unused
+                && key == "messages"
+                && let Some(raw) = raw
+                && let Ok(Some(bytes)) = unused::messages(raw)
+            {
+                out.extend_from_slice(&bytes);
+                continue;
+            }
             match &field.raw {
                 Raw::Borrowed(raw) => out.extend_from_slice(raw.as_bytes()),
                 Raw::Shared(_, bytes) | Raw::Mended(bytes) => shared(out, bytes),
@@ -812,6 +902,64 @@ mod tests {
         for key in ["si_route", "provider", "provider_order"] {
             assert!(rendered.get(key).is_none(), "{key}");
         }
+    }
+
+    #[test]
+    fn unused_render_strips_inert_fields_only_for_that_venue() {
+        let body = Body::parse(
+            br#"{"model":"auto","messages":[{"role":"user","content":"hi"}],
+            "n":1,"modalities":["text"],"logit_bias":{},"logprobs":false,
+            "top_logprobs":null,"audio":null,"temperature":null,"top_p":null}"#,
+        )
+        .unwrap();
+        assert!(body.unused_compatible());
+        let keys = [
+            "n",
+            "modalities",
+            "logit_bias",
+            "logprobs",
+            "top_logprobs",
+            "audio",
+            "temperature",
+            "top_p",
+        ];
+        let mut unused = route();
+        unused.venue = Venue::UnusedMarket;
+        let rendered = render(&body, Attempt::Cloud(unused.into()));
+        assert_eq!(rendered["max_completion_tokens"], serde_json::json!(500));
+        assert!(rendered.get("max_tokens").is_none());
+        for key in keys {
+            assert!(rendered.get(key).is_none(), "{key}");
+        }
+        let rendered = render(&body, Attempt::Cloud(route().into()));
+        assert_eq!(rendered["max_tokens"], serde_json::json!(500));
+        assert!(rendered.get("max_completion_tokens").is_none());
+        for key in keys {
+            assert!(rendered.get(key).is_some(), "{key}");
+        }
+    }
+
+    #[test]
+    fn unused_compatibility_skips_incompatible_fields() {
+        for field in [
+            r#""n":2"#,
+            r#""modalities":["image"]"#,
+            r#""logit_bias":{"50256":1}"#,
+            r#""logprobs":true"#,
+            r#""logprobs":0"#,
+            r#""top_logprobs":0"#,
+            r#""audio":{}"#,
+            r#""temperature":2.1"#,
+            r#""top_p":1.1"#,
+        ] {
+            let json = format!(
+                r#"{{"model":"auto","messages":[{{"role":"user","content":"hi"}}],{field}}}"#
+            );
+            let body = Body::parse(json.as_bytes()).unwrap();
+            assert!(!body.unused_compatible(), "{field}");
+        }
+        let body = Body::parse(br#"{"model":"auto","n":1}"#).unwrap();
+        assert!(!body.unused_compatible());
     }
 
     #[test]

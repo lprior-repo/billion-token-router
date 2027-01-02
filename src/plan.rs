@@ -522,6 +522,9 @@ pub fn render(s: &Status, at: Millis) -> String {
     if s.no_local {
         let _ = writeln!(out, "Cloud only · local models disabled");
     }
+    if s.main_plan.is_empty() {
+        let _ = writeln!(out, "Main: no eligible route → Auto");
+    }
     if s.plan.is_empty() {
         let fallback = if s.no_local { "no route" } else { "GPUs" };
         let reason = if !s.supply_paused_by_venue.is_empty()
@@ -535,28 +538,30 @@ pub fn render(s: &Status, at: Millis) -> String {
         };
         let _ = writeln!(out, "Cloud: {reason} → {fallback}");
     }
-    for (i, r) in s.plan.iter().enumerate() {
-        let sellers: Vec<&str> = r.ids().map(SellerId::as_str).collect();
-        let label = if crate::benchmark::provisional_score(r.model.as_str()) == Some(r.score.get())
-        {
-            "routing"
-        } else {
-            "AA"
-        };
-        let _ = writeln!(
-            out,
-            "{}. {}/{} {label} {} · quote ${:.6}/M out{} · {}",
-            i + 1,
-            r.venue.as_str(),
-            r.model,
-            r.score,
-            r.output.get() as f64 / 1e6,
-            match r.venue {
-                Venue::Surplus => format!(" · gate min{}", r.floor.get()),
-                Venue::UnusedMarket => String::new(),
-            },
-            sellers.join(" → ")
-        );
+    for (prefix, plan) in [("Main ", &s.main_plan), ("", &s.plan)] {
+        for (i, r) in plan.iter().enumerate() {
+            let sellers: Vec<&str> = r.ids().map(SellerId::as_str).collect();
+            let label =
+                if crate::benchmark::provisional_score(r.model.as_str()) == Some(r.score.get()) {
+                    "routing"
+                } else {
+                    "AA"
+                };
+            let _ = writeln!(
+                out,
+                "{prefix}{}. {}/{} {label} {} · quote ${:.6}/M out{} · {}",
+                i + 1,
+                r.venue.as_str(),
+                r.model,
+                r.score,
+                r.output.get() as f64 / 1e6,
+                match r.venue {
+                    Venue::Surplus => format!(" · gate min{}", r.floor.get()),
+                    Venue::UnusedMarket => String::new(),
+                },
+                sellers.join(" → ")
+            );
+        }
     }
     if !s.no_local {
         for (g, c) in Gpu::ALL.iter().zip(s.cards) {
@@ -844,6 +849,7 @@ fn empty_status() -> Status {
         local: Some("23.9".to_owned()),
         no_local: true,
         plan: Vec::new(),
+        main_plan: Vec::new(),
         cards: [Card::default(); 2],
         waiting: 0,
         waiting_roots: 0,
@@ -897,6 +903,7 @@ fn status_distinguishes_paused_models_from_empty_book() -> anyhow::Result<()> {
     let at = Millis::new(100_000);
     let base = empty_status();
     let empty_text = render(&base, at);
+    assert!(empty_text.contains("Main: no eligible route → Auto"));
     assert!(empty_text.contains(
         "Cloud: nothing scoring at least 25 and smarter than local at or below $0.05/M output → no route"
     ));

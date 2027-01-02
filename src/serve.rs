@@ -606,7 +606,13 @@ async fn attempt<U: Upstream>(
                     }
                     *cause = Cause::Status(402);
                     throttled = None;
-                } else if reply.status == StatusCode::SERVICE_UNAVAILABLE {
+                } else if reply.status == StatusCode::OK && *cause == Cause::Status(429) {
+                    throttled = hub
+                        .throttled(venue, StatusCode::TOO_MANY_REQUESTS, reply.retry_after)
+                        .then_some(venue);
+                } else if matches!(reply.status.as_u16(), 503 | 529)
+                    || (reply.status == StatusCode::OK && matches!(cause, Cause::Status(503 | 529)))
+                {
                     throttled = hub
                         .service_unavailable(
                             &dispatch.attempt,
@@ -1080,7 +1086,10 @@ impl<U> Hub<U> {
         seller: Option<SellerId>,
         backoff: &mut Option<backon::ExponentialBackoff>,
     ) -> anyhow::Result<()> {
-        if !matches!(cause, Cause::Status(500..=599)) {
+        if !matches!(
+            cause,
+            Cause::Status(408 | 500..=599) | Cause::Connect | Cause::Stream | Cause::Timeout
+        ) {
             self.apply(Input::Failed { id, cause, seller });
             return self.checkpoint().await;
         }
@@ -1196,6 +1205,13 @@ async fn execute<U: Upstream>(
     let (tx, mut rx) = mpsc::channel(1);
     let mut arrival = plan::arrival(id, headers, body, len);
     arrival.blocked_venues = plan::blocked_venues(headers, &shell.tuning);
+    if pin.is_none()
+        && arrival.blocked_venues & Venue::UnusedMarket.bit() == 0
+        && arrival.lane != Lane::Local
+        && !body.unused_compatible()
+    {
+        arrival.blocked_venues |= Venue::UnusedMarket.bit();
+    }
     arrival.independent_credits = plan::independent_credits(headers, &shell.tuning);
     if let Some(Extension(gpu)) = pin {
         arrival.lane = Lane::Pinned(gpu);
@@ -1213,7 +1229,9 @@ async fn execute<U: Upstream>(
     let mut last: Option<FailureDetail> = None;
     let mut backoff = None;
     let mut failures = 0;
-    let mut deadline = tokio::time::Instant::now() + plan::recv_wait();
+    let deadline = lease
+        .deadline
+        .min(tokio::time::Instant::now() + plan::recv_wait());
     while failures < MAX_STEPS && tokio::time::Instant::now() < deadline {
         let Ok(Some(effect)) = tokio::time::timeout_at(deadline, rx.recv()).await else {
             break;
@@ -1299,7 +1317,6 @@ async fn execute<U: Upstream>(
                     shell.hub.apply(Input::Billed { id, seller, usage });
                 }
                 failures += 1;
-                deadline = tokio::time::Instant::now() + plan::recv_wait();
                 if let Err(error) = shell.hub.failed(id, cause, seller, &mut backoff).await {
                     return durable_error(error);
                 }

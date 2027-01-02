@@ -466,6 +466,9 @@ impl Market {
             let id = SellerId::try_from(offer.id.as_deref()?).ok()?;
             let input = usd_to_micro(offer.input_price_per_m.as_ref()?)?;
             let output = usd_to_micro(offer.output_price_per_m.as_ref()?)?;
+            if input.get() == 0 || output.get() == 0 {
+                return None;
+            }
             if let Some(tokens) = offer.available_tokens.as_ref() {
                 tokens.as_u64()?;
             }
@@ -1236,6 +1239,16 @@ mod tests {
             Market::parse(model(), score, page, &Speeds::new(), NOW).err(),
             Some(BookError::Mismatch)
         );
+        let dotted = ModelId::try_from("claude-sonnet-5.6").unwrap();
+        let hyphenated = br#"{"model":"claude-sonnet-5-6","book_as_of":1000000,"offers":[]}"#;
+        assert_eq!(
+            Market::parse(dotted.clone(), score, hyphenated, &Speeds::new(), NOW).err(),
+            Some(BookError::Mismatch)
+        );
+        assert_eq!(
+            Market::parse_main(dotted, score, hyphenated, &Speeds::new(), NOW).err(),
+            Some(BookError::Mismatch)
+        );
         let many = vec![Offer::default(); MAX_OFFERS + 1];
         assert_eq!(
             Market::new(model(), score, NOW, &many, &Speeds::new(), NOW).err(),
@@ -1464,13 +1477,43 @@ mod tests {
         assert!(empty.sellers.is_empty());
         let page = parse(
             br#"{"model":{"id":"gpt-6-luna"},"offers":[
-            {"id":"missing","inputPricePerM":0,"outputPricePerM":0.001},
-            {"id":"null","inputPricePerM":0,"outputPricePerM":0.002,"availableTokens":null},
-            {"id":"zero","inputPricePerM":0,"outputPricePerM":0.003,"availableTokens":0},
-            {"id":"over","inputPricePerM":0,"outputPricePerM":0.050000000000000001}
+            {"id":"missing","inputPricePerM":0.000001,"outputPricePerM":0.001},
+            {"id":"null","inputPricePerM":0.000001,"outputPricePerM":0.002,"availableTokens":null},
+            {"id":"zero","inputPricePerM":0.000001,"outputPricePerM":0.003,"availableTokens":0},
+            {"id":"over","inputPricePerM":0.000001,"outputPricePerM":0.050000000000000001}
         ]}"#,
         );
         assert_eq!(ids(&page.route(None).unwrap()), ["missing", "null", "zero"]);
+    }
+
+    #[test]
+    fn unused_rejects_zero_and_out_of_bounds_prices_but_allows_free_cache_and_zero_capacity() {
+        let model = ModelId::try_from("gpt-6-luna").unwrap();
+        let score = Score::try_from(30.0).unwrap();
+        let offer = |input: Value, output: Value| {
+            serde_json::from_value(json!({"id":"seller","inputPricePerM":input,
+                "outputPricePerM":output,"availableTokens":1}))
+            .unwrap()
+        };
+        let invalid = [
+            offer(json!(0), json!(0.001)),
+            offer(json!(0.001), json!(0)),
+            offer(json!(-0.001), json!(0.001)),
+            offer(json!(0.001), json!(-0.001)),
+            offer(json!(1e100), json!(0.001)),
+            offer(json!(0.001), json!(1e100)),
+        ];
+        for offer in invalid {
+            let market = Market::new_unused(model.clone(), score, NOW, &[offer], NOW).unwrap();
+            assert!(market.sellers.is_empty());
+            assert!(market.route(None).is_none());
+        }
+        let free: UnusedOffer = serde_json::from_value(json!({"id":"free",
+            "inputPricePerM":0.000001,"outputPricePerM":0.001,"cachedInputPricePerM":0,
+            "freeCache":true,"availableTokens":0}))
+        .unwrap();
+        let market = Market::new_unused(model, score, NOW, &[free], NOW).unwrap();
+        assert_eq!(ids(&market.route(None).unwrap()), ["free"]);
     }
 
     #[test]
@@ -1608,7 +1651,7 @@ mod tests {
                 surplus.model.clone(),
                 surplus.score,
                 NOW,
-                &[unused_offer("s", 0.0, price, 0)],
+                &[unused_offer("s", 0.000001, price, 0)],
                 NOW,
             )
             .unwrap();
