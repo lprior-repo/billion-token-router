@@ -1,4 +1,4 @@
-.PHONY: all verify verify-formal install install-macos bench profile dst mutants fuzz baseline baseline-build bench-scrub scrub-dst
+.PHONY: all verify verify-formal install install-macos bench profile dst mutants fuzz baseline baseline-build bench-scrub scrub-dst history-dst
 
 all:
 	cargo build --locked --release
@@ -11,6 +11,9 @@ verify:
 
 dst:
 	DST_SEEDS=$${DST_SEEDS:-100000} cargo test --locked --release -p ai-deals-core --test dst -- --nocapture
+
+history-dst:
+	DST_SEEDS=$${DST_SEEDS:-8} cargo test --locked --release --lib observation::store::dst::history_dst -- --exact
 
 scrub-dst:
 	DST_SEEDS=$${DST_SEEDS:-20000} cargo test --locked --release --test scrub_dst

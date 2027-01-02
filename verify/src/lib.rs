@@ -4,6 +4,12 @@
 #[path = "../../src/scrub/span.rs"]
 mod span;
 
+#[allow(dead_code)]
+#[path = "../../src/observation/policy.rs"]
+mod policy;
+
+#[cfg(kani)]
+mod history;
 #[cfg(kani)]
 mod proofs;
 
