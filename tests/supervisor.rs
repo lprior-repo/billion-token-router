@@ -172,10 +172,17 @@ async fn failed_candidate_and_active_exit_roll_back_without_replay() -> Result<(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn swap_stress_with_pinned_streams_and_bounded_burst() -> Result<()> {
-    const PINNED: usize = 64;
-    const BURST: usize = 512;
-    const IN_FLIGHT: usize = 64;
+    swap_stress::<64, 512, 64>().await
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "500 open streams and a 2000-request burst; make soak"]
+async fn rolling_upgrade_at_cloud_capacity() -> Result<()> {
+    swap_stress::<500, 2000, 64>().await
+}
+
+async fn swap_stress<const PINNED: usize, const BURST: usize, const IN_FLIGHT: usize>() -> Result<()>
+{
     let mut fixture = Fixture::start("swap-stress")?;
     wait_for_generation(&fixture, 1, "boot").await?;
     let old_pid = fixture.generation_pid(1)?;

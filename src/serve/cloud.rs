@@ -25,12 +25,39 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 use tokio::{sync::Notify, time::Instant};
 
+const MAX_STARTS_PER_SECOND: f64 = 1000.0;
+
+pub(super) enum LimitKind {
+    Requests,
+    Tokens,
+    Concurrency,
+}
+
+pub(super) fn limit_kind(detail: &[u8]) -> Option<LimitKind> {
+    let value: serde_json::Value = serde_json::from_slice(detail).ok()?;
+    let error = value.get("error")?;
+    ["code", "type"]
+        .into_iter()
+        .find_map(|key| match error.get(key)?.as_str()? {
+            "requests_per_minute_exceeded" | "request_rate_limit_exceeded" => {
+                Some(LimitKind::Requests)
+            }
+            "tokens_per_minute_exceeded" | "token_rate_limit_exceeded" => Some(LimitKind::Tokens),
+            "concurrency_limit_exceeded" | "too_many_concurrent_requests" => {
+                Some(LimitKind::Concurrency)
+            }
+            _ => None,
+        })
+}
+
 pub(super) struct Feedback {
     epoch: Instant,
     policy: Pacing,
     starts_per_second: f64,
     rate: f64,
     successes: u8,
+    healthy: u8,
+    limits: [u64; 3],
     burst: f64,
     tokens: f64,
     refilled: Instant,
@@ -47,6 +74,8 @@ impl Feedback {
             starts_per_second: limits.starts_per_second,
             rate: limits.starts_per_second,
             successes: 0,
+            healthy: 0,
+            limits: [0; 3],
             burst,
             tokens: burst,
             refilled: epoch,
@@ -90,6 +119,9 @@ fn ceil_ms(duration: Duration) -> u64 {
 pub(super) struct Metrics {
     pub starts_per_second: f64,
     pub responses_429: u64,
+    pub request_limits: u64,
+    pub token_limits: u64,
+    pub concurrency_limits: u64,
     pub cooldown_ms: u64,
     pub recovering: bool,
     pub cooldowns: u64,
@@ -106,6 +138,11 @@ impl Feedback {
 
     fn wait(&self) -> Duration {
         Duration::from_millis(self.policy.wait_ms(self.at()))
+    }
+
+    pub(super) fn record_limit(&mut self, kind: LimitKind) {
+        let count = &mut self.limits[kind as usize];
+        *count = count.saturating_add(1);
     }
 
     pub(super) fn limited(&mut self, hint: Option<Duration>, status: u16) {
@@ -139,7 +176,9 @@ impl Feedback {
             } else {
                 self.starts_per_second / 10.0
             };
-            self.rate = (self.rate / 2.0).max(floor).min(self.rate);
+            let factor = if self.healthy >= 60 { 0.8 } else { 0.5 };
+            self.healthy = 0;
+            self.rate = (self.rate * factor).max(floor).min(self.rate);
         }
     }
 
@@ -148,9 +187,10 @@ impl Feedback {
             return;
         }
         self.backoff = None;
+        self.healthy = self.healthy.saturating_add(1);
         let nominal = self.starts_per_second;
         let expanding = self.rate >= nominal;
-        if expanding && (!backlogged || self.burst > 1.0 || self.rate >= nominal * 5.0) {
+        if expanding && (!backlogged || self.burst > 1.0 || self.rate >= MAX_STARTS_PER_SECOND) {
             self.successes = 0;
             return;
         }
@@ -158,6 +198,7 @@ impl Feedback {
         let required = match (expanding, probing, backlogged) {
             (true, _, _) => 20,
             (_, true, false) => 60,
+            (_, _, true) => 5,
             _ => 10,
         };
         self.successes += 1;
@@ -168,7 +209,11 @@ impl Feedback {
             } else {
                 nominal / 10.0
             };
-            let ceiling = if expanding { nominal * 5.0 } else { nominal };
+            let ceiling = if expanding {
+                MAX_STARTS_PER_SECOND
+            } else {
+                nominal
+            };
             self.rate = (self.rate + increment).min(ceiling);
             self.successes = 0;
         }
@@ -181,6 +226,9 @@ impl Feedback {
         Metrics {
             starts_per_second: rate,
             responses_429,
+            request_limits: self.limits[0],
+            token_limits: self.limits[1],
+            concurrency_limits: self.limits[2],
             cooldown_ms,
             recovering: cooldown_ms == 0 && rate < self.starts_per_second,
             cooldowns,
@@ -193,6 +241,10 @@ pub(super) struct Snapshot {
     #[serde(flatten)]
     pub(super) router: ai_deals_core::core::Status,
     pub(super) rate_limit: Metrics,
+    pub(super) queue: ai_deals_core::core::pressure::Pressure,
+    pub(super) dispatch_delay_ms: Option<[u64; 3]>,
+    pub(super) incoming_per_second: f64,
+    pub(super) completed_per_second: f64,
     venue_rate_limits: std::collections::BTreeMap<&'static str, Metrics>,
     venue_pacing_available: std::collections::BTreeMap<&'static str, bool>,
     #[serde(skip)]
@@ -362,6 +414,15 @@ fn register_venue_metrics(registry: &mut Registry, snapshot: &Snapshot) {
     );
     registry.register("venue_429", "Venue rate limit responses", responses.clone());
     registry.register("venue_cooldowns", "Venue cooldowns", cooldowns.clone());
+    let kinds = ["request", "token", "concurrency"].map(|kind| {
+        let counts = Family::<VenueLabels, Counter>::default();
+        registry.register(
+            format!("venue_{kind}_limits"),
+            "Explicit upstream quota signals by venue",
+            counts.clone(),
+        );
+        counts
+    });
     for (venue, metrics) in &snapshot.venue_rate_limits {
         let labels = VenueLabels { venue };
         cooldown.get_or_create(&labels).set(metrics.cooldown_ms);
@@ -377,6 +438,13 @@ fn register_venue_metrics(registry: &mut Registry, snapshot: &Snapshot) {
             .get_or_create(&labels)
             .inc_by(metrics.responses_429);
         cooldowns.get_or_create(&labels).inc_by(metrics.cooldowns);
+        for (family, count) in kinds.iter().zip([
+            metrics.request_limits,
+            metrics.token_limits,
+            metrics.concurrency_limits,
+        ]) {
+            family.get_or_create(&labels).inc_by(count);
+        }
     }
 }
 
@@ -484,7 +552,16 @@ impl<U> Hub<U> {
             let rates = l.feedback.each_ref().map(Feedback::metrics);
             let available = l.feedback.each_ref().map(Feedback::pacing_available);
             let router = l.core.status(at);
+            let ready = Venue::ALL
+                .into_iter()
+                .filter(|v| available[v.index()])
+                .fold(0, |mask, v| mask | v.bit());
+            let (incoming_per_second, completed_per_second) = l.flow.rates(at);
             Snapshot {
+                queue: l.core.pressure(at, ready),
+                dispatch_delay_ms: l.flow.percentiles(),
+                incoming_per_second,
+                completed_per_second,
                 queue_grant_gated: l.core.needs_permit(),
                 cloud_at_capacity: router.cloud_busy >= router.cloud_limit,
                 venue_pacing_available: Venue::ALL
@@ -502,6 +579,12 @@ impl<U> Hub<U> {
                     metrics.starts_per_second =
                         metrics.starts_per_second.min(unused.starts_per_second);
                     metrics.cooldowns = metrics.cooldowns.saturating_add(unused.cooldowns);
+                    metrics.request_limits =
+                        metrics.request_limits.saturating_add(unused.request_limits);
+                    metrics.token_limits = metrics.token_limits.saturating_add(unused.token_limits);
+                    metrics.concurrency_limits = metrics
+                        .concurrency_limits
+                        .saturating_add(unused.concurrency_limits);
                     metrics.responses_429 =
                         metrics.responses_429.saturating_add(unused.responses_429);
                     metrics.cooldown_ms = metrics.cooldown_ms.max(unused.cooldown_ms);
@@ -585,6 +668,23 @@ pub(super) async fn run<U>(hub: &Hub<U>, demand: &Notify) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn quota_signals_require_explicit_codes() {
+        assert!(matches!(
+            limit_kind(br#"{"error":{"type":"concurrency_limit_exceeded"}}"#),
+            Some(LimitKind::Concurrency)
+        ));
+        assert!(matches!(
+            limit_kind(br#"{"error":{"code":"tokens_per_minute_exceeded"}}"#),
+            Some(LimitKind::Tokens)
+        ));
+        assert!(matches!(
+            limit_kind(br#"{"error":{"code":"request_rate_limit_exceeded"}}"#),
+            Some(LimitKind::Requests)
+        ));
+        assert!(limit_kind(br#"{"error":{"message":"concurrency_limit_exceeded"}}"#).is_none());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn observing_pacing_availability_does_not_refill_tokens() {
         let mut feedback = Feedback::new(&crate::serve::Limits::default());
@@ -651,6 +751,21 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn gentle_reduction_requires_sixty_commits_since_last_wave() {
+        for (count, rate) in [(59, 10.0), (60, 16.0)] {
+            let mut f = Feedback::new(&crate::serve::Limits::default());
+            for _ in 0..count {
+                f.committed(false);
+            }
+            f.limited(Some(Duration::from_secs(1)), 429);
+            assert_eq!(f.rate, rate);
+            tokio::time::advance(f.remaining()).await;
+            f.limited(Some(Duration::from_secs(1)), 429);
+            assert_eq!(f.rate, rate / 2.0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn repeated_429_waves_reach_scaled_floor_without_cluster_compounding() {
         for configured in [20.0, 0.5] {
             let limits = crate::serve::Limits {
@@ -700,25 +815,29 @@ mod tests {
             f.limited(Some(Duration::from_secs(1)), 429);
             tokio::time::advance(f.remaining()).await;
         }
-        for _ in 0..10 {
+        for _ in 0..5 {
             f.committed(true);
         }
         assert_eq!(f.rate, 1.2);
-        for _ in 0..2000 {
+        for _ in 0..11000 {
             f.committed(true);
         }
-        assert_eq!(f.rate, 100.0);
+        assert_eq!(f.rate, 1000.0);
         f.limited(Some(Duration::from_secs(10)), 429);
         for _ in 0..100 {
             f.committed(true);
         }
-        assert_eq!(f.rate, 50.0);
+        assert_eq!(f.rate, 800.0);
         assert!(f.remaining() >= Duration::from_secs(10));
         tokio::time::advance(f.remaining()).await;
         for _ in 0..100 {
             f.committed(false);
         }
-        assert_eq!(f.rate, 50.0);
+        assert_eq!(f.rate, 800.0);
+        f.limited(None, 429);
+        tokio::time::advance(f.remaining()).await;
+        f.limited(None, 429);
+        assert_eq!(f.rate, 320.0);
     }
 
     #[tokio::test(start_paused = true)]

@@ -404,15 +404,30 @@ context report uses `actual - estimate` to show calibration error. Absent
 fields mean no value was recorded. Compact messages rather than relying on an
 understated estimate or remaining-context value.
 
-HTTP 429 feedback reduces pacing independently per venue. Successive limited
-waves halve the rate down to 5% of its configured starts/second; repeated 429s
-within a wave do not compound the reduction. Recovery after cooldown requires
-successful commits. Below 2 starts/s, 10 commits with a backlog or 60 without
-raise the rate by 0.2 starts/s. From 2 to 20 starts/s, each 10 commits add
-2 starts/s. Above that, each 20 consecutive commits with waiting work add
-2 starts/s up to 100 starts/s per venue. Another 429 or slow-down resets the
-success count. The aggregate rate displays the slower venue, not a shared
-ceiling. The 500 cloud slots limit concurrency, not requests per second.
+Each venue can hold one pending cloud grant. It counts against the 500 cloud
+slots but is reported separately from waiting work. The router checks the
+quote and gates again before starting. A blocked grant on one venue does not
+reserve the other. Cloud slots bound concurrency, not requests per second.
+
+HTTP 429 feedback cuts that venue's rate by 20% after at least 60 healthy
+commits since the previous slowdown, otherwise by half, down to 5% of nominal.
+Repeated limits within one cooldown do not compound the reduction. Explicit
+upstream error codes distinguish request, token and concurrency limits;
+unclassified 429s still count toward the total. At the default 20 starts/s,
+recovery below nominal takes five commits with eligible venue backlog, or
+10 without (60 without below 2 starts/s). Each step adds 2 starts/s, or 0.2
+below 2. At or above nominal, the default single-token bucket adds 2 starts/s
+per 20 commits with eligible backlog up to 1,000 starts/s per venue. This is
+a safety ceiling, not a prediction. The aggregate rate shows the slower venue.
+
+`/status.json` reports one primary reason per waiter under `queue.reasons`.
+`dispatch_ready` is a snapshot, not a promise of a start. `eligible_idle_slots`
+bounds immediate grants by free slots, ready waiters and available venues.
+Queue ages describe current waiters. `dispatch_delay_ms` gives p50/p95/p99
+from entry into scheduling through the first authorized attempt for the last
+1,024 starts, excluding initial book readiness and requests that never start.
+Arrival and successful completion rates average the last ten complete seconds,
+including zeros. All windows reset on worker replacement.
 
 A supply failure starts a separate recovery period for that venue. The router
 waits up to two seconds for each probe before allowing another. Any successful

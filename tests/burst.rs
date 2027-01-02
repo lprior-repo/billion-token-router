@@ -25,7 +25,7 @@ use tower::ServiceExt;
 const REQUESTS: usize = 200;
 const COOLDOWN: Duration = Duration::from_secs(2);
 fn fastest_gap(prior_successes: usize) -> Duration {
-    let rate = (20 + 2 * (prior_successes / 20)).min(100);
+    let rate = (20 + 2 * (prior_successes / 20)).min(1000);
     Duration::from_millis(1000_u64.div_ceil(rate as u64))
 }
 const RATE_LIMIT_BODY: &[u8] = br#"{"error":{"message":"rate limited"}}"#;
@@ -242,7 +242,7 @@ fn check_calls(calls: &[Call]) -> Result<()> {
     for (index, (previous, next)) in calls.iter().zip(rest).enumerate() {
         let gap = next.at.duration_since(previous.at);
         ensure!(
-            gap >= fastest_gap(index.saturating_sub(51)),
+            gap >= fastest_gap(index.saturating_sub(26)),
             "upstream burst gap was only {gap:?}"
         );
     }
@@ -452,6 +452,8 @@ async fn five_hundred_queued_clients_probe_failed_supply_before_ramping() -> Res
             let mid: Value = serde_json::from_slice(&serve(&router, Request::get("/status.json").body(Body::empty())?, 65536).await?)?;
             ensure!(mid["inflight"] == 500 && mid["waiting_roots"] == 15, "lost waiting clients");
             ensure!(mid["cloud_busy"] == 1 && mid["ledger"]["cloud"] == 2, "fallback burst before probe completed");
+            ensure!(mid["queue"]["reasons"]["supply_probe"] == 499, "missing recovery attribution");
+            ensure!(mid["queue"]["p95_ms"].as_u64().is_some_and(|ms| ms >= 400), "queue age not measured");
             let metrics = redacted(&router, "/metrics").await?;
             let text = std::str::from_utf8(&metrics)?;
             for metric in ["ai_deals_supply_cooldowns_total 1", "ai_deals_cooldowns_total 0", "ai_deals_waiting 499", "ai_deals_waiting_roots 15"] {
@@ -583,3 +585,6 @@ async fn five_hundred_simultaneous_cloud_requests_hold_slots_then_drain() -> Res
         } => result,
     }
 }
+
+#[path = "burst/soak.rs"]
+mod soak;

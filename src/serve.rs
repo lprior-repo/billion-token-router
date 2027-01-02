@@ -7,6 +7,7 @@ mod cloud;
 #[path = "credentials.rs"]
 mod credentials;
 mod drain;
+mod flow;
 #[cfg(test)]
 mod grants;
 mod ingress;
@@ -199,6 +200,7 @@ fn unreadable() -> Bytes {
 
 struct Ledger {
     core: Core,
+    flow: flow::Flow,
     feedback: [cloud::Feedback; Venue::ALL.len()],
     demand: Arc<Notify>,
     rearm: Arc<Notify>,
@@ -273,6 +275,9 @@ impl<U> Hub<U> {
 
 impl Ledger {
     fn step(&mut self, at: Millis, input: Input) {
+        if matches!(input, Input::Arrive(_)) {
+            self.flow.record(at, false);
+        }
         self.core.step(at, input, &mut self.effects);
         self.flush();
     }
@@ -468,6 +473,7 @@ async fn attempt<U: Upstream>(
     dispatch: &Dispatch,
     headers: &HeaderMap,
     tuning: &Tuning,
+    queued: &mut Option<Instant>,
 ) -> Outcome {
     let hub = &lease.hub;
     let id = lease.id;
@@ -486,6 +492,10 @@ async fn attempt<U: Upstream>(
     let cloud = venue.is_some();
     if venue.is_some_and(|venue| !hub.allow_start(id, venue)) {
         return Outcome::Revoked;
+    }
+    if let Some(start) = queued.take() {
+        let delay = start.elapsed();
+        hub.with(|l| l.flow.dispatched(delay));
     }
     // One deadline covers everything until the reply proves itself.
     let first = lease
@@ -593,6 +603,11 @@ async fn attempt<U: Upstream>(
                     ..
                 }) = &mut step
             {
+                if *cause == Cause::Status(429)
+                    && let Some(kind) = cloud::limit_kind(detail)
+                {
+                    hub.with(|l| l.feedback[venue.index()].record_limit(kind));
+                }
                 if payment_required {
                     if detail.trim_ascii().is_empty() {
                         *detail = plan::error_json(
@@ -698,7 +713,13 @@ impl<U: Upstream> Relay<U> {
         self.lease.hub.apply(Input::Finished { id, usage });
         let settlement = settle_permit(self.permit.take(), completed, usage).await;
         let checkpoint = self.lease.hub.checkpoint().await;
-        settlement.and(checkpoint)
+        settlement.and(checkpoint)?;
+        if completed {
+            self.lease
+                .hub
+                .with(|l| l.flow.record(self.lease.hub.at(), true));
+        }
+        Ok(())
     }
 
     async fn next(&mut self) -> Option<io::Result<Bytes>> {
@@ -948,7 +969,7 @@ async fn respond<U: Upstream>(
         matches!(&dispatch.attempt, Attempt::Cloud(route) if route.venue == Venue::Surplus);
     lease.hub.with(|l| {
         if let Attempt::Cloud(route) = &dispatch.attempt {
-            let backlogged = l.core.has_waiting();
+            let backlogged = l.core.venue_backlogged(lease.hub.at(), route.venue);
             l.feedback[route.venue.index()].committed(backlogged);
         }
         l.step(lease.hub.at(), Input::Committed { id, seller });
@@ -983,6 +1004,7 @@ async fn respond<U: Upstream>(
         match redactor.body(up.head.clone(), ()).await {
             Ok((scrubbed, ())) => {
                 redacted = scrubbed.is_some();
+                lease.hub.with(|l| l.flow.record(lease.hub.at(), true));
                 Body::from(scrubbed.unwrap_or(up.head))
             }
             Err(_) => return unscrubbed(),
@@ -1238,6 +1260,7 @@ async fn execute<U: Upstream>(
     if !local_request {
         let _ = tokio::time::timeout(plan::recv_wait(), shell.hub.ready.cancelled()).await;
     }
+    let mut queued = Some(Instant::now());
     shell.hub.with(|l| {
         l.inbox.insert(id, tx);
         l.step(shell.hub.at(), Input::Arrive(arrival));
@@ -1309,7 +1332,7 @@ async fn execute<U: Upstream>(
             );
         }
         let started = Instant::now();
-        let outcome = attempt(&lease, body, &dispatch, headers, &shell.tuning).await;
+        let outcome = attempt(&lease, body, &dispatch, headers, &shell.tuning, &mut queued).await;
         let elapsed = started.elapsed();
         shell.hub.traces.attempt(id, &dispatch, elapsed, &outcome);
         shell
@@ -1520,6 +1543,7 @@ fn new_hub_with_broker<U>(
         traces: trace::Traces::new(broker.as_ref().map(crate::durable::Client::history_client)),
         ledger: Mutex::new(Ledger {
             core,
+            flow: flow::Flow::default(),
             feedback,
             demand: Arc::new(Notify::new()),
             rearm: Arc::new(Notify::new()),

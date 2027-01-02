@@ -21,6 +21,6 @@ verus/splice.sh >out/splice.rs
 [ "$(grep -cE 'external|assume|admit' out/splice.rs)" = 3 ]
 (cd out && verus splice.rs && verus --no-cheating ../verus/queue.rs)
 cd tla
-for run in "HoldFlush.cfg Bounds.tla" "HoldFlush.cfg BoundsLiterals.tla" "HoldFlushWide.cfg BoundsNumbers.tla" "Admission.cfg Admission.tla" "Pages.cfg Pages.tla" "Pacing.cfg Pacing.tla" "Probe.cfg Probe.tla"; do
+for run in "HoldFlush.cfg Bounds.tla" "HoldFlush.cfg BoundsLiterals.tla" "HoldFlushWide.cfg BoundsNumbers.tla" "Admission.cfg Admission.tla" "Pages.cfg Pages.tla" "Pacing.cfg Pacing.tla" "Probe.cfg Probe.tla" "Scheduler.cfg Scheduler.tla"; do
     tlc -workers 2 -noGenerateSpecTE -lncheck final -metadir ../out/tlc -config $run
 done

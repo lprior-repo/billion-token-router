@@ -1,4 +1,4 @@
-.PHONY: all verify verify-all verify-formal install install-macos bench profile dst mutants fuzz baseline baseline-build bench-scrub scrub-dst history-dst
+.PHONY: all verify verify-all verify-formal soak install install-macos bench profile dst mutants fuzz baseline baseline-build bench-scrub scrub-dst history-dst
 
 all:
 	cargo build --locked --release
@@ -14,7 +14,13 @@ verify-all: verify
 	env -u DST_SEED $(MAKE) dst DST_SEEDS=100000
 	env -u DST_SEED $(MAKE) scrub-dst DST_SEEDS=20000
 	env -u DST_SEED $(MAKE) history-dst DST_SEEDS=8
+	$(MAKE) soak
 	$(MAKE) verify-formal
+
+soak:
+	cargo test --locked --release --test soak -- --include-ignored --test-threads=1
+	cargo test --locked --release --test burst soak:: -- --include-ignored --test-threads=1
+	cargo test --locked --release --test supervisor rolling_upgrade_at_cloud_capacity -- --ignored --exact
 
 dst:
 	DST_SEEDS=$${DST_SEEDS:-100000} cargo test --locked --release -p ai-deals-core --test dst -- --nocapture

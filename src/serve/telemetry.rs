@@ -514,7 +514,57 @@ fn counters(registry: &mut Registry, snapshot: &super::cloud::Snapshot, diag: &D
 fn gauges(registry: &mut Registry, snapshot: &super::cloud::Snapshot, draining: bool) {
     let st = &snapshot.router;
     let rate = &snapshot.rate_limit;
+    let queue = &snapshot.queue;
+    if let Some(delays) = snapshot.dispatch_delay_ms {
+        for (p, value) in [50, 95, 99].into_iter().zip(delays) {
+            registry.register(
+                format!("dispatch_delay_p{p}_ms"),
+                "First dispatch delay over the last 1024 starts",
+                ConstGauge::new(value),
+            );
+        }
+    }
+    for reason in ai_deals_core::core::pressure::REASONS {
+        registry.register(
+            format!("waiting_{reason}"),
+            "Requests by primary waiting reason",
+            ConstGauge::new(queue.reasons.get(reason).copied().unwrap_or_default() as u64),
+        );
+    }
+    for (name, value) in [
+        ("waiting_age_p50_ms", queue.p50_ms),
+        ("waiting_age_p95_ms", queue.p95_ms),
+        ("waiting_age_p99_ms", queue.p99_ms),
+        ("waiting_oldest_ms", queue.oldest_ms),
+        ("waiting_oldest_ready_ms", queue.oldest_ready_ms),
+    ] {
+        registry.register(
+            name,
+            "Current queue age in milliseconds",
+            ConstGauge::new(value),
+        );
+    }
+    registry.register(
+        "incoming_per_second",
+        "Arrivals over ten complete seconds",
+        ConstGauge::new(snapshot.incoming_per_second),
+    );
+    registry.register(
+        "completed_per_second",
+        "Successful replies over ten complete seconds",
+        ConstGauge::new(snapshot.completed_per_second),
+    );
     for (name, help, value) in [
+        (
+            "pending_grants",
+            "Cloud slots reserved before dispatch",
+            queue.pending_grants,
+        ),
+        (
+            "eligible_idle_slots",
+            "Free cloud slots with ready work",
+            queue.eligible_idle_slots,
+        ),
         ("waiting", "Requests in the fair queue", st.waiting),
         ("waiting_roots", "Roots in the fair queue", st.waiting_roots),
         ("inflight", "Active and queued requests", st.inflight),
@@ -621,6 +671,8 @@ mod tests {
         )?;
         let mut snapshot = hub.snapshot(hub.at());
         snapshot.queue_grant_gated = true;
+        snapshot.dispatch_delay_ms = Some([4, 9, 12]);
+        snapshot.queue.reasons.insert("supply_probe".to_owned(), 19);
         snapshot.cloud_at_capacity = true;
         let mut registry = Registry::with_prefix("ai_deals");
         gauges(&mut registry, &snapshot, hub.drain.is_draining());
@@ -628,6 +680,9 @@ mod tests {
         let mut text = String::new();
         encode(&mut text, &registry).expect("queue pressure metrics should encode");
         assert!(text.contains("ai_deals_queue_grant_gated 1"));
+        assert!(text.contains("ai_deals_waiting_supply_probe 19"));
+        assert!(text.contains("ai_deals_dispatch_delay_p99_ms 12"));
+        assert!(text.contains("ai_deals_waiting_venue_pacing 0"));
         assert!(text.contains("ai_deals_cloud_at_capacity 1"));
         assert_eq!(
             text.matches("# TYPE ai_deals_queue_grant_gated gauge")

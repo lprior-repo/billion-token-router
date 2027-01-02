@@ -524,6 +524,9 @@ pub async fn history(kind: &str) -> Result<()> {
 #[serde(default)]
 struct Rates {
     starts_per_second: f64,
+    request_limits: u64,
+    token_limits: u64,
+    concurrency_limits: u64,
     responses_429: u64,
     cooldown_ms: u64,
     recovering: bool,
@@ -538,6 +541,7 @@ struct Ledger {
     local: u64,
     failovers: u64,
     rejected: u64,
+    overcharges: u64,
     spend: u64,
 }
 
@@ -581,6 +585,10 @@ struct Status {
     rate_limit: Rates,
     #[serde(default)]
     venue_rate_limits: BTreeMap<String, Rates>,
+    queue: Option<ai_deals_core::core::pressure::Pressure>,
+    dispatch_delay_ms: Option<[u64; 3]>,
+    incoming_per_second: Option<f64>,
+    completed_per_second: Option<f64>,
     durable: Durable,
 }
 
@@ -597,6 +605,13 @@ fn render_rates(out: &mut String, label: &str, rates: &Rates) {
         "Rates {label}: {:.2} starts/s · {} · HTTP 429 {} · cooldowns {} · {}ms remaining",
         rates.starts_per_second, state, rates.responses_429, rates.cooldowns, rates.cooldown_ms
     );
+    if rates.request_limits != 0 || rates.token_limits != 0 || rates.concurrency_limits != 0 {
+        let _ = writeln!(
+            out,
+            "Explicit limits {label}: requests {} · tokens {} · concurrency {}",
+            rates.request_limits, rates.token_limits, rates.concurrency_limits
+        );
+    }
 }
 
 fn render_doctor(status: &Status, health: &Health) -> String {
@@ -623,6 +638,45 @@ fn render_doctor(status: &Status, health: &Health) -> String {
         status.cloud_limit,
         status.inflight
     );
+    if let (Some(incoming), Some(completed)) =
+        (status.incoming_per_second, status.completed_per_second)
+    {
+        let _ = writeln!(
+            out,
+            "Throughput (10s): {incoming:.1} incoming/s · {completed:.1} completed/s · {} overcharges total",
+            ledger.overcharges
+        );
+    }
+    if let Some([p50, p95, p99]) = status.dispatch_delay_ms {
+        let _ = writeln!(
+            out,
+            "First dispatch: p50 {p50}ms · p95 {p95}ms · p99 {p99}ms"
+        );
+    }
+    if let Some(q) = &status.queue {
+        let _ = writeln!(
+            out,
+            "Queue age: p50 {}ms · p95 {}ms · p99 {}ms · oldest {}ms",
+            q.p50_ms, q.p95_ms, q.p99_ms, q.oldest_ms
+        );
+        let _ = writeln!(
+            out,
+            "Capacity: {} pending grants · {} eligible idle slots · oldest ready request {}ms",
+            q.pending_grants, q.eligible_idle_slots, q.oldest_ready_ms
+        );
+        let mut accounted = 0usize;
+        for reason in ai_deals_core::core::pressure::REASONS {
+            if let Some(&count) = q.reasons.get(reason) {
+                accounted = accounted.saturating_add(count);
+                let _ = writeln!(out, "Waiting {reason}: {count}");
+            }
+        }
+        let _ = writeln!(
+            out,
+            "Unaccounted waiting: {}",
+            status.waiting.abs_diff(accounted)
+        );
+    }
     render_rates(&mut out, "overall", &status.rate_limit);
     for (venue, rates) in &status.venue_rate_limits {
         render_rates(&mut out, venue, rates);
@@ -1429,6 +1483,10 @@ mod tests {
             "policy_revision": 3,
             "draining": false,
             "waiting": 2,
+            "queue": {"reasons":{"venue_pacing":1,"supply_probe":1},"pending_grants":0,"p50_ms":7,"p95_ms":44,"p99_ms":44,"oldest_ms":44,"oldest_ready_ms":0,"eligible_idle_slots":0},
+            "dispatch_delay_ms": [1,5,7],
+            "incoming_per_second": 5.3,
+            "completed_per_second": 5.1,
             "cloud_busy": 1,
             "cloud_limit": 8,
             "inflight": 3,
@@ -1449,6 +1507,10 @@ mod tests {
         assert!(out.contains(
             "Summary: arrived 9 · cloud 4 · local 2 · failovers 1 · rejected 1 · spend 25µ$"
         ));
+        assert!(out.contains("First dispatch: p50 1ms · p95 5ms · p99 7ms"));
+        assert!(out.contains("Waiting supply_probe: 1"));
+        assert!(out.contains("Unaccounted waiting: 0"));
+        assert!(out.contains("5.3 incoming/s · 5.1 completed/s"));
         assert!(out.find("Rates surplus").unwrap() < out.find("Rates unused_market").unwrap());
         assert!(out.contains("Rates unused_market: 5.00 starts/s · paused · HTTP 429 2"));
         assert!(out.contains("Durable: ready · attempts 4 · completed 3 · failed 1 (unknown 0)"));

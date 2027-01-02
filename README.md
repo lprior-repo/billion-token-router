@@ -199,6 +199,10 @@ a complete audit log. The new report fields do not require a supervisor upgrade
 when the existing supervisor already runs `observations-v1`, because the data is
 generic.
 
+`--doctor` and `/status.json` distinguish current queue ages from time to first dispatch. A pending grant reserves one cloud slot and blocks only its venue. The other venue can still start eligible work. The default 500 slots bound concurrency, not throughput. See [orchestration](docs/orchestration.md) for pacing and queue reasons.
+
+`make soak` exercises a simulated day with 500 sessions, an outage and full queue, streaming tails, tool continuations, connection reuse and rolling upgrades against fixtures. It sends no paid requests and does not measure market capacity.
+
 ## Operate
 
 ```sh
