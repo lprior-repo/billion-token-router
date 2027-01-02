@@ -1,6 +1,6 @@
 # Diagnostic history verification
 
-Run `make verify-formal` from the repository root for the formal suite. The executable simulations are separate: `make dst`, `make scrub-dst`, and `make history-dst`. All are local, with no inference requests.
+Run `verify/check.sh history` from the repository root for the history-specific Flux, Verus, TLC and Kani checks. `make verify-formal` also runs the older scrubber and queue checks. The executable simulations are separate: `make dst`, `make scrub-dst`, and `make history-dst`. All are local, with no inference requests.
 
 ## State model
 

@@ -398,8 +398,9 @@ is an exclusive epoch-millisecond cutoff, not a unique pagination cursor:
 rows sharing a timestamp may straddle a page.
 
 Fjall commits grouped records, indexes and byte accounting atomically. Records
-expire on reads at seven days. Bounded cleanup runs on writes and every second
-while idle. Oldest records may be evicted earlier at 224 MiB of trace data or
+expire on reads at seven days measured by the host wall clock. Clock rollback
+can delay expiry until the clock catches up; a forward jump can prune early.
+Bounded cleanup runs on writes and every second while idle. Oldest records may be evicted earlier at 224 MiB of trace data or
 160 MiB of metric data (logical primary keys and values). Indexes, journals,
 tombstones and compaction take extra disk space; expiry is not secure erasure.
 This does not purge the separate accounting ledger, cumulative totals or the
