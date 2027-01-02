@@ -1,4 +1,4 @@
-.PHONY: all verify verify-formal install install-macos bench profile dst mutants fuzz baseline baseline-build bench-scrub scrub-dst history-dst
+.PHONY: all verify verify-all verify-formal install install-macos bench profile dst mutants fuzz baseline baseline-build bench-scrub scrub-dst history-dst
 
 all:
 	cargo build --locked --release
@@ -8,6 +8,13 @@ verify:
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 	cargo test --locked --workspace --release
 	! cargo tree --locked -p ai-deals-core -e normal --prefix none | grep -qE '^(tokio|reqwest|hyper|mio|socket2|axum|ureq) '
+
+verify-all: override MAKEOVERRIDES =
+verify-all: verify
+	env -u DST_SEED $(MAKE) dst DST_SEEDS=100000
+	env -u DST_SEED $(MAKE) scrub-dst DST_SEEDS=20000
+	env -u DST_SEED $(MAKE) history-dst DST_SEEDS=8
+	$(MAKE) verify-formal
 
 dst:
 	DST_SEEDS=$${DST_SEEDS:-100000} cargo test --locked --release -p ai-deals-core --test dst -- --nocapture

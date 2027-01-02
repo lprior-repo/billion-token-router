@@ -14,6 +14,9 @@ pub const MAX_BODY: usize = 64 * 1024 * 1024;
 pub const PRECOMMIT_LIMIT: usize = 256 * 1024;
 pub const TAIL: usize = 16 * 1024;
 const MAX_FIELDS: usize = 256;
+const TEMPLATE_UNITS: usize = 96;
+const MESSAGE_UNITS: usize = 12;
+const TOOL_UNITS: usize = 24;
 
 const CONTROLS: [&str; 18] = [
     "ai_deals_root",
@@ -71,6 +74,15 @@ enum Raw<'a> {
     Borrowed(&'a str),
     Shared(&'a str, Bytes),
     Mended(Bytes),
+}
+
+impl Raw<'_> {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Borrowed(raw) | Self::Shared(raw, _) => Some(raw),
+            Self::Mended(bytes) => std::str::from_utf8(bytes).ok(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -262,6 +274,33 @@ impl<'a> Body<'a> {
 
     pub fn shared_len(&self) -> usize {
         self.shared_len
+    }
+
+    pub fn estimate_context(&self, len: usize) -> Tokens {
+        let units = self.shared.iter().try_fold(0usize, |total, field| {
+            let raw = field.raw.as_str()?;
+            let mut units = plain_units(field.key.as_ref())
+                .saturating_add(3)
+                .saturating_add(json_units(raw)?);
+            if field.key == "messages" {
+                let messages = array_len(raw)?;
+                units = units
+                    .saturating_add(TEMPLATE_UNITS)
+                    .saturating_add(messages.saturating_mul(MESSAGE_UNITS));
+            }
+            if field.key == "tools" && raw.trim() != "null" && array_len(raw)? > 0 {
+                units = units.saturating_add(TOOL_UNITS);
+            }
+            Some(total.saturating_add(units))
+        });
+        let units = units.and_then(|units| {
+            if self.kwargs.is_empty() {
+                return Some(units);
+            }
+            let kwargs = std::str::from_utf8(&self.kwargs).ok()?;
+            Some(units.saturating_add(json_units(kwargs)?))
+        });
+        units.map_or_else(|| estimate_context(len), tokens_from_units)
     }
 
     /// Identifies a conversation whose client sends no session id. The messages
@@ -821,6 +860,124 @@ pub fn estimate_context(body_len: usize) -> Tokens {
     Tokens::new(u32::try_from(body_len / 3).unwrap_or(u32::MAX))
 }
 
+fn ascii_units(byte: u8) -> usize {
+    match byte {
+        b'!'..=b'/' | b':'..=b'@' | b'['..=b'`' | b'{'..=b'~' => 2,
+        _ => 1,
+    }
+}
+
+fn unicode_units(c: char) -> usize {
+    if c.is_ascii() {
+        ascii_units(c as u8)
+    } else {
+        3 + 3 * (c.len_utf8() - 2) / 2
+    }
+}
+
+fn plain_units(text: &str) -> usize {
+    text.chars()
+        .fold(0usize, |units, c| units.saturating_add(unicode_units(c)))
+}
+
+fn json_string(bytes: &[u8], mut at: usize) -> Option<(usize, usize)> {
+    if bytes.get(at) != Some(&b'"') {
+        return None;
+    }
+    at += 1;
+    let mut units = 3usize;
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'"' => return Some((at + 1, units)),
+            b'\\' => match *bytes.get(at + 1)? {
+                b'u' => {
+                    let code = hex4(bytes, at)?;
+                    let char_units = if (0xD800..=0xDFFF).contains(&code) {
+                        3
+                    } else {
+                        char::from_u32(u32::from(code)).map_or(3, unicode_units)
+                    };
+                    units = units.saturating_add(char_units);
+                    at = at.checked_add(6)?;
+                }
+                b'"' | b'\\' | b'/' => {
+                    units = units.saturating_add(2);
+                    at += 2;
+                }
+                b'b' | b'f' | b'n' | b'r' | b't' => {
+                    units = units.saturating_add(1);
+                    at += 2;
+                }
+                _ => return None,
+            },
+            0..=0x1f => return None,
+            0x20..=0x7f => {
+                units = units.saturating_add(ascii_units(byte));
+                at += 1;
+            }
+            _ => {
+                let width = match byte {
+                    0xc2..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    0xf0..=0xf4 => 4,
+                    _ => return None,
+                };
+                let end = at.checked_add(width)?;
+                let text = std::str::from_utf8(bytes.get(at..end)?).ok()?;
+                let c = text.chars().next()?;
+                units = units.saturating_add(unicode_units(c));
+                at = end;
+            }
+        }
+    }
+    None
+}
+
+fn json_units(json: &str) -> Option<usize> {
+    let bytes = json.as_bytes();
+    let mut at = 0usize;
+    let mut units = 0usize;
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'"' => {
+                let (next, string_units) = json_string(bytes, at)?;
+                units = units.saturating_add(string_units);
+                at = next;
+            }
+            b' ' | b'\t' | b'\r' | b'\n' => at += 1,
+            b'{' | b'}' | b'[' | b']' | b',' | b':' => {
+                units = units.saturating_add(3);
+                at += 1;
+            }
+            b'-' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => {
+                let start = at;
+                at += 1;
+                while matches!(
+                    bytes.get(at),
+                    Some(b'-' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'.')
+                ) {
+                    at += 1;
+                }
+                units = units.saturating_add((at - start).max(3));
+            }
+            _ => return None,
+        }
+    }
+    Some(units)
+}
+
+fn array_len(raw: &str) -> Option<usize> {
+    sonic_rs::to_array_iter(raw).try_fold(0usize, |len, item| {
+        item.ok()?;
+        Some(len.saturating_add(1))
+    })
+}
+
+fn tokens_from_units(units: usize) -> Tokens {
+    let tokens = units / 3 + usize::from(units % 3 != 0);
+    u32::try_from(tokens).map_or(Tokens::new(u32::MAX), Tokens::new)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1103,6 +1260,52 @@ mod tests {
         assert_eq!(estimate_context(0).get(), 0);
         assert_eq!(estimate_context(299).get(), 99);
         assert_eq!(estimate_context(usize::MAX).get(), u32::MAX);
+    }
+
+    #[test]
+    fn body_context_decodes_escapes_and_ignores_stripped_controls() {
+        let plain = br#"{"messages":[{"role":"user","content":"abcd"}]}"#;
+        let escaped = br#"{"model":"local","provider":"ignored","reasoning_effort":"high","messages":[{"role":"user","content":"\u0061\u0062\u0063\u0064"}]}"#;
+        let plain = Body::parse(plain).unwrap();
+        let escaped_body = Body::parse(escaped).unwrap();
+        assert_eq!(
+            plain.estimate_context(0),
+            escaped_body.estimate_context(escaped.len())
+        );
+    }
+
+    #[test]
+    fn body_context_conservatively_accounts_for_unicode_tools_and_templates() {
+        for raw in [
+            serde_json::to_vec(&serde_json::json!({
+                "messages": [{"role": "user", "content": "你好，世界🌍"}]
+            }))
+            .unwrap(),
+            serde_json::to_vec(&serde_json::json!({
+                "messages": [],
+                "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+            }))
+            .unwrap(),
+            br#"{"messages":[{"role":"user","content":""},{"role":"assistant","content":""}],"chat_template_kwargs":{"keep":1}}"#.to_vec(),
+        ] {
+            let body = Body::parse(&raw).unwrap();
+            assert!(
+                body.estimate_context(raw.len()).get() > estimate_context(raw.len()).get(),
+                "{}",
+                String::from_utf8_lossy(&raw)
+            );
+        }
+    }
+
+    #[test]
+    fn body_context_uses_the_raw_length_when_accounting_is_unknown() {
+        let mut body = Body::parse(b"{}").unwrap();
+        body.shared.push(Field {
+            key: Cow::Borrowed("messages"),
+            raw: Raw::Mended(Bytes::from_static(b"\xff")),
+        });
+        assert_eq!(body.estimate_context(300), estimate_context(300));
+        assert_eq!(Body::parse(b"{}").unwrap().estimate_context(0).get(), 0);
     }
 
     #[test]

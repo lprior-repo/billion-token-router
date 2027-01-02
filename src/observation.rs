@@ -60,6 +60,11 @@ enum Request {
         limit: usize,
         before_ms: u64,
     },
+    Page {
+        metrics: bool,
+        limit: usize,
+        cursor: Option<String>,
+    },
     Health,
 }
 
@@ -69,6 +74,7 @@ enum Response {
     Done,
     Get(Option<Value>),
     Recent(Vec<Value>),
+    Page(Vec<Value>, Option<String>),
     Health { bytes: u64 },
     Error(String),
 }
@@ -162,6 +168,15 @@ fn process(store: &mut Store, request: Request) -> Response {
             .and_then(|()| now())
             .and_then(|at_ms| store.before(metrics, limit, at_ms, before_ms))
             .map(Response::Recent)
+            .unwrap_or_else(error_response),
+        Request::Page {
+            metrics,
+            limit,
+            cursor,
+        } => validate_limit(limit)
+            .and_then(|()| now())
+            .and_then(|at_ms| store.page(metrics, limit, at_ms, cursor.as_deref()))
+            .map(|(values, cursor)| Response::Page(values, cursor))
             .unwrap_or_else(error_response),
         Request::Health => Response::Health {
             bytes: store.bytes(),

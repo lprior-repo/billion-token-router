@@ -82,6 +82,27 @@ impl Client {
         .await
     }
 
+    pub(crate) async fn page(
+        &self,
+        metrics: bool,
+        limit: usize,
+        cursor: Option<String>,
+    ) -> Result<(Vec<Value>, Option<String>)> {
+        validate_limit(limit)?;
+        match self
+            .request(Request::Page {
+                metrics,
+                limit,
+                cursor,
+            })
+            .await?
+        {
+            Response::Page(values, cursor) => Ok((values, cursor)),
+            Response::Error(error) => bail!(error),
+            _ => bail!("observation broker returned an invalid page response"),
+        }
+    }
+
     pub(crate) async fn health(&self) -> Result<Value> {
         match self.request(Request::Health).await? {
             Response::Health { bytes } => Ok(json!({

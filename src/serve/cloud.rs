@@ -61,10 +61,21 @@ impl Feedback {
         self.refilled = now;
     }
 
+    fn wait_for_tokens(&self, tokens: f64) -> Duration {
+        let refill = Duration::from_secs_f64(((1.0 - tokens) / self.rate).max(0.0));
+        self.wait().max(refill)
+    }
+
     fn permit_wait(&mut self) -> Duration {
         self.refill();
-        let refill = Duration::from_secs_f64(((1.0 - self.tokens) / self.rate).max(0.0));
-        self.wait().max(refill)
+        self.wait_for_tokens(self.tokens)
+    }
+
+    fn pacing_available(&self) -> bool {
+        let now = Instant::now();
+        let tokens =
+            (self.tokens + (now - self.refilled).as_secs_f64() * self.rate).min(self.burst);
+        self.wait_for_tokens(tokens).is_zero()
     }
 }
 
@@ -132,25 +143,34 @@ impl Feedback {
         }
     }
 
-    pub(super) fn committed(&mut self) {
+    pub(super) fn committed(&mut self, backlogged: bool) {
         if !self.remaining().is_zero() {
             return;
         }
         self.backoff = None;
-        if self.rate < self.starts_per_second {
-            self.successes += 1;
-            let probing = self.rate < self.starts_per_second / 10.0;
-            let required = if probing { 60 } else { 10 };
-            if self.successes == required {
-                self.refill();
-                let increment = if probing {
-                    self.starts_per_second / 100.0
-                } else {
-                    self.starts_per_second / 10.0
-                };
-                self.rate = (self.rate + increment).min(self.starts_per_second);
-                self.successes = 0;
-            }
+        let nominal = self.starts_per_second;
+        let expanding = self.rate >= nominal;
+        if expanding && (!backlogged || self.burst > 1.0 || self.rate >= nominal * 5.0) {
+            self.successes = 0;
+            return;
+        }
+        let probing = self.rate < nominal / 10.0;
+        let required = match (expanding, probing, backlogged) {
+            (true, _, _) => 20,
+            (_, true, false) => 60,
+            _ => 10,
+        };
+        self.successes += 1;
+        if self.successes >= required {
+            self.refill();
+            let increment = if probing {
+                nominal / 100.0
+            } else {
+                nominal / 10.0
+            };
+            let ceiling = if expanding { nominal * 5.0 } else { nominal };
+            self.rate = (self.rate + increment).min(ceiling);
+            self.successes = 0;
         }
     }
 
@@ -174,6 +194,11 @@ pub(super) struct Snapshot {
     pub(super) router: ai_deals_core::core::Status,
     pub(super) rate_limit: Metrics,
     venue_rate_limits: std::collections::BTreeMap<&'static str, Metrics>,
+    venue_pacing_available: std::collections::BTreeMap<&'static str, bool>,
+    #[serde(skip)]
+    pub(super) queue_grant_gated: bool,
+    #[serde(skip)]
+    pub(super) cloud_at_capacity: bool,
     draining: bool,
 }
 
@@ -317,6 +342,7 @@ struct VenueLabels {
 fn register_venue_metrics(registry: &mut Registry, snapshot: &Snapshot) {
     let cooldown = Family::<VenueLabels, Gauge<u64, AtomicU64>>::default();
     let starts = Family::<VenueLabels, Gauge<f64, AtomicU64>>::default();
+    let available = Family::<VenueLabels, Gauge<u64, AtomicU64>>::default();
     let responses = Family::<VenueLabels, Counter>::default();
     let cooldowns = Family::<VenueLabels, Counter>::default();
     registry.register(
@@ -329,12 +355,24 @@ fn register_venue_metrics(registry: &mut Registry, snapshot: &Snapshot) {
         "Current venue start rate limit",
         starts.clone(),
     );
+    registry.register(
+        "venue_pacing_available",
+        "Whether the venue may start now without waiting",
+        available.clone(),
+    );
     registry.register("venue_429", "Venue rate limit responses", responses.clone());
     registry.register("venue_cooldowns", "Venue cooldowns", cooldowns.clone());
     for (venue, metrics) in &snapshot.venue_rate_limits {
         let labels = VenueLabels { venue };
         cooldown.get_or_create(&labels).set(metrics.cooldown_ms);
         starts.get_or_create(&labels).set(metrics.starts_per_second);
+        available.get_or_create(&labels).set(u64::from(
+            snapshot
+                .venue_pacing_available
+                .get(venue)
+                .copied()
+                .unwrap_or(false),
+        ));
         responses
             .get_or_create(&labels)
             .inc_by(metrics.responses_429);
@@ -444,8 +482,16 @@ impl<U> Hub<U> {
     pub(super) fn snapshot(&self, at: ai_deals_core::domain::Millis) -> Snapshot {
         self.with(|l| {
             let rates = l.feedback.each_ref().map(Feedback::metrics);
+            let available = l.feedback.each_ref().map(Feedback::pacing_available);
+            let router = l.core.status(at);
             Snapshot {
-                router: l.core.status(at),
+                queue_grant_gated: l.core.needs_permit(),
+                cloud_at_capacity: router.cloud_busy >= router.cloud_limit,
+                venue_pacing_available: Venue::ALL
+                    .into_iter()
+                    .map(|venue| (venue.as_str(), available[venue.index()]))
+                    .collect(),
+                router,
                 venue_rate_limits: Venue::ALL
                     .into_iter()
                     .map(|venue| (venue.as_str(), rates[venue.index()]))
@@ -540,6 +586,44 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
+    async fn observing_pacing_availability_does_not_refill_tokens() {
+        let mut feedback = Feedback::new(&crate::serve::Limits::default());
+        feedback.tokens = 0.0;
+        feedback.refilled = Instant::now();
+        let refilled = feedback.refilled;
+        assert!(!feedback.pacing_available());
+        assert_eq!((feedback.tokens, feedback.refilled), (0.0, refilled));
+        tokio::time::advance(Duration::from_millis(25)).await;
+        assert!(!feedback.pacing_available());
+        assert_eq!((feedback.tokens, feedback.refilled), (0.0, refilled));
+        tokio::time::advance(Duration::from_millis(26)).await;
+        assert!(feedback.pacing_available());
+        assert_eq!((feedback.tokens, feedback.refilled), (0.0, refilled));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_snapshot_has_bounded_available_pacing_and_no_queue_pressure() -> anyhow::Result<()>
+    {
+        let http = reqwest::Client::new();
+        let hub = crate::serve::new_hub_limited(
+            http.clone(),
+            crate::serve::ReqwestUpstream(http),
+            true,
+            crate::serve::Limits::default(),
+        )?;
+        let snapshot = hub.snapshot(hub.at());
+        assert!(!snapshot.queue_grant_gated);
+        assert!(!snapshot.cloud_at_capacity);
+        assert_eq!(snapshot.venue_pacing_available.len(), Venue::ALL.len());
+        assert!(
+            Venue::ALL
+                .into_iter()
+                .all(|venue| snapshot.venue_pacing_available[venue.as_str()])
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn clustered_limits_extend_the_pause_once_then_successes_restore_capacity()
     -> anyhow::Result<()> {
         let mut f = Feedback::new(&crate::serve::Limits::default());
@@ -547,7 +631,7 @@ mod tests {
         assert!(f.remaining() >= Duration::from_secs(2));
         for _ in 0..199 {
             f.limited(None, 429);
-            f.committed();
+            f.committed(false);
         }
         f.limited(Some(Duration::from_secs(12)), 503);
         let metrics = f.metrics();
@@ -558,7 +642,7 @@ mod tests {
         tokio::time::advance(f.remaining()).await;
         assert!(f.metrics().recovering);
         for _ in 0..50 {
-            f.committed();
+            f.committed(false);
         }
         let metrics = f.metrics();
         assert_eq!(metrics.starts_per_second, 20.0);
@@ -598,15 +682,43 @@ mod tests {
         }
         assert_eq!(f.metrics().starts_per_second, 1.0);
         for _ in 0..59 {
-            f.committed();
+            f.committed(false);
         }
         assert_eq!(f.metrics().starts_per_second, 1.0);
-        f.committed();
+        f.committed(false);
         assert!((f.metrics().starts_per_second - 1.2).abs() < f64::EPSILON);
         for _ in 0..10 {
-            f.committed();
+            f.committed(false);
         }
         assert!((f.metrics().starts_per_second - 1.2).abs() < f64::EPSILON);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backlog_probes_without_bypassing_cooldown_or_limits() {
+        let mut f = Feedback::new(&crate::serve::Limits::default());
+        for _ in 0..5 {
+            f.limited(Some(Duration::from_secs(1)), 429);
+            tokio::time::advance(f.remaining()).await;
+        }
+        for _ in 0..10 {
+            f.committed(true);
+        }
+        assert_eq!(f.rate, 1.2);
+        for _ in 0..2000 {
+            f.committed(true);
+        }
+        assert_eq!(f.rate, 100.0);
+        f.limited(Some(Duration::from_secs(10)), 429);
+        for _ in 0..100 {
+            f.committed(true);
+        }
+        assert_eq!(f.rate, 50.0);
+        assert!(f.remaining() >= Duration::from_secs(10));
+        tokio::time::advance(f.remaining()).await;
+        for _ in 0..100 {
+            f.committed(false);
+        }
+        assert_eq!(f.rate, 50.0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -650,7 +762,7 @@ mod tests {
         tokio::time::advance(remaining).await;
         hub.with(|l| {
             for _ in 0..50 {
-                l.feedback[Venue::Surplus.index()].committed();
+                l.feedback[Venue::Surplus.index()].committed(false);
             }
         });
         assert_eq!(rates(), [20.0, 1.0]);
@@ -667,7 +779,7 @@ mod tests {
             assert!(f.remaining() <= Duration::from_secs(base * 2));
             tokio::time::advance(f.remaining()).await;
         }
-        f.committed();
+        f.committed(false);
         f.limited(Some(Duration::ZERO), 429);
         assert!((Duration::from_secs(1)..=Duration::from_secs(2)).contains(&f.remaining()));
         Ok(())

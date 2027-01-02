@@ -142,7 +142,7 @@ Add a profile. The command reads your market key from stdin:
 
 ```sh
 jcode provider add router --base-url http://127.0.0.1:11400/v1 --model auto \
-  --context-window 131072 --auth bearer --api-key-stdin --overwrite
+  --context-window 125952 --auth bearer --api-key-stdin --overwrite
 ```
 
 Then start `jcode --provider-profile router`, or pick the model `router:auto`. jcode refuses to spawn a swarm worker once 32 are active. To run more, raise the limit in `~/.jcode/config.toml`:
@@ -151,6 +151,53 @@ Then start `jcode --provider-profile router`, or pick the model `router:auto`. j
 [agents]
 swarm_max_concurrent_agents = 100
 ```
+
+The router's effective admission maximum is 125,952 tokens. This is not a
+verified safe jcode threshold for every release or configuration; use a lower
+static window when needed and compact before the remaining context is
+exhausted. A value of `131072` uses the full upstream window and exceeds that
+router maximum.
+
+### Client identity, context and model limits
+
+Clients can send `x-ai-deals-client` with `omp`, `rig`, `jcode`, or `unknown`.
+They can send `x-ai-deals-role` with `primary`, `subagent`, `side_turn`,
+`compaction`, or `unknown`. Missing or unrecognized values are reported as
+`unknown`. Both headers are advisory diagnostic labels: they do not
+authenticate a client, grant a role, or change routing. Rig's summarizer can
+reject the reasoning option on `ai-deals/auto` before HTTP. The jcode
+125,952-token threshold is not verified.
+
+`/v1/models` advertises `context_window`, `max_input_tokens` and
+`max_output_tokens` with the catalog entries. Use these limits when configuring
+a client instead of assuming that every request has the full upstream window.
+The advertised values do not guarantee seller capacity or an exact token count.
+
+Retained request traces and `--explain` output can include `context_tokens` and
+`context_source` for the count used at admission, `context_estimate` for the
+heuristic estimate, `actual_prompt_tokens` when the upstream reports it,
+`context_limit`, and `remaining_context`. Fields can be absent when no value was
+observed. In particular, the estimate is not an exact tokenizer count and can
+understate actual usage; compact messages rather than relying on an understated
+count.
+
+### Recent diagnostic reports
+
+```sh
+billion-token-router --issues
+billion-token-router --context-report
+billion-token-router --venue-report
+```
+
+`--issues` summarizes current queue pressure, dispatch delays, HTTP 429
+throttles and client/role calibration. `--context-report` summarizes estimate
+versus actual-prompt calibration, field coverage, minimum remaining context and
+context refusals. `--venue-report` summarizes per-venue attempts, outcomes,
+throttles, mean attempt time and current pacing. Each command uses only the
+newest retained request-history page, so these are bounded recent samples, not
+a complete audit log. The new report fields do not require a supervisor upgrade
+when the existing supervisor already runs `observations-v1`, because the data is
+generic.
 
 ## Operate
 

@@ -154,12 +154,14 @@ pub struct Context {
     pub source: ContextSource,
 }
 
-pub fn context(headers: &HeaderMap, len: usize) -> Context {
+pub use ai_deals_core::core::CONTEXT_LIMIT;
+
+fn selected_context(headers: &HeaderMap, estimate: Tokens) -> Context {
     header_str(headers, "x-ai-deals-context")
         .and_then(|v| v.trim().parse::<u32>().ok())
-        .map_or_else(
-            || Context {
-                tokens: estimate_context(len),
+        .map_or(
+            Context {
+                tokens: estimate,
                 source: ContextSource::Estimate,
             },
             |tokens| Context {
@@ -169,8 +171,22 @@ pub fn context(headers: &HeaderMap, len: usize) -> Context {
         )
 }
 
+pub fn context(headers: &HeaderMap, len: usize) -> Context {
+    selected_context(headers, estimate_context(len))
+}
+
+pub fn request_context(headers: &HeaderMap, body: &Request<'_>, len: usize) -> (Context, Tokens) {
+    let estimate = body.estimate_context(len);
+    (selected_context(headers, estimate), estimate)
+}
+
 pub fn arrival(id: RequestId, headers: &HeaderMap, body: &Request<'_>, len: usize) -> Arrival {
-    arrival_with_context(id, headers, body, context(headers, len).tokens)
+    arrival_with_context(
+        id,
+        headers,
+        body,
+        request_context(headers, body, len).0.tokens,
+    )
 }
 
 pub fn arrival_with_context(
@@ -264,6 +280,30 @@ impl http_body::Body for SegmentedBody {
             Self::Split { remaining, .. } => *remaining,
         })
     }
+}
+
+#[test]
+fn request_context_uses_the_body_estimate_unless_a_header_selects_a_count() -> anyhow::Result<()> {
+    let raw = br#"{"messages":[{"role":"user","content":"hello"}]}"#;
+    let request = Request::parse(raw)?;
+    let mut headers = HeaderMap::new();
+    let (selected, estimate) = request_context(&headers, &request, raw.len());
+    assert_eq!(selected.tokens, estimate);
+    assert_eq!(selected.source, ContextSource::Estimate);
+    assert_eq!(
+        arrival(RequestId::new(1), &headers, &request, raw.len()).context,
+        estimate
+    );
+    headers.insert("x-ai-deals-context", "42".parse()?);
+    let (selected, estimate) = request_context(&headers, &request, raw.len());
+    assert_eq!(
+        (selected.tokens.get(), selected.source),
+        (42, ContextSource::Header)
+    );
+    assert!(estimate.get() > 0);
+    assert_eq!(context(&headers, raw.len()).tokens, Tokens::new(42));
+    assert_eq!(CONTEXT_LIMIT, 125_952);
+    Ok(())
 }
 
 #[test]
@@ -531,7 +571,7 @@ pub fn refusal(refusal: Refusal, context: Tokens) -> Refused {
                 &format!(
                     "This model's maximum context length is {WINDOW} tokens. Context admission counted {} tokens, which may be estimated. The effective limit is {} tokens after reserving {TEMPLATE_MARGIN} tokens for the template and {MIN_ROOM} tokens for the minimum reply. Compact the messages to reduce the context count.",
                     context.get(),
-                    WINDOW - TEMPLATE_MARGIN - MIN_ROOM
+                    CONTEXT_LIMIT
                 ),
             ),
             retry_after: false,

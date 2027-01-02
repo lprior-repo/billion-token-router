@@ -525,6 +525,16 @@ fn gauges(registry: &mut Registry, snapshot: &super::cloud::Snapshot, draining: 
             st.cloud_limit,
         ),
         (
+            "queue_grant_gated",
+            "Waiting requests with a free cloud slot awaiting a grant",
+            usize::from(snapshot.queue_grant_gated),
+        ),
+        (
+            "cloud_at_capacity",
+            "Whether active cloud slots are at the configured maximum",
+            usize::from(snapshot.cloud_at_capacity),
+        ),
+        (
             "recovering",
             "Cloud rate below target after cooldown",
             usize::from(rate.recovering),
@@ -596,6 +606,50 @@ mod tests {
         assert_eq!(text.matches("ai_deals_dispatch_seconds_count{").count(), 3);
         assert!(text.contains("ai_deals_dispatches_total{venue=\"local\",outcome=\"revoked\"} 1"));
         assert!(text.contains("ai_deals_dispatch_seconds_count{venue=\"local\"} 1"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queue_pressure_metrics_have_fixed_cardinality() -> anyhow::Result<()> {
+        use ai_deals_core::domain::Venue;
+
+        let http = reqwest::Client::new();
+        let hub = super::super::new_hub_limited(
+            http.clone(),
+            super::super::ReqwestUpstream(http),
+            true,
+            super::super::Limits::default(),
+        )?;
+        let mut snapshot = hub.snapshot(hub.at());
+        snapshot.queue_grant_gated = true;
+        snapshot.cloud_at_capacity = true;
+        let mut registry = Registry::with_prefix("ai_deals");
+        gauges(&mut registry, &snapshot, hub.drain.is_draining());
+        super::super::cloud::register_metrics(&mut registry, &hub, &snapshot).await;
+        let mut text = String::new();
+        encode(&mut text, &registry).expect("queue pressure metrics should encode");
+        assert!(text.contains("ai_deals_queue_grant_gated 1"));
+        assert!(text.contains("ai_deals_cloud_at_capacity 1"));
+        assert_eq!(
+            text.matches("# TYPE ai_deals_queue_grant_gated gauge")
+                .count(),
+            1
+        );
+        assert_eq!(
+            text.matches("# TYPE ai_deals_cloud_at_capacity gauge")
+                .count(),
+            1
+        );
+        assert_eq!(
+            text.matches("ai_deals_venue_pacing_available{").count(),
+            Venue::ALL.len()
+        );
+        for venue in Venue::ALL {
+            assert!(text.contains(&format!(
+                "ai_deals_venue_pacing_available{{venue=\"{}\"}} 1",
+                venue.as_str()
+            )));
+        }
+        Ok(())
     }
 
     #[test]

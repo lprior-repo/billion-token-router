@@ -30,3 +30,28 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+#[path = "../../crates/core/src/core/admission.rs"]
+mod admission;
+
+#[cfg(kani)]
+#[kani::proof]
+fn context_and_reply_limits() {
+    let context: u32 = kani::any();
+    let requested: u32 = kani::any();
+    let budget = admission::reply_budget(context, requested);
+    assert_eq!(admission::CONTEXT_LIMIT, 125_952);
+    assert_eq!(
+        admission::remaining_context(context),
+        125_952u32.saturating_sub(context)
+    );
+    assert_eq!(budget.is_some(), context <= 125_952);
+    if let Some(reply) = budget {
+        let room = 126_976 - context;
+        assert_eq!(reply, requested.clamp(1, 16_384).min(room));
+        assert!(context + reply + 4096 <= 131_072);
+    }
+    kani::cover!(context == 125_952 && budget == Some(1024));
+    kani::cover!(context == 125_953 && budget.is_none());
+}

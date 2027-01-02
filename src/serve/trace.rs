@@ -200,6 +200,10 @@ impl AttemptTrace {
 struct RequestTrace {
     worker_pid: u32,
     request_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<&'static str>,
     at_ms: u64,
     policy_revision: u64,
     first_dispatch_delay_ms: Option<u64>,
@@ -220,6 +224,14 @@ struct RequestTrace {
     context_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     context_source: Option<ContextSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_estimate: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remaining_context: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actual_prompt_tokens: Option<u32>,
     cancelled: bool,
     #[serde(skip)]
     response_at_ms: Option<u64>,
@@ -241,6 +253,8 @@ impl RequestTrace {
         Self {
             worker_pid: std::process::id(),
             request_id: id.get(),
+            client: None,
+            role: None,
             at_ms: epoch_ms(),
             policy_revision: crate::policy::current().revision(),
             first_dispatch_delay_ms: None,
@@ -258,6 +272,10 @@ impl RequestTrace {
             refusal: None,
             context_tokens: None,
             context_source: None,
+            context_estimate: None,
+            context_limit: None,
+            remaining_context: None,
+            actual_prompt_tokens: None,
             cancelled: false,
             response_at_ms: None,
             stream_ended_at_ms: None,
@@ -328,6 +346,61 @@ impl Traces {
             request.stream = Some(stream);
             request.unused_incompatible = incompatible;
             request.blocked_venues = blocked_venues;
+        }
+    }
+
+    pub(super) fn context(
+        &self,
+        id: RequestId,
+        headers: &axum::http::HeaderMap,
+        context: crate::plan::Context,
+        estimate: Tokens,
+    ) {
+        let client = headers
+            .get("x-ai-deals-client")
+            .and_then(|value| value.to_str().ok())
+            .map(|value| match value {
+                "omp" => "omp",
+                "rig" => "rig",
+                "jcode" => "jcode",
+                _ => "unknown",
+            })
+            .unwrap_or("unknown");
+        let role = headers
+            .get("x-ai-deals-role")
+            .and_then(|value| value.to_str().ok())
+            .map(|value| match value {
+                "primary" => "primary",
+                "subagent" => "subagent",
+                "side_turn" => "side_turn",
+                "compaction" => "compaction",
+                _ => "unknown",
+            })
+            .unwrap_or("unknown");
+        let estimate = estimate.get();
+        let limit = crate::plan::CONTEXT_LIMIT;
+        let mut requests = self.requests.lock();
+        if let Some(request) = Self::get_or_insert(&mut requests, id, Insertion::Update) {
+            request.client = Some(client);
+            request.role = Some(role);
+            request.context_estimate = Some(estimate);
+            request.context_limit = Some(limit);
+            request.remaining_context =
+                Some(ai_deals_core::core::remaining_context(context.tokens.get()));
+            request.context_tokens = Some(context.tokens.get());
+            request.context_source = Some(context.source);
+        }
+    }
+
+    pub(super) fn usage(&self, id: RequestId, usage: Option<super::Usage>) {
+        let mut requests = self.requests.lock();
+        if let Some(request) = requests.get_mut(&id.get())
+            && let Some(usage) = usage
+        {
+            let prompt = usage.prompt.get();
+            if prompt != 0 {
+                request.actual_prompt_tokens = Some(prompt);
+            }
         }
     }
 
@@ -538,6 +611,45 @@ pub(super) async fn history<U: Upstream>(
     Path(kind): Path<String>,
     RawQuery(query): RawQuery,
 ) -> Response {
+    if matches!(kind.as_str(), "requests" | "metrics")
+        && let Some(query) = query.as_deref()
+        && let Some(cursor) = query.strip_prefix("cursor=")
+    {
+        let metrics = kind == "metrics";
+        let (prefix, len) = if metrics { ("6d", 34) } else { ("74", 42) };
+        let cursor = if cursor == "start" {
+            None
+        } else if cursor.len() == len
+            && cursor.starts_with(prefix)
+            && cursor.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            Some(cursor.to_owned())
+        } else {
+            return no_store(StatusCode::BAD_REQUEST.into_response());
+        };
+        let Some(client) = shell.hub.traces.history.as_ref() else {
+            return no_store(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        };
+        return match client.page(metrics, 100, cursor).await {
+            Ok((values, next)) => {
+                let mut response = no_store(Json(values).into_response());
+                if let Some(next) = next {
+                    match HeaderValue::from_bytes(next.as_bytes()) {
+                        Ok(next) => {
+                            response
+                                .headers_mut()
+                                .insert("x-ai-deals-next-cursor", next);
+                        }
+                        Err(_) => {
+                            return no_store(StatusCode::SERVICE_UNAVAILABLE.into_response());
+                        }
+                    }
+                }
+                response
+            }
+            Err(_) => no_store(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+        };
+    }
     let before = match parse_before(query) {
         Ok(before) => before,
         Err(status) => return no_store(status.into_response()),

@@ -17,6 +17,7 @@ use std::{
 
 const TRACE: u8 = b't';
 const METRICS: u8 = b'm';
+const PRUNE_TIME: &[u8] = b"prune-time";
 const STATE_KEY: &[u8] = b"state";
 const STATE_VERSION: u8 = 1;
 #[cfg(test)]
@@ -40,6 +41,7 @@ pub(super) struct Store {
     metrics_bytes: u64,
     trace_budget: u64,
     metrics_budget: u64,
+    pruned_at: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -86,6 +88,10 @@ impl Store {
         let meta = db
             .keyspace("meta", KeyspaceCreateOptions::default)
             .context("open observation metadata")?;
+        let pruned_at = match meta.get(PRUNE_TIME)? {
+            Some(bytes) => u64::from_be_bytes(bytes.as_ref().try_into()?),
+            None => 0,
+        };
         let mut store = Self {
             db,
             records,
@@ -96,6 +102,7 @@ impl Store {
             metrics_bytes: 0,
             trace_budget: TRACE_BUDGET,
             metrics_budget: METRICS_BUDGET,
+            pruned_at,
         };
         let state = store.read_state()?;
         store.apply(state);
@@ -104,7 +111,7 @@ impl Store {
 
     pub(super) fn put(&mut self, records: Vec<Record>, now: u64) -> Result<()> {
         self.prune(now)?;
-        let (pending, next_sequence) = self.prepare(records, now)?;
+        let (pending, next_sequence) = self.prepare(records, now.max(self.pruned_at))?;
         if pending.is_empty() {
             return Ok(());
         }
@@ -124,6 +131,7 @@ impl Store {
     }
 
     pub(super) fn prune(&mut self, now: u64) -> Result<()> {
+        let now = now.max(self.pruned_at);
         let mut state = State {
             next_sequence: self.next_sequence,
             trace_bytes: self.trace_bytes,
@@ -136,7 +144,9 @@ impl Store {
             return Ok(());
         }
         self.stage_state(&mut batch, state);
+        batch.insert(&self.meta, PRUNE_TIME, now.to_be_bytes());
         batch.commit().context("prune observation records")?;
+        self.pruned_at = now;
         self.apply(state);
         Ok(())
     }
@@ -147,7 +157,7 @@ impl Store {
             return Ok(None);
         };
         let header = decode_header(&key, &value)?;
-        if expired(header.at_ms, now) {
+        if expired(header.at_ms, now.max(self.pruned_at)) {
             return Ok(None);
         }
         decode_data(&value).map(Some)
@@ -155,6 +165,44 @@ impl Store {
 
     pub(super) fn recent(&self, metrics: bool, limit: usize, now: u64) -> Result<Vec<Value>> {
         self.before(metrics, limit, now, u64::MAX)
+    }
+
+    pub(super) fn page(
+        &self,
+        metrics: bool,
+        limit: usize,
+        now: u64,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Value>, Option<String>)> {
+        let limit = limit.min(MAX_READ_SCAN);
+        let snapshot = self.db.snapshot();
+        let kind = if metrics { METRICS } else { TRACE };
+        let (start, _) = time_range(kind, u64::MAX);
+        let end = if let Some(cursor) = cursor {
+            let expected_len = if metrics { 34 } else { 42 };
+            ensure!(
+                cursor.len() == expected_len && cursor.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "invalid observation cursor"
+            );
+            let mut key = Vec::with_capacity(cursor.len() / 2);
+            for pair in cursor.as_bytes().as_chunks::<2>().0 {
+                let digits = std::str::from_utf8(pair).context("invalid observation cursor")?;
+                key.push(u8::from_str_radix(digits, 16).context("invalid observation cursor")?);
+            }
+            decode_candidate(&key, metrics).context("invalid observation cursor")?;
+            key
+        } else {
+            vec![kind + 1]
+        };
+        if limit == 0 {
+            return Ok((Vec::new(), None));
+        }
+        let iter = if metrics {
+            snapshot.range(&self.records, start..end)
+        } else {
+            snapshot.range(&self.indexes, start..end)
+        };
+        self.collect_recent(iter, &snapshot, metrics, limit, now)
     }
 
     pub(super) fn before(
@@ -176,6 +224,7 @@ impl Store {
             snapshot.range(&self.indexes, start..end)
         };
         self.collect_recent(iter, &snapshot, metrics, limit, now)
+            .map(|(values, _)| values)
     }
 
     pub(super) fn bytes(&self) -> u64 {
@@ -436,8 +485,9 @@ impl Store {
         metrics: bool,
         limit: usize,
         now: u64,
-    ) -> Result<Vec<Value>> {
+    ) -> Result<(Vec<Value>, Option<String>)> {
         let mut values = Vec::new();
+        let mut last_key = None;
         let mut read_bytes = 0_usize;
         for item in iter.rev().take(MAX_READ_SCAN) {
             if values.len() >= limit {
@@ -445,7 +495,7 @@ impl Store {
             }
             let key = item.key().context("read recent observation key")?;
             let candidate = decode_candidate(&key, metrics)?;
-            if expired(candidate.at_ms, now) {
+            if expired(candidate.at_ms, now.max(self.pruned_at)) {
                 break;
             }
             let value = snapshot
@@ -465,8 +515,10 @@ impl Store {
             }
             values.push(decode_data(&value)?);
             read_bytes += header.data_len;
+            last_key = Some(key.to_vec());
         }
-        Ok(values)
+        let cursor = last_key.map(|key| key.iter().map(|byte| format!("{byte:02x}")).collect());
+        Ok((values, cursor))
     }
 
     fn oldest(&self, metrics: bool) -> fjall::Iter {
@@ -623,7 +675,13 @@ fn decode_state(value: &[u8]) -> Result<State> {
 }
 
 fn should_replace(key: &[u8], old: &[u8], new: &[u8]) -> Result<bool> {
-    let terminal = |data: Value| data["stream_completed"].is_boolean() || data["cancelled"] == true;
+    let terminal = |data: Value| {
+        let response_status = data["response_status"].as_u64();
+        data["cancelled"] == true
+            || response_status.is_some_and(|status| !(200..300).contains(&status))
+            || (response_status.is_some() && data["stream"] != true)
+            || data["stream_completed"].is_boolean()
+    };
     Ok(supersedes(
         decode_header(key, old)?.at_ms,
         terminal(decode_data(old)?),
@@ -677,6 +735,88 @@ mod tests {
 
     fn metrics(at_ms: u64, value: Value) -> Record {
         Record::Metrics { at_ms, data: value }
+    }
+
+    #[test]
+    fn pruned_terminal_cannot_reappear_pending_after_clock_rollback() -> Result<()> {
+        let dir = TestDir::new()?;
+        let mut store = Store::open(&dir.0)?;
+        store.put(
+            vec![trace(7, 1, NOW, json!({"stream_completed":false}))],
+            NOW,
+        )?;
+        let expiry = NOW + RETENTION_MS;
+        store.prune(expiry)?;
+        drop(store);
+        let mut store = Store::open(&dir.0)?;
+        store.put(
+            vec![trace(7, 1, NOW, json!({"stream_completed":null}))],
+            expiry - 1,
+        )?;
+        assert!(store.get(7, 1, expiry - 1)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn page_paginates_same_timestamp_metrics_and_traces() -> Result<()> {
+        let dir = TestDir::new()?;
+        let mut store = Store::open(&dir.0)?;
+        store.put(
+            vec![
+                metrics(NOW, json!({"sequence": 1})),
+                metrics(NOW, json!({"sequence": 2})),
+                metrics(NOW, json!({"sequence": 3})),
+                trace(7, 1, NOW, json!({"sequence": 1})),
+                trace(7, 2, NOW, json!({"sequence": 2})),
+                trace(7, 3, NOW, json!({"sequence": 3})),
+            ],
+            NOW,
+        )?;
+
+        for kind in [true, false] {
+            let expected = store.recent(kind, 3, NOW)?;
+            assert_eq!(expected.len(), 3);
+            let mut values = Vec::new();
+            let mut cursor = None;
+            for _ in 0..4 {
+                let (page, next) = store.page(kind, 1, NOW, cursor.as_deref())?;
+                values.extend(page);
+                let Some(next) = next else {
+                    break;
+                };
+                cursor = Some(next);
+            }
+            assert_eq!(values, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn same_admission_terminal_rows_reject_stale_pending() -> Result<()> {
+        let dir = TestDir::new()?;
+        let mut store = Store::open(&dir.0)?;
+        for (id, terminal) in [
+            (1, json!({"response_status":200,"stream":false})),
+            (2, json!({"response_status":500,"stream":true})),
+            (3, json!({"stream_completed":false})),
+        ] {
+            store.put(vec![trace(7, id, NOW, terminal.clone())], NOW)?;
+            store.put(
+                vec![trace(
+                    7,
+                    id,
+                    NOW,
+                    json!({"response_status":null,"stream":true,"pending":true}),
+                )],
+                NOW,
+            )?;
+            assert_eq!(store.get(7, id, NOW)?, Some(terminal));
+
+            let newer = json!({"response_status":null,"stream":true,"newer":id});
+            store.put(vec![trace(7, id, NOW + 1, newer.clone())], NOW + 1)?;
+            assert_eq!(store.get(7, id, NOW + 1)?, Some(newer));
+        }
+        Ok(())
     }
 
     #[test]

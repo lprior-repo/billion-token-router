@@ -24,7 +24,10 @@ use tower::ServiceExt;
 
 const REQUESTS: usize = 200;
 const COOLDOWN: Duration = Duration::from_secs(2);
-const PACE: Duration = Duration::from_millis(50);
+fn fastest_gap(prior_successes: usize) -> Duration {
+    let rate = (20 + 2 * (prior_successes / 20)).min(100);
+    Duration::from_millis(1000_u64.div_ceil(rate as u64))
+}
 const RATE_LIMIT_BODY: &[u8] = br#"{"error":{"message":"rate limited"}}"#;
 const HEALTHY_BODY: &[u8] = br#"{"choices":[{"message":{"content":"healthy"}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"buyer_cost_micro":0}}"#;
 
@@ -236,9 +239,12 @@ fn check_calls(calls: &[Call]) -> Result<()> {
         calls.iter().all(|call| call.model == "model-a"),
         "a shared quota must not eject the best affordable model"
     );
-    for (previous, next) in calls.iter().zip(rest) {
+    for (index, (previous, next)) in calls.iter().zip(rest).enumerate() {
         let gap = next.at.duration_since(previous.at);
-        ensure!(gap >= PACE, "upstream burst gap was only {gap:?}");
+        ensure!(
+            gap >= fastest_gap(index.saturating_sub(51)),
+            "upstream burst gap was only {gap:?}"
+        );
     }
     Ok(())
 }
@@ -463,7 +469,8 @@ async fn five_hundred_queued_clients_probe_failed_supply_before_ramping() -> Res
             ensure!(first.model == "model-a" && rest.len() == 500, "unexpected retry count");
             ensure!(rest.iter().all(|c| c.model == "model-b" && c.at.duration_since(first.at) < Duration::from_secs(30)), "fallback stalled or retried blocked model");
             ensure!(rest.iter().map(|c| &c.request).collect::<std::collections::BTreeSet<_>>().len() == 500, "duplicate delivery");
-            ensure!(calls.windows(2).all(|pair| pair[1].at.duration_since(pair[0].at) >= PACE), "unpaced fallback");
+            ensure!(calls.windows(2).enumerate().all(|(index,pair)| pair[1].at.duration_since(pair[0].at) >= fastest_gap(index.saturating_sub(1))), "unpaced fallback");
+            ensure!(rest.last().context("no fallback")?.at.duration_since(first.at) < Duration::from_secs(20), "backlog never accelerated");
             Ok(())
         } => result,
     }
@@ -504,6 +511,75 @@ async fn simultaneous_cloud_burst_backs_off_globally_and_recovers_without_a_burs
             }
             check_calls(&upstream.0.lock())?;
             diagnostics(&router).await
+        } => result,
+    }
+}
+
+#[derive(Clone)]
+struct HeldCloud {
+    started: Arc<tokio::sync::Semaphore>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+impl Upstream for HeldCloud {
+    async fn send(&self, _: Outbound<'_>) -> Result<Reply, Cause> {
+        self.started.add_permits(1);
+        self.release
+            .acquire()
+            .await
+            .map_err(|_| Cause::Stream)?
+            .forget();
+        Ok(Reply {
+            status: StatusCode::OK,
+            content_type: Some(header::HeaderValue::from_static("application/json")),
+            seller: None,
+            truncated: None,
+            request_id: None,
+            stream: stream::iter([Ok(Bytes::from_static(HEALTHY_BODY))]).boxed(),
+            retry_after: None,
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn five_hundred_simultaneous_cloud_requests_hold_slots_then_drain() -> Result<()> {
+    let upstream = HeldCloud {
+        started: Arc::new(tokio::sync::Semaphore::new(0)),
+        release: Arc::new(tokio::sync::Semaphore::new(0)),
+    };
+    let at = now();
+    let (router, background, _drain) = app(
+        std::env::temp_dir(),
+        reqwest::Client::new(),
+        upstream.clone(),
+        Tuning {
+            no_local: true,
+            poll: Duration::from_secs(3600),
+            ..Tuning::default()
+        },
+        Some(Heartbeat::new(
+            at,
+            Score::try_from(24.0)?,
+            vec![market("model-a", 50.0, "seller-a", at)?],
+        )),
+    )?;
+    let requests = join_all((0..501).map(|id| upload(&router, id)));
+    tokio::pin!(requests);
+    tokio::select! {
+        () = background => bail!("background stopped"),
+        result = async {
+            tokio::select! {
+                _ = &mut requests => bail!("unexpected early completion"),
+                permit = tokio::time::timeout(Duration::from_secs(30), upstream.started.acquire_many(500)) => permit??.forget(),
+            }
+            let status: Value = serde_json::from_slice(&serve(&router, Request::get("/status.json").body(Body::empty())?,65536).await?)?;
+            ensure!(status["cloud_busy"] == 500 && status["waiting"] == 1 && status["inflight"] == 501, "unexpected admission counts");
+            upstream.release.add_permits(501);
+            for reply in tokio::time::timeout(Duration::from_secs(5), requests).await? { reply?; }
+            ensure!(upstream.started.available_permits() == 1 && upstream.release.available_permits() == 0);
+            let status: Value = serde_json::from_slice(&serve(&router, Request::get("/status.json").body(Body::empty())?,65536).await?)?;
+            ensure!(status["cloud_busy"] == 0 && status["inflight"] == 0 && status["ledger"]["cloud"] == 501);
+            Ok(())
         } => result,
     }
 }
