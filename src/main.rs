@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::print_stderr)]
 mod markets;
+mod workflow;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -11,12 +12,14 @@ use benchmark::slug;
 use billion_token_router::benchmark;
 use billion_token_router::elog;
 use billion_token_router::net::{PAGE_TIMEOUT, SCAN_CONCURRENCY, client, get, load, save};
+use billion_token_router::plan::SCORE_CREDIT;
+use billion_token_router::policy;
 use billion_token_router::scrub;
 use billion_token_router::serve;
 use billion_token_router::{FLOOR, LUNA, SOURCES, TARGETS, beats_local};
 use chrono::{Local, Utc};
 use clap::{ArgGroup, arg};
-use futures_util::{StreamExt, stream};
+use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream};
 use markets::{FEEDS, Price, Quote, SI};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -25,6 +28,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{self, IsTerminal},
+    panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
     sync::Arc,
@@ -73,8 +77,31 @@ struct Scan {
     text: BTreeSet<String>,
     quotes: BTreeMap<String, Quote>,
 }
+
+fn retain_candidates_on_failure(
+    source: &str,
+    text: &mut BTreeSet<String>,
+    cache: &benchmark::Benchmarks,
+) {
+    // Targets have no venue attribution. Requalify the union against current scores.
+    if matches!(source, "surplus" | "unused") {
+        text.extend(cache.targets().iter().cloned());
+    }
+}
+
+fn fetch_feed(
+    http: Client,
+    src: String,
+    url: String,
+) -> BoxFuture<'static, (String, Result<markets::Listings>)> {
+    Box::pin(async move {
+        let result = markets::fetch(&http, &src, &url).await;
+        (src, result)
+    })
+}
+
 impl Scan {
-    async fn collect(&mut self, http: &Client, previous: &Active) {
+    async fn collect(&mut self, http: &Client, previous: &Active, cache: &benchmark::Benchmarks) {
         self.books.extend(HOT.map(String::from));
         self.books.extend(
             previous
@@ -82,8 +109,9 @@ impl Scan {
                 .filter_map(|s| s.strip_prefix("surplus/"))
                 .map(String::from),
         );
+        let http = http.clone();
         let mut feeds = stream::iter(FEEDS)
-            .map(|(src, url)| async move { (src, markets::fetch(http, src, url).await) })
+            .map(move |(src, url)| fetch_feed(http.clone(), src.to_owned(), url.to_owned()))
             .buffered(SCAN_CONCURRENCY);
         while let Some((source, result)) = feeds.next().await {
             match result {
@@ -100,6 +128,7 @@ impl Scan {
                     self.snapshot
                         .errors
                         .push(scrub::line(&format!("{source}: {e:#}")));
+                    retain_candidates_on_failure(&source, &mut self.text, cache);
                     let prefix = format!("{source}/");
                     self.failed
                         .extend(previous.keys().filter(|s| s.starts_with(&prefix)).cloned());
@@ -108,11 +137,16 @@ impl Scan {
         }
     }
     async fn check_books(&mut self, http: &Client, bench: &benchmark::Benchmarks) {
-        let eligible = self.books.iter().filter(|id| bench.qualify(id).is_some());
+        let eligible: Vec<String> = self
+            .books
+            .iter()
+            .filter(|id| bench.qualify(id).is_some())
+            .cloned()
+            .collect();
         let mut results = stream::iter(eligible)
             .map(|id| async move {
                 let result = get(http, &format!("{SI}/{id}")).await.and_then(|page| {
-                    markets::book(id, str::from_utf8(&page)?, Utc::now().timestamp_millis())
+                    markets::book(&id, str::from_utf8(&page)?, Utc::now().timestamp_millis())
                 });
                 (id, result)
             })
@@ -142,7 +176,7 @@ impl Scan {
         updates: Option<&Updates>,
     ) -> Result<(Self, Option<Arc<benchmark::Benchmarks>>)> {
         let mut scan = Scan::default();
-        scan.collect(http, previous).await;
+        scan.collect(http, previous, &cache).await;
         let keys = scan
             .books
             .iter()
@@ -213,7 +247,7 @@ impl Scan {
         if !lines.is_empty() {
             lines.push("Run billion-token-router --status for access details.".into());
             desktop_notify(
-                &format!("AA ≥ {FLOOR} · up to 5¢/M output"),
+                &format!("Artificial Analysis ≥ {FLOOR} · up to 5¢/M output"),
                 &lines.join("\n"),
             )?;
         }
@@ -332,6 +366,7 @@ impl Snapshot {
         for (id, price) in &self.above_limit {
             println!("Over budget: surplus/{id} {price}");
         }
+        println!("{SCORE_CREDIT}");
         for error in &self.errors {
             elog!("Warning: {error}");
         }
@@ -403,11 +438,15 @@ async fn acquire_lock(dir: &Path) -> Result<fs::File> {
     )
 }
 
+async fn reload_policy(dir: &Path) -> Result<()> {
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || policy::reload(&dir)).await?
+}
+
 async fn reload_benchmarks(dir: &Path, updates: &Updates) -> Result<(usize, usize)> {
     let dir = dir.to_owned();
     let scores = tokio::task::spawn_blocking(move || -> Result<benchmark::Benchmarks> {
-        let mut scores: benchmark::Benchmarks = load(&dir, "benchmarks.json")?;
-        benchmark::backfill(&mut scores);
+        let scores: benchmark::Benchmarks = load(&dir, "benchmarks.json")?;
         scores.validate(Utc::now().timestamp_millis())?;
         Ok(scores)
     })
@@ -418,47 +457,135 @@ async fn reload_benchmarks(dir: &Path, updates: &Updates) -> Result<(usize, usiz
     Ok((targets, scored))
 }
 
-async fn refresh_once(http: &Client, dir: &Path) -> Result<()> {
-    let lock = acquire_lock(dir).await?;
-    let surplus_text = match markets::fetch(http, "surplus", SI).await {
-        Ok(list) => list.text,
-        Err(e) => {
-            elog!("Warning: surplus catalog refresh failed: {e:#}");
-            BTreeSet::new()
-        }
-    };
+struct OpenedRefresh {
+    job: workflow::Job,
+    dir: PathBuf,
+    cache: benchmark::Benchmarks,
+    catalog: Option<BTreeSet<String>>,
+    scores: Option<benchmark::Benchmarks>,
+}
+
+async fn open_refresh(dir: &Path) -> Result<OpenedRefresh> {
     let dir = dir.to_owned();
-    let (dir, cache) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let cache: benchmark::Benchmarks = load(&dir, "benchmarks.json")?;
-        Ok((dir, cache))
+    tokio::task::spawn_blocking(move || -> Result<OpenedRefresh> {
+        let job = workflow::Job::open(&dir)?;
+        let catalog = job.catalog()?;
+        let scores = job.scores()?;
+        let cache = load(&dir, "benchmarks.json")?;
+        Ok(OpenedRefresh {
+            job,
+            dir,
+            cache,
+            catalog,
+            scores,
+        })
     })
-    .await??;
+    .await?
+}
+
+async fn refresh_catalog(
+    http: &Client,
+    job: workflow::Job,
+    cache: &benchmark::Benchmarks,
+    checkpoint: Option<BTreeSet<String>>,
+    scores_ready: bool,
+) -> Result<(workflow::Job, BTreeSet<String>)> {
+    if scores_ready {
+        return Ok((job, checkpoint.unwrap_or_default()));
+    }
+    if let Some(text) = checkpoint {
+        return Ok((job, text));
+    }
+    let (surplus, unused) = tokio::join!(
+        markets::fetch(http, "surplus", SI),
+        markets::fetch(http, "unused", markets::UNUSED),
+    );
+    let mut text = BTreeSet::new();
+    for (venue, result) in [("surplus", surplus), ("unused", unused)] {
+        match result {
+            Ok(list) => text.extend(list.text),
+            Err(e) => {
+                retain_candidates_on_failure(venue, &mut text, cache);
+                elog!("Warning: {venue} catalog refresh failed: {e:#}");
+            }
+        }
+    }
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        job.save_catalog(&text)?;
+        Ok((job, text))
+    })
+    .await?
+}
+
+async fn refresh_scores(
+    http: &Client,
+    job: workflow::Job,
+    cache: benchmark::Benchmarks,
+    text: &BTreeSet<String>,
+    checkpoint: Option<benchmark::Benchmarks>,
+) -> Result<(workflow::Job, benchmark::Benchmarks, bool, Vec<String>)> {
+    if let Some(bench) = checkpoint {
+        bench.validate(Utc::now().timestamp_millis())?;
+        return Ok((job, bench, true, Vec::new()));
+    }
     let keys: BTreeSet<String> = [slug(BASELINE_MODEL), slug(LUNA)]
         .into_iter()
         .chain(TARGETS.iter().map(|m| slug(m)))
         .chain(cache.targets().iter().map(|m| slug(m)))
-        .chain(surplus_text.iter().map(|m| slug(m)))
+        .chain(text.iter().map(|m| slug(m)))
         .collect();
     let mut errors = Vec::new();
-    let (bench, changed) =
-        benchmark::lookup(http, cache, keys, &surplus_text, true, &mut errors).await?;
+    let (bench, changed) = benchmark::lookup(http, cache, keys, text, true, &mut errors).await?;
     bench.validate(Utc::now().timestamp_millis())?;
-    let local = bench.local_score()?;
-    let scored = bench.scored_count();
-    let targets = bench.targets().len();
-    tokio::task::spawn_blocking(move || {
-        let _lock = lock;
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        job.save_scores(&bench)?;
+        Ok((job, bench, changed, errors))
+    })
+    .await?
+}
+
+async fn commit_refresh(
+    job: workflow::Job,
+    dir: &Path,
+    bench: benchmark::Benchmarks,
+    changed: bool,
+) -> Result<()> {
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<()> {
         if changed {
             save(&dir, "benchmarks.json", &bench)?;
         }
-        Ok::<(), anyhow::Error>(())
+        let persisted: benchmark::Benchmarks = load(&dir, "benchmarks.json")?;
+        persisted.validate(Utc::now().timestamp_millis())?;
+        ensure!(
+            serde_json::to_value(&persisted)? == serde_json::to_value(&bench)?,
+            "benchmarks.json readback differs from the refreshed scores"
+        );
+        job.finish()
     })
-    .await??;
+    .await?
+}
+
+async fn refresh_once(http: &Client, dir: &Path) -> Result<()> {
+    let OpenedRefresh {
+        job,
+        dir,
+        cache,
+        catalog,
+        scores,
+    } = open_refresh(dir).await?;
+    let scores_ready = scores.is_some();
+    let (job, text) = refresh_catalog(http, job, &cache, catalog, scores_ready).await?;
+    let (job, bench, changed, errors) = refresh_scores(http, job, cache, &text, scores).await?;
+    let local = bench.local_score()?;
+    let scored = bench.scored_count();
+    let targets = bench.targets().len();
+    commit_refresh(job, &dir, bench, changed).await?;
     for warning in errors {
         elog!("Warning: {warning}");
     }
     println!(
-        "Refreshed benchmarks: {scored} scored models, {targets} tracked text targets (local baseline AA {local:.2})"
+        "Refreshed benchmarks: {scored} scored models, {targets} tracked text targets (local baseline AA {local:.2})\n{SCORE_CREDIT}"
     );
     Ok(())
 }
@@ -502,6 +629,59 @@ async fn next_hup(hup: &mut Option<tokio::signal::unix::Signal>) -> Option<()> {
     }
 }
 
+async fn supervised_scan(http: Client, dir: PathBuf, updates: Updates) {
+    let (restarts, mut restart_rx) =
+        tokio::sync::mpsc::channel::<tokio::sync::oneshot::Sender<()>>(1);
+    let supervisor = billion_token_router::actors::supervise("scan", move || {
+        let restarts = restarts.clone();
+        async move {
+            let (done, completion) = tokio::sync::oneshot::channel();
+            if restarts.send(done).await.is_err() {
+                return;
+            }
+            let _ = completion.await;
+        }
+    });
+    let driver = async move {
+        while let Some(mut done) = restart_rx.recv().await {
+            #[cfg(unix)]
+            let hup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+                Ok(hup) => hup,
+                Err(e) => {
+                    elog!("billion-token-router: could not register scan HUP handler: {e}");
+                    let _ = done.send(());
+                    continue;
+                }
+            };
+            let scan = AssertUnwindSafe(scan_loop(
+                http.clone(),
+                dir.clone(),
+                updates.clone(),
+                #[cfg(unix)]
+                hup,
+            ))
+            .catch_unwind();
+            tokio::pin!(scan);
+            let completed = tokio::select! {
+                result = &mut scan => {
+                    if result.is_err() {
+                        elog!("billion-token-router: scan panicked; restarting");
+                    }
+                    true
+                }
+                _ = done.closed() => false,
+            };
+            if completed {
+                let _ = done.send(());
+            }
+        }
+    };
+    tokio::select! {
+        _ = supervisor => {}
+        _ = driver => {}
+    }
+}
+
 async fn scan_loop(
     http: Client,
     dir: PathBuf,
@@ -529,6 +709,9 @@ async fn scan_loop(
                 if sig.is_none() {
                     hup = None;
                     continue;
+                }
+                if let Err(e) = reload_policy(&dir).await {
+                    elog!("billion-token-router: policy reload rejected (keeping current policy): {e:#}");
                 }
                 match reload_benchmarks(&dir, &updates).await {
                     Ok((targets, scored)) => {
@@ -587,10 +770,11 @@ fn cli() -> clap::Command {
     clap::Command::new("billion-token-router")
         .about("Scan live deals (AA ≥ 35, at most $0.05/M output) or run the OMP router")
         .arg(arg!(--serve "Serve the router on 127.0.0.1:11400"))
+        .arg(arg!(--supervise "Supervise the router on 127.0.0.1:11400"))
         .arg(arg!(--"no-local" "Disable GPU fallback and explicit local requests")
-            .requires("serve").conflicts_with_all(client_actions))
+            .requires("service").conflicts_with_all(client_actions))
         .arg(arg!(--"redact-pii" "Also redact emails, phone numbers, IP addresses and card numbers")
-            .requires("serve").conflicts_with_all(client_actions))
+            .requires("service").conflicts_with_all(client_actions))
         .arg(arg!(--route "Show the live routing plan, capacity and spend"))
         .arg(arg!(--metrics "Print live router metrics as JSON (spend in microdollars)"))
         .arg(arg!(--status "Show the last scheduled scan"))
@@ -598,7 +782,8 @@ fn cli() -> clap::Command {
         .arg(arg!(--refresh "Refresh benchmark scores and tracked text-only model list"))
         .arg(arg!(--check <SELECTOR> "Verify live eligibility and OMP registration for PROVIDER/MODEL"))
         .arg(arg!(--"use" <SELECTOR> "Start OMP after checking PROVIDER/MODEL"))
-        .group(ArgGroup::new("action").arg("serve").args(client_actions))
+        .group(ArgGroup::new("service").args(["serve", "supervise"]))
+        .group(ArgGroup::new("action").args(["serve", "supervise"]).args(client_actions))
 }
 
 fn main() -> ExitCode {
@@ -620,36 +805,41 @@ fn run() -> Result<()> {
             .enable_all()
             .build()
     };
+    if args.get_flag("supervise") {
+        return tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(billion_token_router::supervisor::run(
+                serve::ADDR,
+                dir,
+                args.get_flag("no-local"),
+                args.get_flag("redact-pii"),
+            ));
+    }
     if args.get_flag("serve") {
+        policy::reload(&dir)?;
         let redaction = if args.get_flag("redact-pii") {
             scrub::Policy::SecretsAndPii
         } else {
             scrub::Policy::Secrets
         };
-        scrub::init_logs(redaction)?;
-        let mut scores = load(&dir, "benchmarks.json")?;
-        benchmark::backfill(&mut scores);
+        let scores = load(&dir, "benchmarks.json")?;
         let (updates, live) = tokio::sync::watch::channel(Arc::new(scores));
-        let http = client().build()?;
+        let inference = client()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let scanner = client().build()?;
         return tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?
             .block_on(async move {
-                #[cfg(unix)]
-                let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
                 serve::run(
                     serve::ADDR,
                     args.get_flag("no-local"),
                     redaction,
-                    http.clone(),
+                    inference,
                     live,
-                    scan_loop(
-                        http,
-                        dir,
-                        updates,
-                        #[cfg(unix)]
-                        hup,
-                    ),
+                    supervised_scan(scanner, dir, updates),
                 )
                 .await
             });
@@ -672,6 +862,7 @@ fn run() -> Result<()> {
         return Ok(());
     }
     if args.get_flag("refresh") {
+        policy::reload(&dir)?;
         let http = client().timeout(PAGE_TIMEOUT).build()?;
         return runtime()?.block_on(refresh_once(&http, &dir));
     }
@@ -696,15 +887,45 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn partial_catalog_requalifies_previous_and_new_targets() -> Result<()> {
+        let cache: benchmark::Benchmarks = serde_json::from_value(json!({
+            "updated": 0, "scores": {}, "targets": ["prior-model", "weaker-model"]
+        }))?;
+        for source in ["surplus", "unused", "openrouter"] {
+            let mut text = BTreeSet::from(["new-model".to_owned()]);
+            retain_candidates_on_failure(source, &mut text, &cache);
+            let mut current: benchmark::Benchmarks = serde_json::from_value(json!({
+                "updated": 0,
+                "scores": {
+                    "qwen4-35b-a3b": {"name":"Qwen4 35B A3B (Max)","creator":"Alibaba","effort":"Max","score":30},
+                    "prior-model": {"name":"Prior","creator":"Lab","effort":"Max","score":40},
+                    "weaker-model": {"name":"Weaker","creator":"Lab","effort":"Max","score":29},
+                    "new-model": {"name":"New","creator":"Lab","effort":"Max","score":41}
+                }
+            }))?;
+            current.refresh_targets(&text)?;
+            let mut expected = BTreeSet::from(["new-model".to_owned()]);
+            if source != "openrouter" {
+                expected.insert("prior-model".to_owned());
+            }
+            assert_eq!(current.targets(), &expected, "failed source: {source}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn service_policy_cannot_be_mistaken_for_a_scan_or_status_request() {
         for flags in [
             vec!["--no-local"],
             vec!["--redact-pii"],
             vec!["--status", "--redact-pii"],
             vec!["--serve", "--metrics"],
+            vec!["--supervise", "--metrics"],
             vec!["--route", "--no-local"],
             vec!["--refresh", "--no-local"],
             vec!["--refresh", "--serve"],
+            vec!["--refresh", "--supervise"],
+            vec!["--serve", "--supervise"],
             vec!["--use", "provider/model", "--notify"],
             vec!["--check"],
         ] {
@@ -725,6 +946,19 @@ mod tests {
             .try_get_matches_from(["billion-token-router", "--no-local", "--serve"])
             .unwrap();
         assert!(serve.get_flag("serve") && serve.get_flag("no-local"));
+        let supervise = cli()
+            .try_get_matches_from([
+                "billion-token-router",
+                "--supervise",
+                "--no-local",
+                "--redact-pii",
+            ])
+            .unwrap();
+        assert!(
+            supervise.get_flag("supervise")
+                && supervise.get_flag("no-local")
+                && supervise.get_flag("redact-pii")
+        );
         let check = cli()
             .try_get_matches_from(["billion-token-router", "--check", "provider/model"])
             .unwrap();
@@ -836,6 +1070,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refresh_commit_rejects_mismatch_then_finishes_recovered_scores() {
+        let dir = env::temp_dir().join(format!("btr-refresh-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let now = Utc::now().timestamp_millis() as f64 / 1000.0;
+        let scores: benchmark::Benchmarks = serde_json::from_value(json!({
+            "updated": now - 60.0,
+            "scores": {
+                "qwen4-35b-a3b": {
+                    "score": 23.97,
+                    "effort": "Xhigh",
+                    "name": "Qwen4 35B A3B (Xhigh)",
+                    "creator": "Alibaba"
+                },
+                "mistral-5-0-nano": {
+                    "score": 33.52,
+                    "effort": "Max",
+                    "name": "Mistral 5 Nano (Max)",
+                    "creator": "Mistral"
+                }
+            },
+            "targets": ["mistral-5-nano"]
+        }))
+        .unwrap();
+        let expected = serde_json::to_value(&scores).unwrap();
+        let mut other = expected.clone();
+        other["updated"] = json!(now - 59.0);
+        let other: benchmark::Benchmarks = serde_json::from_value(other).unwrap();
+        save(&dir, "benchmarks.json", &other).unwrap();
+
+        let job = workflow::Job::open(&dir).unwrap();
+        job.save_scores(&scores).unwrap();
+        assert!(commit_refresh(job, &dir, scores, false).await.is_err());
+
+        let job = workflow::Job::open(&dir).unwrap();
+        let recovered = job.scores().unwrap().unwrap();
+        assert_eq!(serde_json::to_value(&recovered).unwrap(), expected);
+        commit_refresh(job, &dir, recovered, true).await.unwrap();
+        let persisted: benchmark::Benchmarks = load(&dir, "benchmarks.json").unwrap();
+        assert_eq!(serde_json::to_value(persisted).unwrap(), expected);
+
+        let job = workflow::Job::open(&dir).unwrap();
+        assert!(job.catalog().unwrap().is_none());
+        assert!(job.scores().unwrap().is_none());
+        drop(job);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn live_reload_updates_valid_benchmarks_and_preserves_last_good_on_error() {
         let dir = env::temp_dir().join(format!("btr-reload-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -925,7 +1208,7 @@ mod tests {
         .unwrap();
         let (targets, scored) = reload_benchmarks(&dir, &tx).await.unwrap();
         assert_eq!(targets, 2);
-        assert!(scored >= 3);
+        assert_eq!(scored, 3);
         let live = rx.borrow();
         assert!(live.targets().contains("gemini-4-hydrogen"));
         assert!(live.targets().contains("mistral-5-nano"));

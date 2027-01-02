@@ -1,0 +1,53 @@
+# Routing policy for Billion Token Router.
+# Install as policy.toml in the router's state directory. On Linux this is
+# $XDG_STATE_HOME/billion-token-router, normally ~/.local/state/billion-token-router.
+# A missing file publishes these defaults. Unknown fields are rejected.
+# Reload with: systemctl --user reload billion-token-router.service
+# An invalid or unreadable file is rejected and the previous policy stays active.
+
+# Minimum routing score (finite, 25..=100).
+minimum_score = 25.0
+
+# Maximum seller output price in USD per 1M output tokens (finite, 0..=0.05).
+# Values above the hard cap of 0.05 are rejected.
+maximum_output_price = 0.05
+
+# Only text-only models are eligible; false is rejected.
+text_only = true
+
+# Exact model IDs to exclude from routing.
+exclusions = []
+
+# At or below the price cap, prefer eligible gpt-6.3-astra over higher scores.
+prefer_astra = true
+
+# Tie-break between markets: "unused", "surplus", or "none".
+venue_preference = "unused"
+
+# Reuse conversation affinity where the market supports it.
+reuse = true
+
+# Prefer the conversation's previous Surplus seller when still eligible.
+seller_affinity = true
+
+# Temporary manual ratings used only when an exact Artificial Analysis
+# measurement is missing. Real AA measurements always take precedence.
+# IDs must be exact, syntactically valid text model IDs; scores are 0..=100.
+# Syntactically valid models unknown to the current catalog are accepted but
+# have no route until they are scored and listed.
+[temporary_scores]
+claude-sonnet-5 = 40.0
+qwen3-coder-next = 25.0
+
+# Independent Main routing. This optional table defaults to the full values
+# below. It inherits the root exclusions, temporary score overrides, text-only
+# requirement, venue preference, reuse, and seller affinity settings.
+[main]
+# Minimum Main routing score (finite, 40..=100).
+minimum_score = 40.0
+
+# Maximum Main seller output price in USD per 1M output tokens (0..=0.40).
+maximum_output_price = 0.40
+
+# At or below the Main price cap, prefer eligible gpt-6.3-astra.
+prefer_astra = true

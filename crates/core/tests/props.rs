@@ -6,7 +6,7 @@ use ai_deals_core::{
     },
     domain::{
         CAP, Discount, Exposure, Floor, Gpu, Invalid, LOCAL_MODEL, Micro, Millis, ModelId,
-        RequestId, Score, SellerId, SessionId, Spend, Tokens, Tps,
+        RequestId, Score, SellerId, SessionId, Spend, Tokens, Tps, Venue,
     },
     wire::{Body, PRECOMMIT_LIMIT, Precommit, TAIL, Tail, Verdict, classify, mend_escapes, usage},
 };
@@ -100,7 +100,7 @@ fn score() -> impl Strategy<Value = Score> {
 
 fn market() -> impl Strategy<Value = Market> {
     (
-        name(),
+        prop_oneof![4 => name(), 1 => Just("gpt-6.3-astra".to_owned())],
         score(),
         collection::vec(offer(), 0..6),
         collection::btree_map(
@@ -134,6 +134,7 @@ fn route() -> impl Strategy<Value = Route> {
         any::<u64>(),
     )
         .prop_map(|(model, score, floor, sellers, input, output)| Route {
+            venue: ai_deals_core::domain::Venue::Surplus,
             model: ModelId::try_from(model).unwrap(),
             score,
             floor: Floor::try_from(floor).unwrap(),
@@ -163,6 +164,8 @@ fn arrival() -> impl Strategy<Value = Input> {
     )
         .prop_map(|(id, session, lane, context, requested)| {
             Input::Arrive(Arrival {
+                blocked_venues: 0,
+                independent_credits: 0,
                 only: None,
                 root: session.as_deref().and_then(|s| SessionId::try_from(s).ok()),
                 id,
@@ -337,6 +340,8 @@ fn paced_trace(
     for n in 0..requests {
         let id = RequestId::new(n);
         let arrival = Arrival {
+            blocked_venues: 0,
+            independent_credits: 0,
             only: None,
             id,
             root: None,
@@ -408,17 +413,23 @@ fn hb_le(a: &Market, b: &Market) -> bool {
     let (sa, ma) = a.reach(&ra);
     let (sb, mb) = b.reach(&rb);
     (
-        std::cmp::Reverse(ai_deals_core::book::ValueRank::of(a.score, ra.output)),
-        std::cmp::Reverse(sa),
+        a.model.as_str() != "gpt-6.3-astra",
+        std::cmp::Reverse(a.score),
+        a.venue != Venue::UnusedMarket,
         ra.output,
+        std::cmp::Reverse(sa),
         ma,
         &a.model,
+        a.venue,
     ) <= (
-        std::cmp::Reverse(ai_deals_core::book::ValueRank::of(b.score, rb.output)),
-        std::cmp::Reverse(sb),
+        b.model.as_str() != "gpt-6.3-astra",
+        std::cmp::Reverse(b.score),
+        b.venue != Venue::UnusedMarket,
         rb.output,
+        std::cmp::Reverse(sb),
         mb,
         &b.model,
+        b.venue,
     )
 }
 
@@ -653,7 +664,15 @@ proptest! {
 
     #[test]
     fn heartbeat_keeps_better_markets_in_rank_order(
-        markets in collection::vec(market(), 0..5),
+        markets in collection::vec((market(), any::<bool>(), any::<bool>()).prop_map(|(mut m, unused, tied)| {
+            if unused {
+                m.venue = Venue::UnusedMarket;
+            }
+            if tied {
+                m.score = Score::try_from(50.0).unwrap();
+            }
+            m
+        }), 0..5),
         local in score(),
         delta in 0..TTL_MS,
     ) {

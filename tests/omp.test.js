@@ -15,7 +15,7 @@ mock.module('@oh-my-pi/pi-ai', () => ({
 const {default:deals} = await import('../omp/index.ts');
 afterEach(() => mock.restore());
 
-async function host(ids = ['auto', 'local']) {
+async function host(ids = ['auto', 'economy', 'local']) {
   const hooks = new Map();
   const released = [];
   spyOn(globalThis, 'fetch').mockImplementation(async (url, opts) => {
@@ -34,7 +34,7 @@ async function host(ids = ['auto', 'local']) {
       provider.streamSimple({id}, {}, {sessionId, providerSessionState, parentSessionId}).result};
 }
 
-test.each([['auto'], ['auto', 'local']])('picker follows router availability: %s', async (...ids) => {
+test.each([['auto', 'economy'], ['auto', 'economy', 'local']])('picker follows router availability: %s', async (...ids) => {
   const {models} = await host(ids);
   expect(models.map(model => model.id)).toEqual(ids);
   for (const model of models) {
@@ -48,7 +48,7 @@ function worker(root, id) {
     sessionManager: {id, getSessionId() { return this.id; },
       getSessionFile: () => `/sessions/2026-12-19T01-02-03-004Z_${root}/lead/${id}.jsonl`},
     getContextUsage: () => ({tokens:123}),
-    modelRegistry: {getApiKeyForProvider: async () => 'test-cloud'},
+    modelRegistry: {getApiKeyForProvider: async provider => provider === 'surplus' ? 'test-cloud' : undefined},
   };
 }
 
@@ -77,7 +77,7 @@ test('thread workers use their own auth identity without inheriting host context
   const {emit, request, released} = await host();
   const ctx = worker('host-root', 'host');
   ctx.getContextUsage = () => ({tokens:200000});
-  ctx.modelRegistry.getApiKeyForProvider = async (provider, id) => `${provider}:${id}`;
+  ctx.modelRegistry.getApiKeyForProvider = async (provider, id) => provider === 'surplus' ? `${provider}:${id}` : undefined;
   await emit('session_start', ctx);
   const jobs = Array.from({length:20}, (_, i) => `thread-${i}`);
   const results = await Promise.all(jobs.map(id => request(id, undefined)));
@@ -99,7 +99,7 @@ test('an untracked parent does not hide the worker registry or borrow another lo
   const {emit, request} = await host();
   const main = worker('main-root', 'main');
   const child = worker('worker-root', 'child');
-  child.modelRegistry.getApiKeyForProvider = async () => 'child-cloud';
+  child.modelRegistry.getApiKeyForProvider = async provider => provider === 'surplus' ? 'child-cloud' : undefined;
   await emit('session_start', main);
   await emit('session_start', child);
   expect(await request('child', new Map(), 'auto', 'untracked')).toEqual({
@@ -164,4 +164,34 @@ test('GPU pins and Auto share a root across descendants but never leak IDs to an
     expect(body).toEqual({messages:[]});
     await emit('session_shutdown', ctx);
   }
+});
+
+test.each(['auto', 'economy'])('%s prefers unused-market and checks surplus only when unused-market is absent', async id => {
+  const {emit, request} = await host();
+  const ctx = worker('fallback-root', 'worker');
+  const seen = [];
+  const complete = () => request('worker', new Map(), id);
+  let unused = 'unsd_synthetic';
+  ctx.modelRegistry.getApiKeyForProvider = async (provider, sessionId) => {
+    seen.push([provider, sessionId]);
+    return provider === 'unused-market' ? unused : 'test-cloud';
+  };
+  await emit('session_start', ctx);
+  expect(await complete()).toEqual({
+    key:'unsd_synthetic',
+    headers:{'x-ai-deals-session':'worker', 'x-ai-deals-context':'123', 'x-ai-deals-root':'fallback-root'},
+  });
+  expect(seen.splice(0)).toEqual([['unused-market', 'worker']]);
+  unused = undefined;
+  expect((await complete()).key).toBe('test-cloud');
+  expect(seen.splice(0)).toEqual([['unused-market', 'worker'], ['surplus', 'worker']]);
+  for (unused of ['', 'wrong-prefix', 'unsd_', 'unsd_ ']) {
+    await expect(complete()).rejects.toThrow('invalid unused-market credentials');
+    expect(seen.splice(0)).toEqual([['unused-market', 'worker']]);
+  }
+  ctx.modelRegistry.getApiKeyForProvider = async provider => provider === 'surplus' ? 'unsd_misplaced' : undefined;
+  await expect(complete()).rejects.toThrow('invalid Surplus credentials');
+  ctx.modelRegistry.getApiKeyForProvider = async () => undefined;
+  await expect(complete()).rejects.toThrow('missing Surplus credentials');
+  await emit('session_shutdown', ctx);
 });

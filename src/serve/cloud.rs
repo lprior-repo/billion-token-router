@@ -1,7 +1,7 @@
 use super::{Hub, Shell, Upstream};
 use ai_deals_core::{
     core::pacing::{Decision, Pacing, Signal},
-    domain::{Millis, RequestId},
+    domain::{Millis, RequestId, Venue},
 };
 use axum::{
     Json,
@@ -51,10 +51,10 @@ impl Feedback {
         self.refilled = now;
     }
 
-    fn reserve(&mut self) -> Duration {
+    fn permit_wait(&mut self) -> Duration {
         self.refill();
-        self.tokens -= 1.0;
-        Duration::from_secs_f64((-self.tokens / self.rate).max(0.0))
+        let refill = Duration::from_secs_f64(((1.0 - self.tokens) / self.rate).max(0.0));
+        self.wait().max(refill)
     }
 }
 
@@ -65,7 +65,7 @@ fn ceil_ms(duration: Duration) -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 pub(super) struct Metrics {
     pub starts_per_second: f64,
     pub responses_429: u64,
@@ -149,11 +149,104 @@ pub(super) struct Snapshot {
     #[serde(flatten)]
     pub(super) router: ai_deals_core::core::Status,
     pub(super) rate_limit: Metrics,
+    venue_rate_limits: std::collections::BTreeMap<&'static str, Metrics>,
     draining: bool,
 }
 
+/// Upper bound for one durable summary round trip on the status path.
+const DURABLE_SUMMARY_TIMEOUT: Duration = Duration::from_millis(300);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(super) struct DurableCounters {
+    attempts: u64,
+    completed: u64,
+    failed: u64,
+    /// Subset of `failed` whose outcome is unknown; observed usage, when present,
+    /// still contributes to `cost_micro`.
+    unknown: u64,
+    /// Cost total for attempts with observed usage, including unknown outcomes;
+    /// attempts without observed usage are not included.
+    cost_micro: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "state", content = "counters")]
+pub(super) enum DurableStatus {
+    /// No durable broker is configured for this worker.
+    Standalone,
+    /// The broker is configured but its summary could not be retrieved in time.
+    Unavailable,
+    Ready(DurableCounters),
+}
+
+impl DurableStatus {
+    fn render(&self, out: &mut String) {
+        match self {
+            Self::Standalone => {
+                let _ = writeln!(out, "Durable: standalone · no broker configured");
+            }
+            Self::Unavailable => {
+                let _ = writeln!(
+                    out,
+                    "Durable: unavailable · summary not retrieved within {}ms",
+                    DURABLE_SUMMARY_TIMEOUT.as_millis()
+                );
+            }
+            Self::Ready(c) => {
+                let _ = writeln!(
+                    out,
+                    "Durable: attempts {} · completed {} · failed {} (unknown {}) · observed-usage cost {}µ",
+                    c.attempts, c.completed, c.failed, c.unknown, c.cost_micro
+                );
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct StatusReport {
+    #[serde(flatten)]
+    snapshot: Snapshot,
+    worker_pid: u32,
+    policy_revision: u64,
+    durable: DurableStatus,
+}
+
+async fn durable_summary(broker: &crate::durable::Client) -> DurableStatus {
+    match tokio::time::timeout(DURABLE_SUMMARY_TIMEOUT, broker.summary()).await {
+        Ok(Ok(summary)) => DurableStatus::Ready(DurableCounters {
+            attempts: summary.attempts,
+            completed: summary.completed,
+            failed: summary.failed,
+            unknown: summary.unknown,
+            cost_micro: summary.cost_micro,
+        }),
+        Ok(Err(_)) | Err(_) => DurableStatus::Unavailable,
+    }
+}
+
+async fn durable_status<U>(hub: &Hub<U>) -> DurableStatus {
+    match hub.broker.as_ref() {
+        None => DurableStatus::Standalone,
+        Some(broker) => durable_summary(broker).await,
+    }
+}
+
+/// Build the public status report. The synchronous hub snapshot is taken before
+/// any await, so no hub lock is held while the durable broker is queried.
+async fn report<U>(shell: &Shell<U>, at: Millis) -> StatusReport {
+    let snapshot = shell.hub.snapshot(at);
+    let durable = durable_status(&shell.hub).await;
+    StatusReport {
+        snapshot,
+        worker_pid: std::process::id(),
+        policy_revision: crate::policy::current().revision(),
+        durable,
+    }
+}
+
 impl<U> Hub<U> {
-    pub(super) fn allow_start(&self, id: RequestId) -> bool {
+    pub(super) fn allow_start(&self, id: RequestId, venue: Venue) -> bool {
         let spacing = |rate: f64| {
             if self.limits.pacing_burst > 1 {
                 0
@@ -162,14 +255,16 @@ impl<U> Hub<U> {
             }
         };
         self.with(|l| {
-            let spacing_ms = spacing(l.feedback.rate);
-            let feedback = &mut l.feedback;
+            let feedback = &mut l.feedback[venue.index()];
+            let spacing_ms = spacing(feedback.rate);
             let (policy, decision) = feedback
                 .policy
                 .transition(feedback.at(), Signal::Start { spacing_ms });
             if decision != Decision::Send || !l.core.start_cloud(self.at(), id) {
                 return false;
             }
+            feedback.refill();
+            feedback.tokens -= 1.0;
             feedback.policy = policy;
             l.flush();
             true
@@ -183,12 +278,13 @@ impl<U> Hub<U> {
         hint: Option<Duration>,
         detail: &[u8],
     ) -> bool {
-        let (ai_deals_core::core::Attempt::Cloud(route), Some(delay)) = (attempt, hint) else {
+        let ai_deals_core::core::Attempt::Cloud(route) = attempt else {
             return false;
         };
         if !ai_deals_core::wire::supply_unavailable(detail) {
-            return self.throttled(StatusCode::SERVICE_UNAVAILABLE, hint);
+            return self.throttled(route.venue, StatusCode::SERVICE_UNAVAILABLE, hint);
         }
+        let delay = hint.unwrap_or(Duration::from_secs(3));
         self.with(|l| {
             l.core
                 .pause_supply(self.at(), route, seller, ceil_ms(delay), &mut l.effects);
@@ -197,14 +293,20 @@ impl<U> Hub<U> {
         false
     }
 
-    pub(super) fn throttled(&self, status: StatusCode, hint: Option<Duration>) -> bool {
+    pub(super) fn throttled(
+        &self,
+        venue: Venue,
+        status: StatusCode,
+        hint: Option<Duration>,
+    ) -> bool {
         if status == StatusCode::TOO_MANY_REQUESTS
             || (status == StatusCode::SERVICE_UNAVAILABLE && hint.is_some())
         {
             self.with(|l| {
-                l.feedback.limited(hint, status.as_u16());
-                let delay = l.feedback.remaining().as_millis().min(i64::MAX as u128) as i64;
-                l.core.pause_cloud(self.at(), delay, &mut l.effects);
+                let feedback = &mut l.feedback[venue.index()];
+                feedback.limited(hint, status.as_u16());
+                let delay = feedback.remaining().as_millis().min(i64::MAX as u128) as i64;
+                l.core.pause_venue(venue, self.at(), delay, &mut l.effects);
                 l.flush();
             });
             return true;
@@ -212,8 +314,8 @@ impl<U> Hub<U> {
         false
     }
 
-    pub(super) fn retry_hint(&self, response: &mut Response) {
-        let remaining = self.with(|l| l.feedback.remaining());
+    pub(super) fn retry_hint(&self, venue: Venue, response: &mut Response) {
+        let remaining = self.with(|l| l.feedback[venue.index()].remaining());
         if !remaining.is_zero() {
             let seconds = remaining
                 .as_secs()
@@ -225,38 +327,65 @@ impl<U> Hub<U> {
     }
 
     pub(super) fn snapshot(&self, at: ai_deals_core::domain::Millis) -> Snapshot {
-        self.with(|l| Snapshot {
-            router: l.core.status(at),
-            rate_limit: l.feedback.metrics(),
-            draining: self.drain.is_draining(),
+        self.with(|l| {
+            let rates = l.feedback.each_ref().map(Feedback::metrics);
+            Snapshot {
+                router: l.core.status(at),
+                venue_rate_limits: Venue::ALL
+                    .into_iter()
+                    .map(|venue| (venue.as_str(), rates[venue.index()]))
+                    .collect(),
+                rate_limit: {
+                    let mut metrics = rates[Venue::Surplus.index()];
+                    let unused = rates[Venue::UnusedMarket.index()];
+                    metrics.starts_per_second =
+                        metrics.starts_per_second.min(unused.starts_per_second);
+                    metrics.cooldowns = metrics.cooldowns.saturating_add(unused.cooldowns);
+                    metrics.responses_429 =
+                        metrics.responses_429.saturating_add(unused.responses_429);
+                    metrics.cooldown_ms = metrics.cooldown_ms.max(unused.cooldown_ms);
+                    metrics.recovering |= unused.recovering;
+                    metrics
+                },
+                draining: self.drain.is_draining(),
+            }
         })
     }
 }
 
-pub(super) async fn status_json<U: Upstream>(State(shell): State<Shell<U>>) -> Json<Snapshot> {
-    Json(shell.hub.snapshot(shell.hub.at()))
+pub(super) async fn status_json<U: Upstream>(State(shell): State<Shell<U>>) -> Json<StatusReport> {
+    let at = shell.hub.at();
+    Json(report(&shell, at).await)
 }
 
 pub(super) async fn status<U: Upstream>(State(shell): State<Shell<U>>) -> String {
     let at = shell.hub.at();
-    let snapshot = shell.hub.snapshot(at);
+    let report = report(&shell, at).await;
+    let snapshot = &report.snapshot;
     let mut out = crate::plan::render(&snapshot.router, at);
     if snapshot.draining {
         out.push_str("Draining: new chats receive HTTP 503 until restart\n");
     }
-    let m = snapshot.rate_limit;
-    let state = if m.cooldown_ms > 0 {
-        "paused"
-    } else if m.recovering {
-        "recovering"
-    } else {
-        "normal"
-    };
     let _ = writeln!(
         out,
-        "Cloud pacing {state} · {:.2} starts/s · HTTP 429 {} · cooldowns {} · {}ms remaining",
-        m.starts_per_second, m.responses_429, m.cooldowns, m.cooldown_ms
+        "Worker pid {} · policy revision {}",
+        report.worker_pid, report.policy_revision
     );
+    report.durable.render(&mut out);
+    for (venue, m) in &snapshot.venue_rate_limits {
+        let state = if m.cooldown_ms > 0 {
+            "paused"
+        } else if m.recovering {
+            "recovering"
+        } else {
+            "normal"
+        };
+        let _ = writeln!(
+            out,
+            "Cloud pacing {venue} {state} · {:.2} starts/s · HTTP 429 {} · cooldowns {} · {}ms remaining",
+            m.starts_per_second, m.responses_429, m.cooldowns, m.cooldown_ms
+        );
+    }
     out
 }
 
@@ -267,29 +396,25 @@ pub(super) async fn run<U>(hub: &Hub<U>, demand: &Notify) {
             if !l.core.needs_permit() {
                 return None;
             }
-            let pause = l.feedback.wait();
-            (!pause.is_zero() || l.core.can_grant_cloud(hub.at())).then_some(pause)
-        }) {
-            if !pause.is_zero() {
-                tokio::time::sleep(pause.min(Duration::from_secs(60))).await;
-                continue;
-            }
-            let delay = hub.with(|l| l.feedback.reserve());
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
-            let more = hub.with(|l| {
-                if !l.feedback.wait().is_zero() {
-                    return true;
+            let mut ready = 0;
+            let mut next: Option<Duration> = None;
+            for venue in Venue::ALL {
+                let wait = l.feedback[venue.index()].permit_wait();
+                if wait.is_zero() {
+                    ready |= venue.bit();
+                } else {
+                    next = Some(next.map_or(wait, |delay| delay.min(wait)));
                 }
-                if !l.core.grant_cloud(hub.at(), &mut l.effects) {
-                    return false;
-                }
+            }
+            if ready != 0 && l.core.grant_cloud_ready(hub.at(), ready, &mut l.effects) {
                 l.flush();
-                true
-            });
-            if !more {
-                break;
+                return None;
+            }
+            next
+        }) {
+            tokio::select! {
+                () = tokio::time::sleep(pause) => (),
+                () = demand.notified() => (),
             }
         }
     }
@@ -339,6 +464,62 @@ mod tests {
         f.committed();
         f.limited(Some(Duration::ZERO), 429);
         assert!((Duration::from_secs(1)..=Duration::from_secs(2)).contains(&f.remaining()));
+        Ok(())
+    }
+
+    #[test]
+    fn durable_status_serializes_states_and_observed_usage_cost() {
+        assert_eq!(
+            serde_json::to_value(DurableStatus::Standalone).unwrap(),
+            serde_json::json!({"state": "standalone"})
+        );
+        assert_eq!(
+            serde_json::to_value(DurableStatus::Unavailable).unwrap(),
+            serde_json::json!({"state": "unavailable"})
+        );
+        let ready = DurableStatus::Ready(DurableCounters {
+            attempts: 4,
+            completed: 2,
+            failed: 2,
+            unknown: 1,
+            cost_micro: 9,
+        });
+        assert_eq!(
+            serde_json::to_value(ready).unwrap(),
+            serde_json::json!({
+                "state": "ready",
+                "counters": {
+                    "attempts": 4,
+                    "completed": 2,
+                    "failed": 2,
+                    "unknown": 1,
+                    "cost_micro": 9
+                }
+            })
+        );
+        let mut out = String::new();
+        ready.render(&mut out);
+        assert!(out.contains("failed 2 (unknown 1)"));
+        assert!(out.contains("observed-usage cost 9µ"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn durable_summary_timeout_is_bounded() -> anyhow::Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("btr-cloud-status-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path)?;
+        let broker = crate::durable::Client::new(path.clone());
+        let holder = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await?;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok::<(), anyhow::Error>(())
+        });
+        let started = tokio::time::Instant::now();
+        assert_eq!(durable_summary(&broker).await, DurableStatus::Unavailable);
+        assert!(started.elapsed() <= DURABLE_SUMMARY_TIMEOUT);
+        holder.abort();
+        std::fs::remove_file(path)?;
         Ok(())
     }
 }

@@ -112,6 +112,7 @@ export default async function deals(pi: ExtensionAPI) {
     api:'ai-deals-router', baseUrl:`${daemon}/v1`, apiKey:'unused-by-extension',
     models:[
       {id:'auto', name:'Smartest eligible model at most $0.05/M output'},
+      {id:'economy', name:'GPU first, then Auto'},
       ...await localAvailable() ? [{id:'local', name:'Local Qwen (5090, 3090)'}] : [],
     ].map(model => ({
       ...model, input:['text'], contextWindow, maxTokens, compat,
@@ -153,12 +154,17 @@ export default async function deals(pi: ExtensionAPI) {
         out.fail(new Error('No unambiguous OMP registry for this request'));
         return out;
       }
-      void registry.getApiKeyForProvider('surplus', sessionId, {signal})
-        .then(async apiKey => {
-          if (!apiKey) throw new Error('billion-token-router: missing Surplus credentials for Auto');
-          for await (const event of streamSimple(model, context, {...request, apiKey})) out.push(event);
-        })
-        .catch(error => out.fail(error instanceof Error ? error : new Error(String(error))));
+      void (async () => {
+        let apiKey = await registry.getApiKeyForProvider('unused-market', sessionId, {signal});
+        if (apiKey == null) {
+          apiKey = await registry.getApiKeyForProvider('surplus', sessionId, {signal});
+          if (!apiKey) throw new Error('billion-token-router: missing Surplus credentials and unused-market credentials for Auto');
+          if (apiKey.startsWith('unsd_') || /\s/.test(apiKey)) throw new Error('billion-token-router: invalid Surplus credentials for Auto');
+        } else if (!/^unsd_\S+$/.test(apiKey)) {
+          throw new Error('billion-token-router: invalid unused-market credentials for Auto');
+        }
+        for await (const event of streamSimple(model, context, {...request, apiKey})) out.push(event);
+      })().catch(error => out.fail(error instanceof Error ? error : new Error(String(error))));
       return out;
     },
   });

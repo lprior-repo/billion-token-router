@@ -3,14 +3,12 @@ use axum::{
     Router,
     http::{StatusCode, header},
     response::Response,
+    serve::Listener,
 };
-use std::{future::IntoFuture, io, sync::Arc};
+use std::{fmt::Debug, future::IntoFuture, io, sync::Arc};
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::{
-    net::TcpListener,
-    sync::{OwnedSemaphorePermit, Semaphore},
-};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 const CAPACITY: usize = MAX_INFLIGHT + MAX_WAITING + super::ingress::MAX_UPLOADS;
@@ -82,7 +80,11 @@ impl Drain {
         false
     }
 
-    pub(super) async fn serve(self, listener: TcpListener, router: Router) -> io::Result<()> {
+    pub(super) async fn serve<L>(self, listener: L, router: Router) -> io::Result<()>
+    where
+        L: Listener,
+        L::Addr: Debug,
+    {
         #[cfg(unix)]
         let mut term = signal(SignalKind::terminate())?;
         #[cfg(unix)]
@@ -108,7 +110,7 @@ impl Drain {
             drain.drained().await;
             signal_flush.cancel();
         };
-        let server = axum::serve(crate::net::low_latency(listener), router)
+        let server = axum::serve(listener, router)
             .with_graceful_shutdown(shutdown)
             .into_future();
         tokio::pin!(server);
@@ -126,6 +128,7 @@ impl Drain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn first_interrupt_drains_and_only_second_interrupt_forces_exit() -> anyhow::Result<()> {
@@ -222,6 +225,44 @@ mod tests {
         }
         drop(guard);
         tokio::time::timeout(std::time::Duration::from_secs(2), task).await???;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_listener_serves_readiness_and_shuts_down() -> anyhow::Result<()> {
+        use axum::routing::get;
+        use std::os::unix::fs::DirBuilderExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let directory = std::path::PathBuf::from(format!(
+            "/tmp/billion-token-router-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
+        let path = directory.join("ready.sock");
+        let listener = tokio::net::UnixListener::bind(&path)?;
+        let drain = Drain::new();
+        let router = Router::new().route("/ready", get(|| async { "ready" }));
+        let task = tokio::spawn(drain.clone().serve(listener, router));
+
+        let mut stream = tokio::net::UnixStream::connect(&path).await?;
+        stream
+            .write_all(b"GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await?;
+        let response = std::str::from_utf8(&response)?;
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert!(response.ends_with("ready"));
+
+        drain.begin();
+        tokio::time::timeout(std::time::Duration::from_secs(2), task).await???;
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(directory)?;
         Ok(())
     }
 }

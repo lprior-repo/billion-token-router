@@ -13,38 +13,50 @@ dhat-heap = ["dep:dhat"]
 [dependencies]
 ai-deals-core = { path = "crates/core" }
 anyhow = "1"
+arc-swap = "1"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json"] }
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 backon = { version = "1.7.1", default-features = false, features = ["std"] }
 bigdecimal = { version = "0.4", features = ["serde"] }
+blake3 = "1"
 bytes = "1.12.2"
 chrono = "0.4"
 clap = { version = "4.6", default-features = false, features = ["std", "help", "usage", "error-context"] }
 dirs = "7"
 dhat = { version = "0.3", optional = true }
+fjall = "3"
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "io"] }
 httpdate = "1"
 http-body = "1"
+http-body-util = "0.1.5"
+hyper = { version = "1.13", features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "server", "tokio"] }
 memchr = "2.8.4"
 mimalloc = "0.1.52"
+nix = { version = "0.32", features = ["resource", "signal", "process"] }
 notify-rust = "4.19"
 parking_lot = "0.12.5"
 prometheus-client = "0.26"
+ractor = "0.16.7"
 regex = { version = "1", default-features = false, features = ["std"] }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "charset", "system-proxy", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
 sonic-rs = "0.5.12"
 thiserror = "2.0.21"
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+toml = "1"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "process", "io-util", "fs"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 tower = { version = "0.5.3", features = ["buffer", "limit", "load-shed", "timeout", "util"] }
 scrubber = { version = "=1.0.0", features = ["json"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "6", default-features = false, features = ["rt-tokio", "crypto-rust"] }
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 
 [profile.bench]
 inherits = "release"
@@ -57,10 +69,6 @@ debug = 0
 core_affinity = "0.8"
 hdrhistogram = { version = "7", default-features = false }
 divan = "0.1"
-http-body-util = "0.1.5"
-hyper = { version = "1.13", features = ["client", "http1"] }
-hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "server", "tokio"] }
-nix = { version = "0.32", features = ["resource"] }
 tokio = { version = "1.54.2", features = ["process", "test-util"] }
 turmoil = "0.7.2"
 

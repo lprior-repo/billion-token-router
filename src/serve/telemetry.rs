@@ -131,11 +131,14 @@ impl Diagnostics {
 
 impl<U> Hub<U> {
     pub(super) fn failed_attempt(&self, id: RequestId, attempt: &Attempt, cause: Cause) {
-        let (model, gpu) = match attempt {
-            Attempt::Cloud(r) => (Some(r.model.clone()), None),
-            Attempt::Local(g) => (None, Some(*g)),
+        let (model, gpu, cooldown_ms) = match attempt {
+            Attempt::Cloud(r) => (
+                Some(r.model.clone()),
+                None,
+                self.with(|l| l.feedback[r.venue.index()].remaining().as_millis() as u64),
+            ),
+            Attempt::Local(g) => (None, Some(*g), 0),
         };
-        let cooldown_ms = self.with(|l| l.feedback.remaining().as_millis() as u64);
         self.diagnostics.record(
             id,
             Event::AttemptFailed {

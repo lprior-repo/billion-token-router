@@ -64,6 +64,14 @@ impl Redactor {
         policy: Policy,
         vars: impl IntoIterator<Item = (String, String)>,
     ) -> anyhow::Result<Self> {
+        Self::new_with_secrets(policy, vars, std::iter::empty())
+    }
+
+    pub fn new_with_secrets(
+        policy: Policy,
+        vars: impl IntoIterator<Item = (String, String)>,
+        extra: impl IntoIterator<Item = String>,
+    ) -> anyhow::Result<Self> {
         let built_in = scrubber::patterns::NAMES
             .iter()
             .filter(|name| **name != patterns::REPLACED && !source_code::REPLACED.contains(name));
@@ -71,15 +79,20 @@ impl Redactor {
             .into_iter()
             .chain(source_code::narrowed())
             .fold(Scrubber::builder().only(built_in), |b, p| b.pattern(p));
-        Self::build(builder, policy, vars)
+        Self::build(builder, policy, vars, extra)
     }
 
     fn build(
         mut builder: scrubber::ScrubberBuilder,
         policy: Policy,
         vars: impl IntoIterator<Item = (String, String)>,
+        extra: impl IntoIterator<Item = String>,
     ) -> anyhow::Result<Self> {
-        let environment: Arc<[String]> = credentials::from_environment(vars).into();
+        let mut combined = credentials::from_environment(vars);
+        combined.extend(credentials::with_encoded_forms(extra.into_iter().collect()));
+        combined.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        combined.dedup();
+        let environment: Arc<[String]> = combined.into();
         if policy == Policy::Secrets {
             builder = PII.into_iter().fold(builder, |b, name| b.exclude(name));
         }
@@ -100,6 +113,13 @@ impl Redactor {
 
     pub fn from_env(policy: Policy) -> anyhow::Result<Self> {
         Self::new(policy, EnvLoader::process_vars())
+    }
+
+    pub fn from_env_with_secrets(
+        policy: Policy,
+        extra: impl IntoIterator<Item = String>,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_secrets(policy, EnvLoader::process_vars(), extra)
     }
 
     pub fn for_client(&self, headers: &HeaderMap) -> Self {
@@ -206,7 +226,14 @@ static LOGS: OnceLock<Result<Redactor, String>> = OnceLock::new();
 /// Choose what is redacted from this process's own output. Without this call
 /// the first log line settles on [`Policy::Secrets`].
 pub fn init_logs(policy: Policy) -> anyhow::Result<()> {
-    let redactor = Redactor::from_env(policy)?;
+    init_logs_with_secrets(policy, std::iter::empty())
+}
+
+pub fn init_logs_with_secrets(
+    policy: Policy,
+    extra: impl IntoIterator<Item = String>,
+) -> anyhow::Result<()> {
+    let redactor = Redactor::from_env_with_secrets(policy, extra)?;
     LOGS.set(Ok(redactor))
         .map_err(|_| anyhow::anyhow!("the log redaction is already set"))
 }
@@ -278,6 +305,7 @@ mod tests {
             Redactor::build(
                 Scrubber::builder().only(["NoSuchPattern"]),
                 Policy::Secrets,
+                [],
                 [],
             )
         };
@@ -647,5 +675,131 @@ mod tests {
         assert!(!is_encoded(&headers));
         headers.append(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
         assert!(is_encoded(&headers));
+    }
+
+    fn stream_content(redactor: Redactor, text: &str, size: usize) -> String {
+        let mut stream = Stream::new(redactor);
+        let mut raw = Vec::new();
+        let chars: Vec<char> = text.chars().collect();
+        for piece in chars.chunks(size) {
+            let chunk: String = piece.iter().collect();
+            let event = format!(
+                "data: {}\n\n",
+                json!({"id": "c1", "choices": [{"index": 0, "delta": {"content": chunk}, "finish_reason": null}]})
+            );
+            raw.extend_from_slice(&stream.push(&Bytes::from(event)));
+        }
+        raw.extend_from_slice(&stream.finish());
+        String::from_utf8(raw)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|line| *line != "[DONE]")
+            .filter_map(|line| {
+                serde_json::from_str::<Value>(line)
+                    .unwrap()
+                    .pointer("/choices/0/delta/content")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn market_and_benchmark_tokens_are_redacted_in_text_json_headers_and_streams() {
+        let redactor = redactor(&[]);
+        let tokens = [
+            "unsd_live_EXAMPLE0NOT0A0REAL0TOKEN012345",
+            "unsd_oat_EXAMPLE0NOT0A0REAL0TOKEN067890",
+            "unsd_ort_EXAMPLE0NOT0A0REAL0TOKEN0ABCDE",
+            "aa_EXAMPLE0NOT0A0REAL0TOKEN-123_456",
+        ];
+        for token in tokens {
+            assert_eq!(
+                redactor.text(&format!("use '{token}' now")),
+                Some(format!("use '{MARKER}' now")),
+                "{token}"
+            );
+            let out = scrubbed(
+                &redactor,
+                &json!({"messages": [{"role": "user", "content": format!("key={token}")}]}),
+            );
+            assert_eq!(out["messages"][0]["content"], format!("key={MARKER}"));
+            assert_eq!(
+                redactor.header(HeaderValue::from_str(&format!("Bearer {token}")).unwrap()),
+                None
+            );
+            let line = format!("before {token} after");
+            for size in 1..=20 {
+                let streamed = stream_content(redactor.clone(), &line, size);
+                assert_eq!(
+                    streamed,
+                    format!("before {MARKER} after"),
+                    "size {size}: {token}"
+                );
+                assert!(!streamed.contains("unsd_") && !streamed.contains("EXAMPLE0"));
+            }
+        }
+        assert_eq!(redactor.text("unsd_live_short"), None);
+        assert_eq!(redactor.text("aa_short"), None);
+    }
+
+    #[test]
+    fn runtime_secrets_from_env_with_secrets_are_redacted_in_bytes_and_streams() {
+        let raw = "keyring/opaque+runtime=secret0123";
+        let encoded = "keyring%2Fopaque%2Bruntime%3Dsecret0123";
+        let redactor = Redactor::from_env_with_secrets(
+            Policy::Secrets,
+            [raw.to_owned(), "short".to_owned(), raw.to_owned()],
+        )
+        .unwrap();
+
+        let plain = format!("raw={raw} url={encoded} keep=short");
+        let plain_out =
+            String::from_utf8(redactor.bytes(plain.as_bytes()).unwrap().to_vec()).unwrap();
+        assert_eq!(plain_out, format!("raw={MARKER} url={MARKER} keep=short"));
+
+        let body =
+            json!({"a": format!("v:{raw}"), "b": format!("https://example.invalid/?k={encoded}")});
+        let body_out = scrubbed(&redactor, &body);
+        assert_eq!(body_out["a"], format!("v:{MARKER}"));
+        assert_eq!(
+            body_out["b"],
+            format!("https://example.invalid/?k={MARKER}")
+        );
+
+        for secret in [raw, encoded] {
+            let line = format!("start {secret} finish");
+            for size in 1..=24 {
+                let streamed = stream_content(redactor.clone(), &line, size);
+                assert_eq!(
+                    streamed,
+                    format!("start {MARKER} finish"),
+                    "size {size}: {secret}"
+                );
+                assert!(
+                    !streamed.contains("opaque")
+                        && !streamed.contains("runtime")
+                        && !streamed.contains("secret0123")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn new_with_secrets_merges_and_orders_longest_first() {
+        let redactor = Redactor::new_with_secrets(
+            Policy::Secrets,
+            [("APP_TOKEN".to_owned(), "shared-secret".to_owned())],
+            [
+                "shared-secret-extended".to_owned(),
+                "shared-secret".to_owned(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            redactor.text("use shared-secret-extended and shared-secret"),
+            Some(format!("use {MARKER} and {MARKER}"))
+        );
     }
 }
