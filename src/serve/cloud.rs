@@ -118,10 +118,17 @@ impl Feedback {
         };
         let (policy, decision) = self.policy.transition(at, signal);
         self.policy = policy;
+        if status == 429 || decision == Decision::SlowDown {
+            self.successes = 0;
+        }
         if decision == Decision::SlowDown {
             self.refill();
-            self.rate = (self.rate / 2.0).max(self.starts_per_second / 10.0);
-            self.successes = 0;
+            let floor = if status == 429 {
+                self.starts_per_second / 20.0
+            } else {
+                self.starts_per_second / 10.0
+            };
+            self.rate = (self.rate / 2.0).max(floor).min(self.rate);
         }
     }
 
@@ -132,9 +139,16 @@ impl Feedback {
         self.backoff = None;
         if self.rate < self.starts_per_second {
             self.successes += 1;
-            if self.successes == 10 {
+            let probing = self.rate < self.starts_per_second / 10.0;
+            let required = if probing { 60 } else { 10 };
+            if self.successes == required {
                 self.refill();
-                self.rate = (self.rate + self.starts_per_second / 10.0).min(self.starts_per_second);
+                let increment = if probing {
+                    self.starts_per_second / 100.0
+                } else {
+                    self.starts_per_second / 10.0
+                };
+                self.rate = (self.rate + increment).min(self.starts_per_second);
                 self.successes = 0;
             }
         }
@@ -549,6 +563,97 @@ mod tests {
         let metrics = f.metrics();
         assert_eq!(metrics.starts_per_second, 20.0);
         assert!(!metrics.recovering);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_429_waves_reach_scaled_floor_without_cluster_compounding() {
+        for configured in [20.0, 0.5] {
+            let limits = crate::serve::Limits {
+                starts_per_second: configured,
+                ..crate::serve::Limits::default()
+            };
+            let mut f = Feedback::new(&limits);
+            let mut expected = configured;
+            for _ in 0..5 {
+                f.limited(Some(Duration::from_secs(1)), 429);
+                expected = (expected / 2.0).max(configured / 20.0);
+                assert_eq!(f.metrics().starts_per_second, expected);
+                for _ in 0..20 {
+                    f.limited(Some(Duration::ZERO), 429);
+                }
+                assert_eq!(f.metrics().starts_per_second, expected);
+                tokio::time::advance(f.remaining()).await;
+            }
+            assert_eq!(f.metrics().starts_per_second, configured / 20.0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deep_429_recovery_uses_sustained_small_probes() {
+        let mut f = Feedback::new(&crate::serve::Limits::default());
+        for _ in 0..5 {
+            f.limited(Some(Duration::from_secs(1)), 429);
+            tokio::time::advance(f.remaining()).await;
+        }
+        assert_eq!(f.metrics().starts_per_second, 1.0);
+        for _ in 0..59 {
+            f.committed();
+        }
+        assert_eq!(f.metrics().starts_per_second, 1.0);
+        f.committed();
+        assert!((f.metrics().starts_per_second - 1.2).abs() < f64::EPSILON);
+        for _ in 0..10 {
+            f.committed();
+        }
+        assert!((f.metrics().starts_per_second - 1.2).abs() < f64::EPSILON);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn venue_429_reduction_and_recovery_are_independent() -> anyhow::Result<()> {
+        let http = reqwest::Client::new();
+        let hub = crate::serve::new_hub_limited(
+            http.clone(),
+            crate::serve::ReqwestUpstream(http),
+            true,
+            crate::serve::Limits::default(),
+        )?;
+        for _ in 0..5 {
+            assert!(hub.throttled(
+                Venue::UnusedMarket,
+                StatusCode::TOO_MANY_REQUESTS,
+                Some(Duration::from_secs(1)),
+            ));
+            let remaining = hub.with(|l| l.feedback[Venue::UnusedMarket.index()].remaining());
+            tokio::time::advance(remaining).await;
+        }
+        let rates = || {
+            hub.with(|l| {
+                [
+                    l.feedback[Venue::Surplus.index()]
+                        .metrics()
+                        .starts_per_second,
+                    l.feedback[Venue::UnusedMarket.index()]
+                        .metrics()
+                        .starts_per_second,
+                ]
+            })
+        };
+        assert_eq!(rates(), [20.0, 1.0]);
+        assert!(hub.throttled(
+            Venue::Surplus,
+            StatusCode::TOO_MANY_REQUESTS,
+            Some(Duration::from_secs(1)),
+        ));
+        assert_eq!(rates(), [10.0, 1.0]);
+        let remaining = hub.with(|l| l.feedback[Venue::Surplus.index()].remaining());
+        tokio::time::advance(remaining).await;
+        hub.with(|l| {
+            for _ in 0..50 {
+                l.feedback[Venue::Surplus.index()].committed();
+            }
+        });
+        assert_eq!(rates(), [20.0, 1.0]);
         Ok(())
     }
 

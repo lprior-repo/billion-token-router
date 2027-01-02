@@ -1,4 +1,5 @@
 use anyhow::{Result, bail};
+use billion_token_router::plan::ContextSource;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
@@ -147,6 +148,28 @@ impl std::fmt::Display for Gpu {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
+enum Refusal {
+    Context,
+    Busy,
+    Duplicate,
+    Exhausted,
+    Waited,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Context => f.write_str("context"),
+            Self::Busy => f.write_str("busy"),
+            Self::Duplicate => f.write_str("duplicate"),
+            Self::Exhausted => f.write_str("exhausted"),
+            Self::Waited => f.write_str("waited"),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Cause {
     Connect,
     Timeout,
@@ -220,6 +243,9 @@ struct Trace {
     stream_completed: Option<bool>,
     stream_duration_ms: Option<u64>,
     recovered_after_retry: Option<bool>,
+    refusal: Option<Refusal>,
+    context_tokens: Option<u32>,
+    context_source: Option<ContextSource>,
     #[serde(default, alias = "canceled")]
     cancelled: Option<bool>,
 }
@@ -276,6 +302,15 @@ fn render_trace(trace: &Trace) -> String {
         None => {
             let _ = writeln!(out, "Admission: not recorded");
         }
+    }
+    if let Some(refusal) = &trace.refusal {
+        let _ = writeln!(out, "Refusal: {refusal}");
+    }
+    if let Some(context_tokens) = trace.context_tokens {
+        let _ = writeln!(out, "Context tokens: {context_tokens}");
+    }
+    if let Some(context_source) = trace.context_source {
+        let _ = writeln!(out, "Context source: {context_source}");
     }
     if trace.attempts.is_empty() {
         let _ = writeln!(out, "Attempts: none recorded");
@@ -705,6 +740,46 @@ mod tests {
         assert!(!out.contains("Admission flags:"));
         assert!(out.contains("Stream completed: not recorded"));
         assert!(out.contains("Cancellation: not recorded"));
+    }
+
+    #[test]
+    fn explain_renders_context_refusal_without_attempts() {
+        let trace: Trace = serde_json::from_value(json!({
+            "worker_pid": 42,
+            "request_id": 8,
+            "lane": "auto",
+            "stream": true,
+            "refusal": "context",
+            "context_tokens": 125953,
+            "context_source": "estimate",
+            "response_status": 400,
+            "elapsed_ms": 3,
+            "cancelled": false
+        }))
+        .unwrap();
+        let out = render_trace(&trace);
+        for expected in [
+            "Refusal: context\n",
+            "Context tokens: 125953\n",
+            "Context source: estimate\n",
+            "Attempts: none recorded\n",
+            "Response: HTTP 400 · 3ms\n",
+        ] {
+            assert!(out.contains(expected), "missing {expected:?} in:\n{out}");
+        }
+    }
+
+    #[test]
+    fn explain_omits_unrecorded_refusal_and_context() {
+        let trace: Trace = serde_json::from_value(json!({
+            "worker_pid": 1,
+            "request_id": 2
+        }))
+        .unwrap();
+        let out = render_trace(&trace);
+        assert!(!out.contains("Refusal:"));
+        assert!(!out.contains("Context tokens:"));
+        assert!(!out.contains("Context source:"));
     }
 
     #[test]

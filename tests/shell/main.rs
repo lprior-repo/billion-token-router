@@ -59,6 +59,13 @@ async fn status_json_by(router: SocketAddr) -> serde_json::Value {
     serde_json::from_slice(&hit.body).unwrap()
 }
 
+async fn request_trace(router: SocketAddr, id: u64) -> serde_json::Value {
+    let path = format!("/diagnostics/requests/{}/{id}", std::process::id());
+    let hit = send_request(router, "GET", &path, None, None, &[]).await;
+    assert_eq!(hit.status, StatusCode::OK);
+    serde_json::from_slice(&hit.body).unwrap()
+}
+
 #[test]
 fn cloud_503_retries_but_an_unknown_timeout_is_not_replayed() {
     let fixture = fixture(
@@ -765,11 +772,100 @@ fn oversized_context_rejected() {
             "/v1/chat/completions",
             None,
             Some(&chat_body("gpt-6.2-sol", true)),
-            &[("x-ai-deals-context", "131073")],
+            &[("x-ai-deals-context", "125953")],
+        )
+        .await;
+        assert_eq!(hit.status, StatusCode::BAD_REQUEST);
+        let body = String::from_utf8_lossy(&hit.body);
+        assert!(body.contains("context_length_exceeded"));
+        assert!(body.contains("maximum context length"));
+        let trace = request_trace(router, 1).await;
+        assert_eq!(trace["refusal"], "context");
+        assert_u64(&trace, "/context_tokens", 125953);
+        assert_eq!(trace["context_source"], "header");
+        assert_eq!(trace["attempts"], serde_json::json!([]));
+        assert_eq!(gpu_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(sol.load(Ordering::SeqCst), 0);
+        Ok(())
+    };
+    run_case(fixture, case);
+}
+
+#[test]
+fn invalid_context_header_uses_byte_estimate() {
+    let fixture = fixture(
+        "context-estimate",
+        (11413, 11000, 11001, 18456),
+        GpuMode::Fast,
+        SurplusMode::Normal,
+        true,
+        vec![sol_market()],
+        None,
+    );
+    let router = fixture.router;
+    let sol = fixture.sol_hits.clone();
+    let gpu_hits = fixture.gpu_hits.clone();
+    let case = async move {
+        let template = chat_body("gpt-6.2-sol", true);
+        let content_len = 125_953 * 3 - (template.len() - 2);
+        let body = template.replace("hi", &"x".repeat(content_len));
+        assert_eq!(body.len(), 125_953 * 3);
+        let hit = send_request(
+            router,
+            "POST",
+            "/v1/chat/completions",
+            None,
+            Some(&body),
+            &[("x-ai-deals-context", "invalid")],
         )
         .await;
         assert_eq!(hit.status, StatusCode::BAD_REQUEST);
         assert!(String::from_utf8_lossy(&hit.body).contains("context_length_exceeded"));
+        let trace = request_trace(router, 1).await;
+        assert_eq!(trace["refusal"], "context");
+        assert_u64(&trace, "/context_tokens", 125953);
+        assert_eq!(trace["context_source"], "estimate");
+        assert_eq!(trace["attempts"], serde_json::json!([]));
+        assert_eq!(gpu_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(sol.load(Ordering::SeqCst), 0);
+        Ok(())
+    };
+    run_case(fixture, case);
+}
+
+#[test]
+fn malformed_request_has_no_invented_context_refusal() {
+    let fixture = fixture(
+        "context-malformed",
+        (11414, 11000, 11001, 18457),
+        GpuMode::Fast,
+        SurplusMode::Normal,
+        true,
+        vec![sol_market()],
+        None,
+    );
+    let router = fixture.router;
+    let sol = fixture.sol_hits.clone();
+    let gpu_hits = fixture.gpu_hits.clone();
+    let case = async move {
+        let hit = send_request(
+            router,
+            "POST",
+            "/v1/chat/completions",
+            None,
+            Some("{"),
+            &[("x-ai-deals-context", "125953")],
+        )
+        .await;
+        assert_eq!(hit.status, StatusCode::BAD_REQUEST);
+        let body = String::from_utf8_lossy(&hit.body);
+        assert!(body.contains("invalid_request_error"));
+        assert!(!body.contains("context_length_exceeded"));
+        let trace = request_trace(router, 1).await;
+        assert!(trace.get("refusal").is_none());
+        assert!(trace.get("context_tokens").is_none());
+        assert!(trace.get("context_source").is_none());
+        assert_eq!(trace["attempts"], serde_json::json!([]));
         assert_eq!(gpu_hits.load(Ordering::SeqCst), 0);
         assert_eq!(sol.load(Ordering::SeqCst), 0);
         Ok(())

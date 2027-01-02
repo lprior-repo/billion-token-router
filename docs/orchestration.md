@@ -356,14 +356,15 @@ curl http://127.0.0.1:11400/diagnostics/requests/$WORKER_PID/$REQUEST_ID
 curl http://127.0.0.1:11400/metrics
 ```
 
-Each worker retains the latest 1,024 IDs in memory, with up to 32 attempts
-per request. On a miss supervised workers query shared history, including
-previous workers. A 404 means no retained match; a 503 means history could not
-be queried. PID and request number are not permanent global IDs: if reused,
-the later admission wins. Check `at_ms` when correlating old reports. The
-lookup records metadata, not prompts, credentials, tool arguments or raw
-upstream errors. Keep the listener private: routing, model and cost metadata
-are visible to local clients.
+Each worker retains up to 1,024 request IDs in memory, with up to 32 attempts
+per request. When full, eviction prefers finished requests over active streams;
+this is best-effort retention, not a promise to keep the latest 1,024 IDs. On a
+miss supervised workers query shared history, including previous workers. A
+404 means no retained match; a 503 means history could not be queried. PID and
+request number are not permanent global IDs: if reused, the later admission
+wins. Check `at_ms` when correlating old reports. The lookup records metadata,
+not prompts, credentials, tool arguments or raw upstream errors. Keep the
+listener private: routing, model and cost metadata are visible to local clients.
 
 `committed` describes the dispatch, not completion. Check `response_status`
 and `stream_completed` separately; null is not confirmation. `elapsed_ms`
@@ -371,6 +372,25 @@ measures time to response headers. `first_dispatch_delay_ms` estimates time
 from admission to first attempt, not first token. `stream_duration_ms` is
 elapsed wall time from headers to relay settlement and can be zero for a
 buffered stream. Unknown (`uncertain`) outcomes are not automatically retried.
+
+When the core actually rejects a request and the router returns that refusal,
+rather than relaying an upstream error, the trace can include optional
+`refusal`, `context_tokens` and `context_source` fields; `--explain` renders
+them when present. Context admission has an effective threshold of **125,952
+tokens**: the 131,072-token window minus 4,096 reserved for the template and
+1,024 for the minimum reply. A valid `x-ai-deals-context` integer supplies the
+count; otherwise `context_source` is `estimate` and the count is the scrubbed
+request-body length divided by three using integer division. This is not a
+tokenizer count and can understate actual usage, so compact the messages rather
+than relying on an understated count.
+
+HTTP 429 feedback reduces pacing independently per venue. Successive limited
+waves halve the rate down to 5% of its configured starts/second; repeated 429s
+within a wave do not compound the reduction. Recovery after cooldown requires
+sustained successful commits: below 10% of the configured rate, 60 commits
+raise it by only 1%, while nearer the configured rate 10 commits raise it by
+10%. Another 429 or slow-down resets that progress, so deep recovery is
+intentionally slow and independent between venues.
 
 ### Seven-day diagnostic history
 
