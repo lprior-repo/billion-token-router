@@ -336,24 +336,23 @@ pub async fn poll_venues(
     base: &str,
     unused: Option<&str>,
 ) -> Result<Heartbeat> {
+    poll_venues_at(http, dir, cache, base, unused, None).await
+}
+
+pub(crate) async fn poll_venues_at(
+    http: &reqwest::Client,
+    dir: &Path,
+    cache: &mut SpeedCache,
+    base: &str,
+    unused: Option<&str>,
+    unused_at: Option<Millis>,
+) -> Result<Heartbeat> {
     let raw = tokio::fs::read(dir.join("benchmarks.json"))
         .await
         .context("reading benchmarks")?;
     ensure!(raw.len() <= MAX_PAGE, "oversized benchmarks");
     let scores = serde_json::from_slice(&raw)?;
-    match unused {
-        Some(_) => with_scores_venues(http, &scores, cache, base, unused).await,
-        None => with_scores(http, &scores, cache, base).await,
-    }
-}
-
-pub(crate) async fn with_scores(
-    http: &reqwest::Client,
-    scores: &Benchmarks,
-    cache: &mut SpeedCache,
-    base: &str,
-) -> Result<Heartbeat> {
-    with_scores_venues(http, scores, cache, base, None).await
+    with_scores_venues_at(http, &scores, cache, base, unused, unused_at).await
 }
 
 pub async fn with_scores_venues(
@@ -363,8 +362,19 @@ pub async fn with_scores_venues(
     base: &str,
     unused: Option<&str>,
 ) -> Result<Heartbeat> {
+    with_scores_venues_at(http, scores, cache, base, unused, None).await
+}
+
+pub(crate) async fn with_scores_venues_at(
+    http: &reqwest::Client,
+    scores: &Benchmarks,
+    cache: &mut SpeedCache,
+    base: &str,
+    unused: Option<&str>,
+    unused_at: Option<Millis>,
+) -> Result<Heartbeat> {
     let policy = crate::policy::current();
-    with_scores_venues_using(http, scores, cache, base, unused, &policy).await
+    with_scores_venues_using(http, scores, cache, base, unused, unused_at, &policy).await
 }
 
 async fn with_scores_venues_using(
@@ -373,6 +383,7 @@ async fn with_scores_venues_using(
     cache: &mut SpeedCache,
     base: &str,
     unused: Option<&str>,
+    unused_at: Option<Millis>,
     policy: &Policy,
 ) -> Result<Heartbeat> {
     let at = now();
@@ -388,7 +399,7 @@ async fn with_scores_venues_using(
                 bounded_poll("Surplus", surplus),
                 bounded_poll(
                     "Unused",
-                    unused_markets(http, scores, policy, unused, at, local)
+                    unused_markets(http, scores, policy, unused, unused_at.unwrap_or(at), local)
                 ),
             );
             sets.extend(other);
@@ -746,7 +757,7 @@ mod tests {
         let policy = crate::policy::current();
         let beat = tokio::select! {
             _ = axum::serve(listener, app) => panic!("test server stopped"),
-            result = tokio::time::timeout(std::time::Duration::from_secs(3), with_scores_venues_using(&http, &scores, &mut cache, &base, Some(&base), &policy)) => result.unwrap().unwrap(),
+            result = tokio::time::timeout(std::time::Duration::from_secs(3), with_scores_venues_using(&http, &scores, &mut cache, &base, Some(&base), None, &policy)) => result.unwrap().unwrap(),
         };
         assert_eq!(beat.policy_revision(), policy.revision());
         assert_eq!(

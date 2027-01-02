@@ -1386,12 +1386,13 @@ async fn poll_books<U: Upstream>(hub: &Hub<U>, mut scores: Scores, tuning: &Tuni
         let result = match &mut scores {
             Scores::Disk(dir) => {
                 every.tick().await;
-                heartbeat::poll_venues(
+                heartbeat::poll_venues_at(
                     &hub.http,
                     dir,
                     &mut cache,
                     &tuning.surplus,
                     tuning.unused.as_deref(),
+                    Some(hub.at()),
                 )
                 .await
             }
@@ -1411,7 +1412,7 @@ async fn poll_books<U: Upstream>(hub: &Hub<U>, mut scores: Scores, tuning: &Tuni
                         every.reset_immediately();
                         continue;
                     }
-                    beat = heartbeat::with_scores_venues(&hub.http, &snapshot, &mut cache, &tuning.surplus, tuning.unused.as_deref()) => beat,
+                    beat = heartbeat::with_scores_venues_at(&hub.http, &snapshot, &mut cache, &tuning.surplus, tuning.unused.as_deref(), Some(hub.at())) => beat,
                 }
             }
         };
