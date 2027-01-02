@@ -1,9 +1,13 @@
 use ai_deals_core::{
-    core::{Arrival, Attempt, Cause, Dispatch, Lane, Refusal, Status, WAIT_LIMIT_MS, WINDOW},
+    core::{
+        Arrival, Attempt, Cause, Dispatch, Lane, MIN_ROOM, Refusal, Status, TEMPLATE_MARGIN,
+        WAIT_LIMIT_MS, WINDOW,
+    },
     domain::{CAP, Gpu, MAIN_CAP, Micro, Millis, RequestId, SellerId, SessionId, Tokens, Venue},
     wire::{Body as Request, estimate_context},
 };
 use axum::http::{HeaderMap, StatusCode, header};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{borrow::Cow, fmt::Write as _, time::Duration};
 
@@ -128,10 +132,53 @@ pub(crate) fn conversation(headers: &HeaderMap, body: &Request<'_>) -> Option<Se
         .and_then(|session| tier_session(body.lane, session))
 }
 
-pub fn arrival(id: RequestId, headers: &HeaderMap, body: &Request<'_>, len: usize) -> Arrival {
-    let context = header_str(headers, "x-ai-deals-context")
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextSource {
+    Header,
+    Estimate,
+}
+
+impl std::fmt::Display for ContextSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Header => f.write_str("header"),
+            Self::Estimate => f.write_str("estimate"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Context {
+    pub tokens: Tokens,
+    pub source: ContextSource,
+}
+
+pub fn context(headers: &HeaderMap, len: usize) -> Context {
+    header_str(headers, "x-ai-deals-context")
         .and_then(|v| v.trim().parse::<u32>().ok())
-        .map_or_else(|| estimate_context(len), Tokens::new);
+        .map_or_else(
+            || Context {
+                tokens: estimate_context(len),
+                source: ContextSource::Estimate,
+            },
+            |tokens| Context {
+                tokens: Tokens::new(tokens),
+                source: ContextSource::Header,
+            },
+        )
+}
+
+pub fn arrival(id: RequestId, headers: &HeaderMap, body: &Request<'_>, len: usize) -> Arrival {
+    arrival_with_context(id, headers, body, context(headers, len).tokens)
+}
+
+pub fn arrival_with_context(
+    id: RequestId,
+    headers: &HeaderMap,
+    body: &Request<'_>,
+    context: Tokens,
+) -> Arrival {
     let client = bearer(headers).map(client_venue);
     Arrival {
         id,
@@ -482,8 +529,9 @@ pub fn refusal(refusal: Refusal, context: Tokens) -> Refused {
             body: error_json(
                 "context_length_exceeded",
                 &format!(
-                    "This model's maximum context length is {WINDOW} tokens. However, your messages resulted in {} tokens.",
-                    context.get()
+                    "This model's maximum context length is {WINDOW} tokens. Context admission counted {} tokens, which may be estimated. The effective limit is {} tokens after reserving {TEMPLATE_MARGIN} tokens for the template and {MIN_ROOM} tokens for the minimum reply. Compact the messages to reduce the context count.",
+                    context.get(),
+                    WINDOW - TEMPLATE_MARGIN - MIN_ROOM
                 ),
             ),
             retry_after: false,

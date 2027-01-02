@@ -1,6 +1,8 @@
 use super::{
-    Attempt, Cause, Dispatch, FailureDetail, Gpu, Lane, Outcome, RequestId, Shell, Upstream, Venue,
+    Attempt, Cause, Dispatch, FailureDetail, Gpu, Lane, Outcome, Refusal, RequestId, Shell, Tokens,
+    Upstream, Venue,
 };
+use crate::plan::ContextSource;
 use axum::{
     Json,
     extract::{Path, RawQuery, State, rejection::PathRejection},
@@ -120,6 +122,28 @@ impl ErrorClass {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RefusalKind {
+    Context,
+    Busy,
+    Duplicate,
+    Exhausted,
+    Waited,
+}
+
+impl From<Refusal> for RefusalKind {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Context => Self::Context,
+            Refusal::Busy => Self::Busy,
+            Refusal::Duplicate => Self::Duplicate,
+            Refusal::Exhausted => Self::Exhausted,
+            Refusal::Waited => Self::Waited,
+        }
+    }
+}
+
 #[derive(Clone, Serialize)]
 struct AttemptTrace {
     venue: VenueKind,
@@ -190,6 +214,12 @@ struct RequestTrace {
     stream_completed: Option<bool>,
     stream_duration_ms: Option<u64>,
     recovered_after_retry: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refusal: Option<RefusalKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_source: Option<ContextSource>,
     cancelled: bool,
     #[serde(skip)]
     response_at_ms: Option<u64>,
@@ -198,6 +228,15 @@ struct RequestTrace {
 }
 
 impl RequestTrace {
+    fn finished(&self) -> bool {
+        self.cancelled
+            || self
+                .response_status
+                .is_some_and(|status| !(200..300).contains(&status))
+            || (self.response_status.is_some()
+                && (self.stream != Some(true) || self.stream_completed.is_some()))
+    }
+
     fn new(id: RequestId) -> Self {
         Self {
             worker_pid: std::process::id(),
@@ -216,11 +255,19 @@ impl RequestTrace {
             stream_completed: None,
             stream_duration_ms: None,
             recovered_after_retry: None,
+            refusal: None,
+            context_tokens: None,
+            context_source: None,
             cancelled: false,
             response_at_ms: None,
             stream_ended_at_ms: None,
         }
     }
+}
+
+enum Insertion {
+    Admission,
+    Update,
 }
 
 #[derive(Default)]
@@ -239,14 +286,24 @@ impl Traces {
     fn get_or_insert(
         requests: &mut BTreeMap<u64, RequestTrace>,
         id: RequestId,
+        insertion: Insertion,
     ) -> Option<&mut RequestTrace> {
         let key = id.get();
         if !requests.contains_key(&key) && requests.len() >= MAX_REQUESTS {
-            let (&oldest, _) = requests.first_key_value()?;
-            if key <= oldest {
+            let (&newest, _) = requests.last_key_value()?;
+            let evict = requests
+                .iter()
+                .find(|(_, request)| request.finished())
+                .or_else(|| requests.first_key_value())
+                .map(|(&id, _)| id)?;
+            let cutoff = match insertion {
+                Insertion::Admission => evict,
+                Insertion::Update => newest,
+            };
+            if key <= cutoff {
                 return None;
             }
-            requests.pop_first();
+            requests.remove(&evict);
         }
         Some(requests.entry(key).or_insert_with(|| RequestTrace::new(id)))
     }
@@ -266,11 +323,26 @@ impl Traces {
             .map(|venue| venue.as_str())
             .collect();
         let mut requests = self.requests.lock();
-        if let Some(request) = Self::get_or_insert(&mut requests, id) {
+        if let Some(request) = Self::get_or_insert(&mut requests, id, Insertion::Admission) {
             request.lane = Some(lane);
             request.stream = Some(stream);
             request.unused_incompatible = incompatible;
             request.blocked_venues = blocked_venues;
+        }
+    }
+
+    pub(super) fn refusal(
+        &self,
+        id: RequestId,
+        refusal: Refusal,
+        context: Tokens,
+        source: ContextSource,
+    ) {
+        let mut requests = self.requests.lock();
+        if let Some(request) = Self::get_or_insert(&mut requests, id, Insertion::Update) {
+            request.refusal = Some(refusal.into());
+            request.context_tokens = Some(context.get());
+            request.context_source = Some(source);
         }
     }
 
@@ -315,7 +387,7 @@ impl Traces {
         let now = epoch_ms();
         let snapshot = {
             let mut requests = self.requests.lock();
-            let Some(request) = Self::get_or_insert(&mut requests, id) else {
+            let Some(request) = Self::get_or_insert(&mut requests, id, Insertion::Update) else {
                 return;
             };
             request.response_status = Some(status);
@@ -355,7 +427,7 @@ impl Traces {
     pub(super) fn cancelled(&self, id: RequestId) {
         let snapshot = {
             let mut requests = self.requests.lock();
-            let Some(request) = Self::get_or_insert(&mut requests, id) else {
+            let Some(request) = Self::get_or_insert(&mut requests, id, Insertion::Update) else {
                 return;
             };
             request.cancelled = true;
@@ -504,19 +576,140 @@ mod tests {
     fn late_responses_cannot_displace_recent_requests() {
         let traces = Traces::default();
         let pid = std::process::id();
-        let first = RequestId::new(1);
-        traces.admit(first, Lane::Auto, true, 0, false);
-        for id in 2..=MAX_REQUESTS as u64 + 1 {
+        for id in 1..=MAX_REQUESTS as u64 {
             traces.response(RequestId::new(id), 400, Duration::ZERO);
         }
-        traces.response(first, 200, Duration::ZERO);
-        traces.stream_end(first, true);
+        traces.response(RequestId::new(MAX_REQUESTS as u64 + 1), 400, Duration::ZERO);
+        assert!(traces.get(pid, 1).is_none());
+        traces.response(RequestId::new(1), 200, Duration::ZERO);
+        traces.stream_end(RequestId::new(1), true);
         assert!(traces.get(pid, 1).is_none());
         assert_eq!(traces.requests.lock().len(), MAX_REQUESTS);
         assert_eq!(
-            traces.get(pid, 2).and_then(|r| r.response_status),
+            traces
+                .get(pid, MAX_REQUESTS as u64 + 1)
+                .and_then(|r| r.response_status),
             Some(400)
         );
+    }
+
+    #[test]
+    fn active_stream_survives_finished_request_churn() {
+        let traces = Traces::default();
+        let pid = std::process::id();
+        let active = RequestId::new(1);
+        traces.admit(active, Lane::Auto, true, 0, false);
+        for id in 2..=MAX_REQUESTS as u64 * 2 {
+            let id = RequestId::new(id);
+            traces.admit(id, Lane::Auto, false, 0, false);
+            traces.response(id, 400, Duration::ZERO);
+        }
+        assert_eq!(traces.requests.lock().len(), MAX_REQUESTS);
+        assert_eq!(
+            traces
+                .get(pid, active.get())
+                .and_then(|r| r.response_status),
+            None
+        );
+        traces.response(active, 200, Duration::ZERO);
+        for id in MAX_REQUESTS as u64 * 2 + 1..=MAX_REQUESTS as u64 * 3 {
+            let id = RequestId::new(id);
+            traces.admit(id, Lane::Auto, false, 0, false);
+            traces.response(id, 400, Duration::ZERO);
+        }
+        assert!(traces.get(pid, active.get()).is_some());
+        traces.stream_end(active, true);
+        let settled = traces.get(pid, active.get()).map(|request| {
+            (
+                request.response_status,
+                request.stream_completed,
+                request.stream_duration_ms,
+            )
+        });
+        assert!(matches!(settled, Some((Some(200), Some(true), Some(_)))));
+        assert_eq!(traces.requests.lock().len(), MAX_REQUESTS);
+    }
+
+    #[test]
+    fn error_stream_is_evicted_before_active_stream() {
+        let traces = Traces::default();
+        let pid = std::process::id();
+        let active = RequestId::new(1);
+        let error = RequestId::new(2);
+        traces.admit(active, Lane::Auto, true, 0, false);
+        traces.admit(error, Lane::Auto, true, 0, false);
+        traces.response(error, 400, Duration::ZERO);
+        for id in 3..=MAX_REQUESTS as u64 {
+            traces.admit(RequestId::new(id), Lane::Auto, false, 0, false);
+        }
+        traces.admit(
+            RequestId::new(MAX_REQUESTS as u64 + 1),
+            Lane::Auto,
+            false,
+            0,
+            false,
+        );
+        assert!(traces.get(pid, active.get()).is_some());
+        assert!(traces.get(pid, error.get()).is_none());
+        assert_eq!(traces.requests.lock().len(), MAX_REQUESTS);
+    }
+
+    #[test]
+    fn out_of_order_admission_can_fill_an_older_hole() {
+        let traces = Traces::default();
+        let pid = std::process::id();
+        for id in 1..=MAX_REQUESTS as u64 {
+            let id = RequestId::new(id);
+            traces.admit(id, Lane::Auto, false, 0, false);
+            traces.response(id, 200, Duration::ZERO);
+        }
+        let delayed = MAX_REQUESTS as u64 - 1;
+        traces.requests.lock().remove(&delayed);
+        traces.admit(
+            RequestId::new(MAX_REQUESTS as u64 + 1),
+            Lane::Auto,
+            false,
+            0,
+            false,
+        );
+        traces.admit(RequestId::new(delayed), Lane::Auto, false, 0, false);
+        assert!(traces.get(pid, 1).is_none());
+        assert!(traces.get(pid, delayed).is_some());
+        assert!(traces.get(pid, MAX_REQUESTS as u64 + 1).is_some());
+        assert_eq!(traces.requests.lock().len(), MAX_REQUESTS);
+    }
+
+    #[test]
+    fn stale_update_cannot_evict_an_older_finished_candidate() {
+        let traces = Traces::default();
+        let pid = std::process::id();
+        let active = RequestId::new(1);
+        let stale = RequestId::new(2);
+        traces.admit(active, Lane::Auto, true, 0, false);
+        for id in 2..=MAX_REQUESTS as u64 {
+            let id = RequestId::new(id);
+            traces.admit(id, Lane::Auto, false, 0, false);
+            traces.response(id, 400, Duration::ZERO);
+        }
+        let newest = RequestId::new(MAX_REQUESTS as u64 + 1);
+        traces.admit(newest, Lane::Auto, false, 0, false);
+        traces.response(newest, 400, Duration::ZERO);
+        assert!(traces.get(pid, stale.get()).is_none());
+        traces.response(active, 200, Duration::ZERO);
+        traces.stream_end(active, true);
+        traces.response(stale, 500, Duration::ZERO);
+        let current = traces.get(pid, active.get());
+        assert_eq!(
+            current.as_ref().and_then(|request| request.response_status),
+            Some(200)
+        );
+        assert_eq!(
+            current.and_then(|request| request.stream_completed),
+            Some(true)
+        );
+        assert!(traces.get(pid, stale.get()).is_none());
+        assert!(traces.get(pid, newest.get()).is_some());
+        assert_eq!(traces.requests.lock().len(), MAX_REQUESTS);
     }
 
     #[test]

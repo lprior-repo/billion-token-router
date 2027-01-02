@@ -1207,7 +1207,8 @@ async fn execute<U: Upstream>(
 ) -> Response {
     let id = lease.id;
     let (tx, mut rx) = mpsc::channel(1);
-    let mut arrival = plan::arrival(id, headers, body, len);
+    let context = plan::context(headers, len);
+    let mut arrival = plan::arrival_with_context(id, headers, body, context.tokens);
     arrival.blocked_venues = plan::blocked_venues(headers, &shell.tuning);
     let incompatible = pin.is_none()
         && arrival.blocked_venues & Venue::UnusedMarket.bit() == 0
@@ -1229,7 +1230,6 @@ async fn execute<U: Upstream>(
         incompatible,
     );
     let local_request = matches!(arrival.lane, Lane::Local | Lane::Pinned(_));
-    let context = arrival.context;
     if !local_request {
         let _ = tokio::time::timeout(plan::recv_wait(), shell.hub.ready.cancelled()).await;
     }
@@ -1277,7 +1277,11 @@ async fn execute<U: Upstream>(
                         );
                     }
                 }
-                return refused(refusal, context);
+                shell
+                    .hub
+                    .traces
+                    .refusal(id, refusal, context.tokens, context.source);
+                return refused(refusal, context.tokens);
             }
             continue;
         };
