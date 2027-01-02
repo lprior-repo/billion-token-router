@@ -1487,7 +1487,7 @@ fn new_hub_with_broker<U>(
         epoch: now(),
         boot: Instant::now(),
         diagnostics: telemetry::Diagnostics::default(),
-        traces: trace::Traces::default(),
+        traces: trace::Traces::new(broker.as_ref().map(crate::durable::Client::history_client)),
         ledger: Mutex::new(Ledger {
             core,
             feedback,
@@ -1650,6 +1650,7 @@ fn build_redacted_app<U: Upstream>(
             Ok::<(), anyhow::Error>(())
         })?;
     }
+    telemetry::start_history(&hub);
     let drain = hub.drain.clone();
     let (demand, rearm) = hub.with(|l| (Arc::clone(&l.demand), Arc::clone(&l.rearm)));
     let seeded = books.is_some();
@@ -1705,6 +1706,7 @@ fn build_redacted_app<U: Upstream>(
         .route("/metrics", get(telemetry::metrics::<U>))
         .route("/logs", get(telemetry::logs::<U>))
         .route("/diagnostics/requests/{pid}/{id}", get(trace::request::<U>))
+        .route("/diagnostics/history/{kind}", get(trace::history::<U>))
         .route("/internal/ready", get(ready::<U>))
         .layer(DefaultBodyLimit::max(ai_deals_core::wire::MAX_BODY))
         .with_state(shell);

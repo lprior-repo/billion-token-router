@@ -356,12 +356,57 @@ curl http://127.0.0.1:11400/diagnostics/requests/$WORKER_PID/$REQUEST_ID
 curl http://127.0.0.1:11400/metrics
 ```
 
-Each worker retains 1024 recent request IDs locally. A 404 means the ID is
-unknown, was evicted, or belongs to another worker generation. The lookup is
-metadata-only: no prompt, API key or session is returned, and it does not
-capture traffic. `committed` describes the dispatch, not successful completion
-of the final downstream stream; check `response_status` and `stream_completed`
-separately. Unknown (`uncertain`) outcomes are not automatically retried.
+Each worker retains the latest 1,024 IDs in memory, with up to 32 attempts
+per request. On a miss supervised workers query shared history, including
+previous workers. A 404 means no retained match; a 503 means history could not
+be queried. PID and request number are not permanent global IDs: if reused,
+the later admission wins. Check `at_ms` when correlating old reports. The
+lookup records metadata, not prompts, credentials, tool arguments or raw
+upstream errors. Keep the listener private: routing, model and cost metadata
+are visible to local clients.
+
+`committed` describes the dispatch, not completion. Check `response_status`
+and `stream_completed` separately; null is not confirmation. `elapsed_ms`
+measures time to response headers. `first_dispatch_delay_ms` estimates time
+from admission to first attempt, not first token. `stream_duration_ms` is
+elapsed wall time from headers to relay settlement and can be zero for a
+buffered stream. Unknown (`uncertain`) outcomes are not automatically retried.
+
+### Seven-day diagnostic history
+
+```sh
+billion-token-router --doctor
+billion-token-router --explain "$WORKER_PID:$REQUEST_ID"
+billion-token-router --history health
+billion-token-router --history requests
+billion-token-router --history metrics
+curl 'http://127.0.0.1:11400/diagnostics/history/requests'
+curl 'http://127.0.0.1:11400/diagnostics/history/metrics?before_ms=1800000000000'
+curl 'http://127.0.0.1:11400/diagnostics/history/health'
+```
+
+The supervisor owns `observations-v1` in the private state directory and
+`observations.sock`. A worker-only upgrade cannot install this service in an
+older supervisor; start the updated supervisor once after draining. Standalone
+workers have only in-memory request lookups. No external database is needed.
+
+Workers submit response, cancellation and stream-end snapshots without waiting
+for disk. Metrics are sampled at startup and once a minute per worker; counters
+can reset on replacement, so group by worker before comparing samples. History
+lists return newest first, up to 100 entries and 768 KiB of data. `before_ms`
+is an exclusive epoch-millisecond cutoff, not a unique pagination cursor:
+rows sharing a timestamp may straddle a page.
+
+Fjall commits grouped records, indexes and byte accounting atomically. Records
+expire on reads at seven days. Bounded cleanup runs on writes and every second
+while idle. Oldest records may be evicted earlier at 224 MiB of trace data or
+160 MiB of metric data (logical primary keys and values). Indexes, journals,
+tombstones and compaction take extra disk space; expiry is not secure erasure.
+This does not purge the separate accounting ledger, cumulative totals or the
+system journal. Diagnostics are best effort: a full 1,024-record queue, client
+exit, oversized record, unavailable storage or IPC failure can lose updates.
+Check `ai_deals_diagnostics_dropped_total` and health `write_errors` on the
+current worker. They are not a durable completeness guarantee.
 
 ### OpenMetrics and Prometheus
 

@@ -181,6 +181,10 @@ impl Client {
         Self { path }
     }
 
+    pub(crate) fn history_client(&self) -> crate::observation::Client {
+        crate::observation::Client::new(&self.path)
+    }
+
     pub async fn acquire(&self, intent: Intent) -> Result<Permit> {
         validate(&intent)?;
         let mut stream = UnixStream::connect(&self.path)
@@ -642,6 +646,101 @@ mod tests {
             let _ = self.server.await;
             let _ = std::fs::remove_dir_all(self.root);
         }
+    }
+
+    #[tokio::test]
+    async fn history_survives_router_replacement_without_retaining_inputs() -> Result<()> {
+        use crate::serve::{ReqwestUpstream, app_with_broker};
+        use axum::{Router, body::Body, http::Request};
+        use tower::ServiceExt;
+
+        async fn build(broker: &TestBroker) -> Result<Router> {
+            let http = crate::net::client().no_proxy().build()?;
+            let (router, _, _) = app_with_broker(
+                broker.root.clone(),
+                http.clone(),
+                ReqwestUpstream(http),
+                crate::plan::Tuning::default(),
+                None,
+                broker.client.clone(),
+            )
+            .await?;
+            Ok(router)
+        }
+
+        let broker = TestBroker::start().await?;
+        let server = tokio::spawn(crate::observation::serve(broker.root.clone()));
+        let client = broker.client.history_client();
+        timeout(Duration::from_secs(5), async {
+            while client.health().await.is_err() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let response = build(&broker)
+            .await?
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-encoding", "unsupported")
+                    .body(Body::from("private-input-marker"))?,
+            )
+            .await?;
+        assert_eq!(response.status(), 415);
+        let pid = response.headers()["x-ai-deals-worker-pid"]
+            .to_str()?
+            .parse()?;
+        let id = response.headers()["x-ai-deals-request-id"]
+            .to_str()?
+            .parse()?;
+        let replacement = build(&broker).await?;
+        timeout(Duration::from_secs(5), async {
+            while client.get(pid, id).await?.is_none() || client.recent(true, 1).await?.is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        for path in [
+            format!("/diagnostics/requests/{}/{id}", pid + 1),
+            format!("/diagnostics/requests/{pid}/{}", id + 1),
+        ] {
+            let missing = replacement
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty())?)
+                .await?;
+            assert_eq!(missing.status(), 404);
+            assert_eq!(missing.headers()["cache-control"], "no-store");
+        }
+        for path in [
+            format!("/diagnostics/requests/{pid}/{id}"),
+            "/diagnostics/history/requests".into(),
+            "/diagnostics/history/metrics".into(),
+            "/diagnostics/history/health".into(),
+        ] {
+            let reply = replacement
+                .clone()
+                .oneshot(Request::get(&path).body(Body::empty())?)
+                .await?;
+            assert_eq!(reply.status(), 200, "{path}");
+            assert_eq!(reply.headers()["cache-control"], "no-store");
+            let bytes = axum::body::to_bytes(reply.into_body(), 1024 * 1024).await?;
+            let text = std::str::from_utf8(&bytes)?;
+            assert!(!text.contains("private-input-marker"));
+            let data: serde_json::Value = serde_json::from_str(text)?;
+            match path.as_str() {
+                "/diagnostics/history/requests" => assert_eq!(data[0]["response_status"], 415),
+                "/diagnostics/history/metrics" => {
+                    assert!(data[0]["metrics"]["ai_deals_inflight"].is_number())
+                }
+                "/diagnostics/history/health" => assert_eq!(data["ready"], true),
+                _ => assert_eq!(data["response_status"], 415),
+            }
+        }
+        drop(replacement);
+        server.abort();
+        let _ = server.await;
+        broker.stop().await;
+        Ok(())
     }
 
     fn intent(request_id: u64, target: Target) -> Intent {

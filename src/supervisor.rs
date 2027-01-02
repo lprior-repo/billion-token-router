@@ -120,6 +120,7 @@ struct Supervisor {
     events_tx: mpsc::Sender<ExitEvent>,
     events_rx: mpsc::Receiver<ExitEvent>,
     broker: Option<JoinHandle<anyhow::Result<()>>>,
+    history: TaskGuard<()>,
     listener: Option<TcpListener>,
     server: Option<JoinHandle<io::Result<()>>>,
     ready_timeout: Duration,
@@ -159,7 +160,14 @@ impl Supervisor {
         }
         let (events_tx, events_rx) = mpsc::channel(MAX_GENERATIONS);
         let shutdown = CancellationToken::new();
+        let history_dir = dir.clone();
+        let history = TaskGuard(Some(tokio::spawn(async move {
+            if crate::observation::serve(history_dir).await.is_err() {
+                crate::elog!("billion-token-router: diagnostic history unavailable");
+            }
+        })));
         let mut supervisor = Self {
+            history,
             dir,
             program,
             args: args.into(),
@@ -541,6 +549,7 @@ impl Supervisor {
         self.reap_killed().await;
         stop_task(self.server.take()).await;
         stop_task(self.broker.take()).await;
+        stop_task(self.history.0.take()).await;
         Ok(())
     }
 

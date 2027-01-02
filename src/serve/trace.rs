@@ -3,8 +3,8 @@ use super::{
 };
 use axum::{
     Json,
-    extract::{Path, State, rejection::PathRejection},
-    http::{StatusCode, header},
+    extract::{Path, RawQuery, State, rejection::PathRejection},
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use parking_lot::Mutex;
@@ -176,6 +176,9 @@ impl AttemptTrace {
 struct RequestTrace {
     worker_pid: u32,
     request_id: u64,
+    at_ms: u64,
+    policy_revision: u64,
+    first_dispatch_delay_ms: Option<u64>,
     lane: Option<LaneKind>,
     stream: Option<bool>,
     unused_incompatible: bool,
@@ -185,6 +188,13 @@ struct RequestTrace {
     response_status: Option<u16>,
     elapsed_ms: Option<u64>,
     stream_completed: Option<bool>,
+    stream_duration_ms: Option<u64>,
+    recovered_after_retry: Option<bool>,
+    cancelled: bool,
+    #[serde(skip)]
+    response_at_ms: Option<u64>,
+    #[serde(skip)]
+    stream_ended_at_ms: Option<u64>,
 }
 
 impl RequestTrace {
@@ -192,6 +202,9 @@ impl RequestTrace {
         Self {
             worker_pid: std::process::id(),
             request_id: id.get(),
+            at_ms: epoch_ms(),
+            policy_revision: crate::policy::current().revision(),
+            first_dispatch_delay_ms: None,
             lane: None,
             stream: None,
             unused_incompatible: false,
@@ -201,6 +214,11 @@ impl RequestTrace {
             response_status: None,
             elapsed_ms: None,
             stream_completed: None,
+            stream_duration_ms: None,
+            recovered_after_retry: None,
+            cancelled: false,
+            response_at_ms: None,
+            stream_ended_at_ms: None,
         }
     }
 }
@@ -208,9 +226,16 @@ impl RequestTrace {
 #[derive(Default)]
 pub(super) struct Traces {
     requests: Mutex<BTreeMap<u64, RequestTrace>>,
+    pub(super) history: Option<crate::observation::Client>,
 }
 
 impl Traces {
+    pub(super) fn new(client: Option<crate::observation::Client>) -> Self {
+        Self {
+            requests: Mutex::new(BTreeMap::new()),
+            history: client,
+        }
+    }
     fn get_or_insert(
         requests: &mut BTreeMap<u64, RequestTrace>,
         id: RequestId,
@@ -257,8 +282,26 @@ impl Traces {
         outcome: &Outcome,
     ) {
         let trace = AttemptTrace::new(dispatch, elapsed, outcome);
+        let finished_at_ms = trace.finished_at_ms;
+        let elapsed_ms = trace.elapsed_ms;
         let mut requests = self.requests.lock();
         if let Some(request) = requests.get_mut(&id.get()) {
+            if request.first_dispatch_delay_ms.is_none() {
+                request.first_dispatch_delay_ms = Some(
+                    u64::try_from(finished_at_ms)
+                        .unwrap_or(0)
+                        .saturating_sub(elapsed_ms)
+                        .saturating_sub(request.at_ms),
+                );
+            }
+            if matches!(outcome, Outcome::Committed(_)) && request.stream_completed != Some(false) {
+                request.recovered_after_retry = Some(
+                    request
+                        .attempts
+                        .iter()
+                        .any(|attempt| !matches!(attempt.outcome, OutcomeKind::Committed)),
+                );
+            }
             if request.attempts.len() < MAX_ATTEMPTS {
                 request.attempts.push(trace);
             } else {
@@ -269,25 +312,93 @@ impl Traces {
 
     pub(super) fn response(&self, id: RequestId, status: u16, elapsed: Duration) {
         let elapsed_ms = millis(elapsed);
-        let mut requests = self.requests.lock();
-        if let Some(request) = Self::get_or_insert(&mut requests, id) {
+        let now = epoch_ms();
+        let snapshot = {
+            let mut requests = self.requests.lock();
+            let Some(request) = Self::get_or_insert(&mut requests, id) else {
+                return;
+            };
             request.response_status = Some(status);
             request.elapsed_ms = Some(elapsed_ms);
-        }
+            request.response_at_ms = Some(now);
+            if let Some(ended) = request.stream_ended_at_ms {
+                request.stream_duration_ms = Some(ended.saturating_sub(now));
+            }
+            request.clone()
+        };
+        self.submit(snapshot);
     }
 
     pub(super) fn stream_end(&self, id: RequestId, completed: bool) {
-        let mut requests = self.requests.lock();
-        if let Some(request) = requests.get_mut(&id.get()) {
+        let now = epoch_ms();
+        let snapshot = {
+            let mut requests = self.requests.lock();
+            let Some(request) = requests.get_mut(&id.get()) else {
+                return;
+            };
             request.stream_completed = Some(completed);
+            if !completed {
+                request.recovered_after_retry = Some(false);
+            }
+            request.stream_ended_at_ms = Some(now);
+            if let Some(response) = request.response_at_ms {
+                request.stream_duration_ms = Some(now.saturating_sub(response));
+            }
+            if request.response_status.is_none() {
+                return;
+            }
+            request.clone()
+        };
+        self.submit(snapshot);
+    }
+
+    pub(super) fn cancelled(&self, id: RequestId) {
+        let snapshot = {
+            let mut requests = self.requests.lock();
+            let Some(request) = Self::get_or_insert(&mut requests, id) else {
+                return;
+            };
+            request.cancelled = true;
+            request.clone()
+        };
+        self.submit(snapshot);
+    }
+
+    fn submit(&self, trace: RequestTrace) {
+        let Some(client) = self.history.as_ref() else {
+            return;
+        };
+        let Ok(data) = serde_json::to_value(&trace) else {
+            return;
+        };
+        let requests = self.requests.lock();
+        let Some(current) = requests.get(&trace.request_id) else {
+            return;
+        };
+        if current.response_status != trace.response_status
+            || current.stream_completed != trace.stream_completed
+            || current.stream_duration_ms != trace.stream_duration_ms
+            || current.cancelled != trace.cancelled
+        {
+            return;
         }
+        client.submit(crate::observation::Record::Trace {
+            pid: trace.worker_pid,
+            id: trace.request_id,
+            at_ms: trace.at_ms,
+            data,
+        });
     }
 
     fn get(&self, pid: u32, id: u64) -> Option<RequestTrace> {
+        let now = epoch_ms();
         self.requests
             .lock()
             .get(&id)
-            .filter(|request| request.worker_pid == pid)
+            .filter(|request| {
+                request.worker_pid == pid
+                    && !crate::observation::policy::expired(request.at_ms, now)
+            })
             .cloned()
     }
 }
@@ -296,17 +407,92 @@ fn millis(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
 
+fn epoch_ms() -> u64 {
+    crate::heartbeat::now().get().max(0) as u64
+}
+
+fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn history_response<T: Serialize>(result: anyhow::Result<T>) -> Response {
+    match result {
+        Ok(value) => no_store(Json(value).into_response()),
+        Err(_) => no_store(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+    }
+}
+
+fn parse_before(query: Option<String>) -> Result<Option<u64>, StatusCode> {
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    let Some(value) = query.strip_prefix("before_ms=") else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    value
+        .parse::<u64>()
+        .map(Some)
+        .map_err(|_| StatusCode::BAD_REQUEST)
+}
+
 pub(super) async fn request<U: Upstream>(
     State(shell): State<Shell<U>>,
     path: Result<Path<(u32, u64)>, PathRejection>,
 ) -> Response {
-    let trace = match path {
-        Ok(Path((pid, id))) => shell.hub.traces.get(pid, id),
-        Err(_) => None,
+    let Ok(Path((pid, id))) = path else {
+        return no_store(StatusCode::NOT_FOUND.into_response());
     };
-    match trace {
-        Some(trace) => ([(header::CACHE_CONTROL, "no-store")], Json(trace)).into_response(),
-        None => (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response(),
+    if let Some(trace) = shell.hub.traces.get(pid, id) {
+        return no_store(Json(trace).into_response());
+    }
+    let Some(client) = shell.hub.traces.history.as_ref() else {
+        return no_store(StatusCode::NOT_FOUND.into_response());
+    };
+    match client.get(pid, id).await {
+        Ok(Some(trace)) => no_store(Json(trace).into_response()),
+        Ok(None) => no_store(StatusCode::NOT_FOUND.into_response()),
+        Err(_) => no_store(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+    }
+}
+
+pub(super) async fn history<U: Upstream>(
+    State(shell): State<Shell<U>>,
+    Path(kind): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let before = match parse_before(query) {
+        Ok(before) => before,
+        Err(status) => return no_store(status.into_response()),
+    };
+    if !matches!(kind.as_str(), "requests" | "metrics" | "health") {
+        return no_store(StatusCode::NOT_FOUND.into_response());
+    }
+    let Some(client) = shell.hub.traces.history.as_ref() else {
+        return no_store(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    };
+    match kind.as_str() {
+        "requests" => {
+            let result = match before {
+                Some(before_ms) => client.before(false, 100, before_ms).await,
+                None => client.recent(false, 100).await,
+            };
+            history_response(result)
+        }
+        "metrics" => {
+            let result = match before {
+                Some(before_ms) => client.before(true, 100, before_ms).await,
+                None => client.recent(true, 100).await,
+            };
+            history_response(result)
+        }
+        "health" => history_response(client.health().await),
+        _ => no_store(StatusCode::NOT_FOUND.into_response()),
     }
 }
 
@@ -331,5 +517,39 @@ mod tests {
             traces.get(pid, 2).and_then(|r| r.response_status),
             Some(400)
         );
+    }
+
+    #[test]
+    fn before_query_is_strict() {
+        assert_eq!(parse_before(None), Ok(None));
+        assert_eq!(parse_before(Some("before_ms=42".into())), Ok(Some(42)));
+        for query in [
+            "before_ms=",
+            "before_ms=-1",
+            "before_ms=1x",
+            "limit=1",
+            "before_ms=1&x=2",
+        ] {
+            assert_eq!(
+                parse_before(Some(query.into())),
+                Err(StatusCode::BAD_REQUEST)
+            );
+        }
+    }
+
+    #[test]
+    fn lookups_drop_traces_older_than_a_week() {
+        let traces = Traces::default();
+        let pid = std::process::id();
+        let id = RequestId::new(7);
+        traces.admit(id, Lane::Auto, false, 0, false);
+        traces.requests.lock().entry(7).and_modify(|r| {
+            r.at_ms = epoch_ms().saturating_sub(604_800_001);
+        });
+        assert!(traces.get(pid, 7).is_none());
+        traces.requests.lock().entry(7).and_modify(|r| {
+            r.at_ms = epoch_ms();
+        });
+        assert!(traces.get(pid, 7).is_some());
     }
 }

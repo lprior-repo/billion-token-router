@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::print_stderr)]
+mod diagnose;
 mod markets;
 mod workflow;
 
@@ -765,7 +766,8 @@ fn state_dir() -> Result<PathBuf> {
 }
 fn cli() -> clap::Command {
     let client_actions = [
-        "route", "metrics", "status", "notify", "refresh", "check", "use",
+        "route", "metrics", "status", "notify", "refresh", "check", "use", "doctor", "explain",
+        "history",
     ];
     clap::Command::new("billion-token-router")
         .about("Scan live deals (AA ≥ 35, at most $0.05/M output) or run the OMP router")
@@ -782,6 +784,10 @@ fn cli() -> clap::Command {
         .arg(arg!(--refresh "Refresh benchmark scores and tracked text-only model list"))
         .arg(arg!(--check <SELECTOR> "Verify live eligibility and OMP registration for PROVIDER/MODEL"))
         .arg(arg!(--"use" <SELECTOR> "Start OMP after checking PROVIDER/MODEL"))
+        .arg(arg!(--doctor "Check local router status and diagnostics health"))
+        .arg(arg!(--explain <REQUEST> "Explain a retained request timeline (PID:ID)"))
+        .arg(arg!(--history <KIND> "Print diagnostics history as pretty JSON")
+            .value_parser(["requests", "metrics", "health"]))
         .group(ArgGroup::new("service").args(["serve", "supervise"]))
         .group(ArgGroup::new("action").args(["serve", "supervise"]).args(client_actions))
 }
@@ -799,12 +805,22 @@ fn main() -> ExitCode {
 
 fn run() -> Result<()> {
     let args = cli().get_matches();
-    let dir = state_dir()?;
     let runtime = || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
     };
+    if args.get_flag("doctor") {
+        return runtime()?.block_on(diagnose::doctor());
+    }
+    if let Some(target) = args.get_one::<String>("explain") {
+        let target = diagnose::Target::parse(target)?;
+        return runtime()?.block_on(diagnose::explain(target));
+    }
+    if let Some(kind) = args.get_one::<String>("history") {
+        return runtime()?.block_on(diagnose::history(kind));
+    }
+    let dir = state_dir()?;
     if args.get_flag("supervise") {
         return tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -928,6 +944,11 @@ mod tests {
             vec!["--serve", "--supervise"],
             vec!["--use", "provider/model", "--notify"],
             vec!["--check"],
+            vec!["--doctor", "--serve"],
+            vec!["--explain", "1:2", "--metrics"],
+            vec!["--history", "health", "--no-local"],
+            vec!["--history"],
+            vec!["--history", "other"],
         ] {
             assert!(
                 cli()
@@ -963,6 +984,20 @@ mod tests {
             .try_get_matches_from(["billion-token-router", "--check", "provider/model"])
             .unwrap();
         assert_eq!(check.get_one::<String>("check").unwrap(), "provider/model");
+        let explain = cli()
+            .try_get_matches_from(["billion-token-router", "--explain", "12:34"])
+            .unwrap();
+        assert_eq!(explain.get_one::<String>("explain").unwrap(), "12:34");
+        let history = cli()
+            .try_get_matches_from(["billion-token-router", "--history", "requests"])
+            .unwrap();
+        assert_eq!(history.get_one::<String>("history").unwrap(), "requests");
+        assert!(
+            cli()
+                .try_get_matches_from(["billion-token-router", "--doctor"])
+                .unwrap()
+                .get_flag("doctor")
+        );
     }
 
     fn quote(identity: &str, price: &str) -> Quote {
